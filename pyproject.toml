@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-pql-scorer = "pql_scorer:main"
+pql-scorer = "pql_scorer.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.14,<0.14.0"]
@@ -20,3 +20,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
