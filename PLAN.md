@@ -3,8 +3,8 @@
 ## Context
 RevOps needs a ranked list of accounts that sales should contact, based on product usage (PQLs). The repo is empty apart from an uncommitted `CLAUDE.md`. We'll build it in 5 small PRs, following the CLAUDE.md rules: weights live in `config.yaml`, no real data or secrets, one feature per branch and PR.
 
-## Tonight's scope: Step 0 only
-Do only Step 0, then stop. PR 1 has not started.
+## Status
+Step 0 is done and pushed to `main`. PR 1 is in progress on `feat/synthetic-data`.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)
 `main` has no commits, so PRs have nothing to target yet. Make one initial commit containing:
@@ -38,11 +38,17 @@ pql-scorer/
 Dependencies: `pandas`, `pyyaml`. The generator uses stdlib `random` with a seed, so Faker isn't needed.
 
 ## PR 1: Synthetic data generator (`feat/synthetic-data`)
-- `generate.py`: `generate(out_dir, seed, as_of)` writes `users.csv`, `events.csv`, `accounts.csv` in the schemas you specified.
-- Plant scenarios on purpose so later steps have something to find: fast-growing teams, flat or declining accounts, mostly-Pro accounts, accounts with an open opportunity, users on gmail.com/outlook.com, 5-person and 10k-person companies, user domains with no row in accounts.csv, and one company whose users are split across two domains (e.g. `acme.example` and `acme-io.example`).
-- Use made-up domains on the reserved `.example` TLD so no real company appears.
-- CLI: `uv run pql-scorer generate --seed 42 --out data/`
-- Tests: same seed gives identical output; columns and types are correct; every event's `user_id` exists in users.
+- `generate.py`: `generate(out_dir, seed, as_of)` writes `users.csv`, `events.csv`, `accounts.csv`. The date defaults to the fixed value 2026-12-01, so a given seed always gives identical files.
+- `events.csv` columns: `user_id, date, words_dictated, apps_used, snippets_used, dictionary_words_added, command_mode_used`. The three feature columns are daily counts (integers ≥ 0).
+- Size: about 80 accounts in `accounts.csv` plus 4 domains with no company row; about 600 users, including about 60 on personal email; about 13,000 events over the 8 weeks up to the date. (The earlier estimate of 25,000 was wrong; seed 42 gives 79 accounts, 607 users and 13,283 events.)
+- Plant one behavior per company: hot and growing (8), steady (15), small but paying (8), declining (12), dormant (15), hot but with an open opportunity (5), bad size fit (6), single enthusiast (6), **heavy dictation with no power-feature use (3)**, not in accounts.csv (4), and one company split across two domains (`acme.example` and `acme-io.example`).
+- Also write `data/_truth.csv` (domain → planted pattern), so the ranking can be checked by eye. The scorer never reads it.
+- Use made-up domains on the reserved `.example` TLD so no real company appears. Personal-email users use real domains (`gmail.com` and similar) with obviously fake names (`synthetic.user.0042@gmail.com`).
+- Uses only the standard library; no new dependencies.
+- CLI: `uv run pql-scorer generate --seed 42 --out data/` (`cli.py` replaces the `uv init` placeholder).
+- Tests: same seed gives identical output; columns and types are correct; every event's `user_id` exists in users; all company domains end in `.example`; every planted pattern is present; training-play accounts have high words and near-zero feature use.
+
+- **Follow-up: multi-seed robustness check.** The pattern tests run on seed 42 only. Add a check that the planted patterns hold across many seeds. A first attempt (rewriting the seed into a copy of the test file run outside `tests/`) failed `test_training_play_accounts_dictate_heavily_but_skip_power_features` for every seed, including 42, which passes in the repo. That suggests a problem with the harness, but the cause hasn't been found yet.
 
 ## PR 2: Loading and rollup (`feat/load-rollup`)
 - `config.py`: load `config.yaml`, fail with a clear error if a weight is missing or the weights don't sum to 1.
@@ -78,9 +84,14 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 - `score = 100 × Σ weight × signal`. Accounts under `min_active_users` (config) are left out to cut single-user noise.
 - Accounts with `has_open_opportunity = true` are excluded, then the top `top_n` (25) are kept.
 - **Why now**: build the line from the two signals that contributed most, using the actual numbers, e.g. "8 active users in the last 14 days; usage up 120% week over week."
+- **Training play: a separate flag, kept out of the score.** It finds accounts whose users dictate heavily but barely use the power features (snippets, custom dictionary, command mode), so sales can offer free training as a way in.
+  - An account qualifies when, over the last 14 days, its average words per active user is at least `training.min_words_per_user` **and** the share of active users who used any power feature is at most `training.max_feature_adoption`. It also needs at least `min_active_users`. All three thresholds are in `config.yaml`.
+  - Accounts with an open opportunity are excluded, as in the main list.
+  - It gets its own why-now line, e.g. "Heavy dictation (about 3,800 words per user per day) but only 1 of 9 active users has tried snippets, dictionary or command mode."
+  - Output: a separate "Training play" section in the console and `runs/<as_of>_training.csv`, sorted by words dictated. An account can be on both lists.
 - Output: `runs/<as_of>.csv` (rank, domain, company, score, the four signals, why_now), plus a console table.
 - CLI: `uv run pql-scorer score --data data/ [--as-of 2026-12-01]`
-- Tests (hand-built fixtures in `conftest.py`, not the generator): each signal's math, zero last-week usage, caps, open-opportunity exclusion, a weight change in config changing the ranking, top-N cutoff, why-now text.
+- Tests (hand-built fixtures in `conftest.py`, not the generator): each signal's math, zero last-week usage, caps, open-opportunity exclusion, a weight change in config changing the ranking, top-N cutoff, why-now text; for the training play, each threshold edge, the flag never changing the score, and its why-now text.
 
 ## PR 4: Diff vs last run (`feat/diff`)
 - `diff.py`: find the newest file in `runs/` dated before the current run and add a `new_to_top_n` column (true if the domain wasn't in the previous top N).
