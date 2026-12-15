@@ -1,5 +1,6 @@
 import csv
 from datetime import date
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +8,8 @@ from pql_scorer import cli
 from pql_scorer.diff import compare, find_previous_run, format_diff
 from pql_scorer.load import Account
 from pql_scorer.score import AccountScore, Result, write_run
+
+REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
 
 AS_OF = date(2026, 12, 1)
 
@@ -26,7 +29,8 @@ def scored(domain, *aliases, score=50.0):
 
 
 def result(*scores, as_of=AS_OF):
-    return Result(as_of, list(scores), [], len(scores), 0, 0)
+    # Events observed through as_of, so the run is inside the observed range and can be saved.
+    return Result(as_of, list(scores), [], len(scores), 0, 0, observed_first=as_of, observed_last=as_of)
 
 
 def write_previous(runs_dir, as_of, rows):
@@ -160,3 +164,83 @@ def test_two_runs_flag_only_accounts_new_to_the_top_list(tmp_path, capsys):
     assert flagged  # the data changes enough in a week to bring someone new in
     for row in current:
         assert (row["company_name"] in printed) == (row["domain"] in flagged)
+
+
+# --- damaged previous run files ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("rank,domain,company_name\n1\n", "line 2: expected 3 fields to match the header, got 1"),
+        ("rank,domain,company_name\n1,a.example,A,extra\n", "line 2: expected 3 fields to match the header, got 4"),
+        ("rank,domain,company_name\n\n1,a.example,A\n2\n", "line 4: expected 3 fields"),
+        ("rank,domain,company_name,domains\n1,,Ghost,\n", "line 2: empty domain"),
+        ("rank,domain,company_name\n1,  ,Ghost\n", "line 2: empty domain"),
+    ],
+)
+def test_damaged_previous_run_is_refused_with_file_and_line(tmp_path, body, message):
+    (tmp_path / "2026-11-24.csv").write_text(body)
+    with pytest.raises(ValueError, match=message) as excinfo:
+        compare(result(scored("a.example")), tmp_path)
+    assert "2026-11-24.csv" in str(excinfo.value)
+
+
+def test_previous_run_with_blank_lines_still_reads(tmp_path):
+    (tmp_path / "2026-11-24.csv").write_text("rank,domain,company_name\n\n1,a.example,A\n\n")
+    diff = compare(result(scored("a.example")), tmp_path)
+    assert diff.new == frozenset() and diff.dropped == ()
+
+
+# --- CLI: errors, refused dates and the comparison base ---------------------------------
+
+
+def cli_args(tmp_path, *extra):
+    from pql_scorer import generate as gen
+
+    data_dir = tmp_path / "data"
+    if not data_dir.exists():
+        gen.generate(data_dir, seed=42)
+    return ["score", "--data", str(data_dir), "--config", str(REPO_CONFIG), *extra]
+
+
+def test_cli_damaged_previous_run_exits_2_and_writes_nothing(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "2026-11-24.csv").write_text("rank,domain,company_name\n1\n")
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    assert "2026-11-24.csv line 2: expected 3 fields" in capsys.readouterr().err
+    assert sorted(p.name for p in runs.iterdir()) == ["2026-11-24.csv"]
+
+
+def test_cli_runs_path_that_is_a_file_exits_2(tmp_path, capsys):
+    not_a_folder = tmp_path / "runs"
+    not_a_folder.write_text("")
+    assert cli.main(cli_args(tmp_path, "--runs", str(not_a_folder))) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: can't write the run files to") and "Traceback" not in err
+
+
+def test_refused_run_never_becomes_the_comparison_base(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs), "--as-of", "2026-11-24")) == 0
+    # A mistyped date between the two real runs, outside the observed events, is refused...
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs), "--as-of", "2026-11-30")) == 0  # inside: fine
+    capsys.readouterr()
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs), "--as-of", "2027-11-30")) == 2
+    assert not (runs / "2027-11-30.csv").exists()
+    # ...so the next real run still compares against the last saved real run.
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 0
+    assert "compared with 2026-11-30" in capsys.readouterr().out
+
+
+def test_acknowledged_quiet_run_is_saved_and_compared_against(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 0
+    capsys.readouterr()
+    quiet = cli_args(tmp_path, "--runs", str(runs), "--as-of", "2026-12-20", "--allow-outside-observed-range")
+    assert cli.main(quiet) == 0
+    out = capsys.readouterr().out
+    assert "Note: 2026-12-20 is outside the observed event dates" in out
+    assert "compared with 2026-12-01" in out
+    assert len((runs / "2026-12-20.csv").read_text().splitlines()) == 1  # a real, empty quiet-period list

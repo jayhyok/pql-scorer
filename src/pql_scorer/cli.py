@@ -12,7 +12,7 @@ from pql_scorer import generate as gen
 from pql_scorer.config import ConfigError, load_config
 from pql_scorer.diff import compare, format_diff
 from pql_scorer.load import DataError, load
-from pql_scorer.score import format_report, score_accounts, write_run
+from pql_scorer.score import check_can_save, format_report, score_accounts, write_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,6 +47,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print only accounts new to the top list since the previous run (the run file still has all).",
     )
+    score.add_argument(
+        "--allow-outside-observed-range",
+        action="store_true",
+        help="Save the run even if --as-of is outside the dates of the observed usage events "
+        "(for example a genuinely quiet period). Without it, such a run is refused and nothing is saved.",
+    )
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
@@ -63,11 +69,18 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         data = load(args.data, config)
         result = score_accounts(data, config, args.as_of)
+        check_can_save(result, args.allow_outside_observed_range)
         diff = compare(result, args.runs)
     except (ConfigError, DataError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    top_path, training_path = write_run(result, args.runs, diff.new)
+    try:
+        top_path, training_path = write_run(
+            result, args.runs, diff.new, allow_outside_observed_range=args.allow_outside_observed_range
+        )
+    except OSError as exc:
+        print(f"error: can't write the run files to {args.runs}: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     if args.only_new:
         print(format_diff(diff, result, only_new=True))
     else:
