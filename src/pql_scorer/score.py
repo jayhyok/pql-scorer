@@ -11,12 +11,15 @@ separately and never changes the score.
 from __future__ import annotations
 
 import csv
+import logging
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 
 from pql_scorer.config import WEIGHT_NAMES, Config, SizeBand
 from pql_scorer.load import Account, Dataset
+
+log = logging.getLogger(__name__)
 
 WINDOW_DAYS = 14
 WEEK_DAYS = 7
@@ -93,6 +96,26 @@ class Result:
     scored: int  # accounts that passed the filters
     skipped_open_opportunity: int
     skipped_few_users: int
+    # Earliest and latest event dates seen in the input. These are what was observed, not proof of
+    # what the export covers: quiet days can fall outside them. None when there were no events.
+    observed_first: date | None = None
+    observed_last: date | None = None
+
+    @property
+    def outside_observed_range(self) -> bool:
+        """True when as_of falls outside the observed event dates, so coverage of its window is unknown."""
+        if self.observed_first is None or self.observed_last is None:
+            return True
+        return not self.observed_first <= self.as_of <= self.observed_last
+
+    def describe_observed_range(self) -> str:
+        if self.observed_first is None:
+            return "no usage events were observed"
+        return f"usage events were observed from {self.observed_first.isoformat()} to {self.observed_last.isoformat()}"
+
+
+class OutsideObservedRangeError(ValueError):
+    """Refusal to save a run whose as_of lies outside the observed event dates without acknowledgment."""
 
 
 def default_as_of(data: Dataset) -> date:
@@ -111,11 +134,36 @@ def size_fit(employee_count: int | None, bands: tuple[SizeBand, ...]) -> float:
     return 0.0
 
 
+def _warn_if_window_partly_observed(data: Dataset, as_of: date) -> None:
+    """Warn when as_of is inside the observed dates but its window reaches before the first observed event."""
+    if not data.events:
+        return
+    first = min(e.date for e in data.events)
+    last = max(e.date for e in data.events)
+    window_start = as_of - timedelta(days=WINDOW_DAYS - 1)
+    if first <= as_of <= last and window_start < first:
+        log.warning(
+            "the %d-day window for %s starts on %s, before the first observed event (%s). If the input "
+            "doesn't cover those days, their usage is missing rather than zero.",
+            WINDOW_DAYS,
+            as_of.isoformat(),
+            window_start.isoformat(),
+            first.isoformat(),
+        )
+
+
 def score_accounts(data: Dataset, config: Config, as_of: date | None = None) -> Result:
     as_of = as_of or default_as_of(data)
+    _warn_if_window_partly_observed(data, as_of)
     usage = _usage_by_account(data, as_of)
+    # Only users who had signed up by as_of count toward an account's users and Pro share, so a
+    # past-dated run doesn't see later sign-ups. Plans are each user's current plan (no history).
     pro_users: dict[str, int] = {}
+    total_users: dict[str, int] = {}
     for user in data.users:
+        if user.signup_date > as_of:
+            continue
+        total_users[user.account_domain] = total_users.get(user.account_domain, 0) + 1
         if user.plan == "pro":
             pro_users[user.account_domain] = pro_users.get(user.account_domain, 0) + 1
 
@@ -130,7 +178,7 @@ def score_accounts(data: Dataset, config: Config, as_of: date | None = None) -> 
         if len(u.active_users) < config.scoring.min_active_users:
             skipped_small += 1
             continue
-        scored.append(_score(account, u, pro_users.get(domain, 0), config))
+        scored.append(_score(account, u, pro_users.get(domain, 0), total_users.get(domain, 0), config))
         lead = _training_lead(account, u, config)
         if lead:
             training.append(lead)
@@ -144,6 +192,8 @@ def score_accounts(data: Dataset, config: Config, as_of: date | None = None) -> 
         scored=len(scored),
         skipped_open_opportunity=skipped_open,
         skipped_few_users=skipped_small,
+        observed_first=min((e.date for e in data.events), default=None),
+        observed_last=max((e.date for e in data.events), default=None),
     )
 
 
@@ -170,10 +220,9 @@ def _usage_by_account(data: Dataset, as_of: date) -> dict[str, _Usage]:
     return usage
 
 
-def _score(account: Account, u: _Usage, pro: int, config: Config) -> AccountScore:
+def _score(account: Account, u: _Usage, pro: int, total_users: int, config: Config) -> AccountScore:
     s = config.scoring
     active = len(u.active_users)
-    total_users = len(account.user_ids)
     growth = (u.words_this_week - u.words_last_week) / max(u.words_last_week, s.growth_floor_words)
     signals = {
         "active_users_14d": min(active / s.active_users_cap, 1.0),
@@ -217,6 +266,8 @@ def _describe(name: str, s: AccountScore, config: Config) -> str:
         if s.words_last_week == 0:
             return f"{s.words_this_week:,} words dictated this week, none the week before"
         change = round(100 * (s.words_this_week - s.words_last_week) / s.words_last_week)
+        if change < 1:
+            return "usage up slightly (under 1%) week over week"
         return f"usage up {change}% week over week"
     if name == "paid_share":
         return f"{s.pro_users} of {s.total_users} users on Pro"
@@ -255,8 +306,29 @@ def run_paths(runs_dir: Path | str, as_of: date) -> tuple[Path, Path]:
     return runs_dir / f"{as_of.isoformat()}.csv", runs_dir / f"{as_of.isoformat()}_training.csv"
 
 
-def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
-    """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths."""
+def check_can_save(result: Result, allow_outside_observed_range: bool = False) -> None:
+    """Raise OutsideObservedRangeError unless the run may be saved.
+
+    A run whose as_of lies outside the observed event dates may be a real quiet period or a date the
+    input doesn't cover; the two look the same. Saving it needs explicit acknowledgment, because the
+    next run compares against it.
+    """
+    if result.outside_observed_range and not allow_outside_observed_range:
+        raise OutsideObservedRangeError(
+            f"--as-of {result.as_of.isoformat()} is outside the observed event dates "
+            f"({result.describe_observed_range()}), so it's unknown whether that window is quiet or not "
+            "covered by the input. Nothing was saved. If the date is intended, rerun with "
+            "--allow-outside-observed-range (or pass allow_outside_observed_range=True to write_run)."
+        )
+
+
+def write_run(result: Result, runs_dir: Path | str, *, allow_outside_observed_range: bool = False) -> tuple[Path, Path]:
+    """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths.
+
+    Refuses, before writing anything, a run outside the observed event dates unless
+    ``allow_outside_observed_range`` is True (see ``check_can_save``).
+    """
+    check_can_save(result, allow_outside_observed_range)
     top_path, training_path = run_paths(runs_dir, result.as_of)
     top_path.parent.mkdir(parents=True, exist_ok=True)
     with top_path.open("w", newline="") as f:
@@ -290,6 +362,11 @@ def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
 
 def format_report(result: Result, config: Config) -> str:
     lines = [f"Top {len(result.top)} accounts to contact (as of {result.as_of.isoformat()})", ""]
+    if result.outside_observed_range:
+        lines[1:1] = [
+            f"Note: {result.as_of.isoformat()} is outside the observed event dates "
+            f"({result.describe_observed_range()}); scored as requested.",
+        ]
     if result.top:
         width = max(len(s.account.company_name) for s in result.top)
         lines.append(f"{'#':>3}  {'Company':<{width}}  {'Score':>5}  Why now")
