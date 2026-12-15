@@ -47,15 +47,17 @@ Each account gets four signals, each scaled 0–1 against fixed caps in `config.
 
 **How runs are saved.** Both files are written under hidden temporary names first. Any existing same-date files are copied to hidden backups. Then the files are swapped into place one at a time: the training list first, the top list (the file the next run compares against) last.
 
-If saving fails, for example because the disk is full or a file is locked, each swap that happened is put back. That includes a swap that completed just before the error. The run files for that date are then exactly as they were: an earlier same-date run is kept, and no new or half-written top list appears. Rerunning the same command saves the run again.
+Each swap replaces a whole file at once, so a reader never sees a half-written file. The two swaps are separate, though: while a save is running, someone looking at the folder can briefly see the new training list next to the old top list.
+
+If saving fails, for example because the disk is full or a file is locked, each swap that happened is put back. That includes a swap that completed just before the error. Each undo step is checked on disk rather than assumed. **When the undo succeeds**, the command reports that the run files for that date are as they were before the save: an earlier same-date run is kept, and no new or half-written top list appears. Rerunning the same command saves the run again.
 
 This is not a two-file transaction:
+- **If an undo step fails, or its outcome can't be confirmed,** the error says which files may be from the failed run, including the top list when that is the case. Their backups are kept and named. It does not claim the files are unchanged.
 - **A kill or power loss during a save, or during its undo, skips the undo.** The two files can then be mismatched, or the top list can be the new one.
-- **If the undo itself fails, the error says exactly which files may be from the failed run,** including the top list when that is the case, and where their previous versions were kept.
 - **Saves are not coordinated.** Two saves of the same date into the same runs folder at the same time can mix files, and one save's undo can put back files over the other's. Run one save per runs folder at a time.
 - **Hidden files can be left after a hard kill.**
   - `.<run file>.<random>.tmp` files are unfinished output from that save and are never read as runs.
-  - `.<run file>.<random>.bak` files are copies from *before* that save. One may be the only remaining copy of the previous run: keep it and compare it with the run file before deleting anything. To recover, copy it back over the run file.
+  - `.<run file>.<random>.bak` files are copies from *before* that save. One may be the only remaining copy of the previous run, so keep it. A kill *while the backup was being copied* can leave it incomplete, though: compare it with the run file, and check that it has a header and complete rows, before restoring it by copying it over the run file.
 
 **Limitations.**
 

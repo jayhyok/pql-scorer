@@ -467,38 +467,59 @@ def _save_files(files: list[tuple[Path, list[str], list[list[object]]]]) -> None
             )
 
 
+def _exists(path: Path) -> bool | None:
+    """Whether path exists (not following links); None when that can't be determined."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
 def _undo(paths: list[Path], staged: dict[Path, Path], backups: dict[Path, Path]) -> list[tuple[Path, str]]:
     """Put back every file that was swapped in; return (path, note) for each one that may not be back.
 
-    Backups of files that may not be back are kept on disk and named in the note.
+    Each step is checked on disk rather than trusted: os.replace and unlink either happen or don't,
+    and one can complete and still raise, so after an error the result is looked up. Anything that
+    can't be confirmed is reported as uncertain, and its backup is kept on disk and named.
     """
     problems: list[tuple[Path, str]] = []
     kept: set[Path] = set()
+
+    def uncertain(path: Path, what: str) -> None:
+        backup = backups.get(path)
+        if backup is not None and _exists(backup) is not False:
+            what += f"; its previous version is kept as {backup}"
+            kept.add(path)
+        elif backup is None:
+            what += " (it didn't exist before this save)"
+        problems.append((path, what + "."))
+
     for path in reversed(paths):
         tmp, backup = staged.get(path), backups.get(path)
         if tmp is None:
             continue  # never staged, so never swapped in
-        try:
-            os.stat(tmp)
+        swapped_out = _exists(tmp)
+        if swapped_out is True:
             continue  # still staged: this file was never swapped in
-        except FileNotFoundError:
-            pass  # swapped in: put the previous version back
-        except OSError:
-            problems.append((path, f"Couldn't tell whether {path} was replaced."))
-            kept.add(path)
+        if swapped_out is None:
+            uncertain(path, f"couldn't tell whether {path} was replaced, so it may be from the failed run")
             continue
         try:
             if backup is not None:
                 os.replace(backup, path)
-                del backups[path]
             else:
                 path.unlink(missing_ok=True)
         except OSError:
-            if backup is not None:
-                problems.append((path, f"{path} may be from the failed run; its previous version is kept as {backup}."))
-                kept.add(path)
-            else:
-                problems.append((path, f"{path} is from the failed run (it didn't exist before this save)."))
+            # The step may have completed before the error: a moved backup or a removed file shows it did.
+            done = _exists(backup) if backup is not None else _exists(path)
+            if done is not False:
+                uncertain(path, f"{path} may be from the failed run")
+                continue
+        if backup is not None:
+            del backups[path]
     for tmp in staged.values():
         try:
             tmp.unlink(missing_ok=True)
