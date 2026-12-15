@@ -107,6 +107,7 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 ## PR 5: CI (`ci/github-actions`)
 - `.github/workflows/ci.yml` runs on push and PR: `astral-sh/setup-uv`, `uv sync --locked`, `uv run pytest`, then a smoke test: `pql-scorer generate` followed by `pql-scorer score` on the fresh data.
 - I'd also add `ruff check` and `ruff format --check`. It's optional; tell me if you don't want it.
+- As built: runs on pushes to `main` and on every pull request (not on every branch push, which would run twice for PR branches). Uses `actions/checkout@v7` and `astral-sh/setup-uv@v10`. The smoke test checks the run file has 25 rows and the training file isn't empty. **Ruff is not added yet**: it would be a new dev dependency, which needs your OK to install.
 
 ## Verification
 - Step 0 (tonight): `uv sync` and `uv run python -c "import pql_scorer"` succeed, `git log` shows one commit, and `git show --stat HEAD` lists only the bootstrap files (`pyproject.toml`, `uv.lock`, `.python-version` if uv creates one, `README.md` if uv creates one, `src/pql_scorer/__init__.py`, `.gitignore`, `CLAUDE.md`, `PLAN.md`).
