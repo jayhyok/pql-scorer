@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import pytest
-
 from conftest import WEIGHTS, raw_config
+
 from pql_scorer.config import ConfigError, load_config, parse_config
 
 REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"

@@ -257,9 +257,7 @@ def run_paths(runs_dir: Path | str, as_of: date) -> tuple[Path, Path]:
     return runs_dir / f"{as_of.isoformat()}.csv", runs_dir / f"{as_of.isoformat()}_training.csv"
 
 
-def write_run(
-    result: Result, runs_dir: Path | str, new_domains: Collection[str] | None = None
-) -> tuple[Path, Path]:
+def write_run(result: Result, runs_dir: Path | str, new_domains: Collection[str] | None = None) -> tuple[Path, Path]:
     """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths.
 
     ``new_domains`` fills the new_to_top_n column; it is left blank when not given.
