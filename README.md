@@ -45,13 +45,17 @@ Each account gets four signals, each scaled 0–1 against fixed caps in `config.
 - **Outside the observed dates (coverage unknown):** scored, but **not saved** unless you confirm the date is intended, because the next run compares against saved runs. Use `--allow-outside-observed-range` on the command line, or `write_run(result, runs_dir, allow_outside_observed_range=True)` from Python. The printed report then notes that the date is outside the observed range.
 - **Unsupported:** a malformed date, or no usage events at all with no `--as-of` to score.
 
-**How runs are saved.** Both files are written under hidden temporary names first, then swapped into place one at a time: the training list first, the top list (the file the next run compares against) last. If saving fails, for example because the disk is full or a file is locked, the swap is undone and the run files for that date are exactly as they were. An earlier same-date run is kept, and no new or half-written top list appears. Rerunning the same command saves the run again.
+**How runs are saved.** Both files are written under hidden temporary names first. Any existing same-date files are copied to hidden backups. Then the files are swapped into place one at a time: the training list first, the top list (the file the next run compares against) last.
+
+If saving fails, for example because the disk is full or a file is locked, each swap that happened is put back. That includes a swap that completed just before the error. The run files for that date are then exactly as they were: an earlier same-date run is kept, and no new or half-written top list appears. Rerunning the same command saves the run again.
 
 This is not a two-file transaction:
-- If the process is killed or the machine loses power between the two swaps, the new training list can sit next to the old top list. The top list itself is always either completely old or completely new.
-- If undoing a failed swap also fails, the error names the training file that may be from the failed run, and where its previous version was kept.
-- Two runs saving the same date at the same time can mix files.
-- After a hard kill, hidden `.…tmp` or `.…bak` files may be left in the runs folder. They are never read as runs and are safe to delete.
+- **A kill or power loss during a save, or during its undo, skips the undo.** The two files can then be mismatched, or the top list can be the new one.
+- **If the undo itself fails, the error says exactly which files may be from the failed run,** including the top list when that is the case, and where their previous versions were kept.
+- **Saves are not coordinated.** Two saves of the same date into the same runs folder at the same time can mix files, and one save's undo can put back files over the other's. Run one save per runs folder at a time.
+- **Hidden files can be left after a hard kill.**
+  - `.<run file>.<random>.tmp` files are unfinished output from that save and are never read as runs.
+  - `.<run file>.<random>.bak` files are copies from *before* that save. One may be the only remaining copy of the previous run: keep it and compare it with the run file before deleting anything. To recover, copy it back over the run file.
 
 **Limitations.**
 
