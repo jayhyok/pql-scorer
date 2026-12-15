@@ -76,14 +76,14 @@ uv run pql-scorer score --data data/ --only-new   # print only accounts new sinc
 
 **Run order matters.** Each run compares against the newest saved run dated *before* it, and its `new_to_top_n` flags are fixed when it is written. If you later add or redo a run for an earlier date (a backfill), newer run files are not recalculated: their flags still reflect the comparison made when they were written. To rebuild a consistent history, rerun the dates in order from oldest to newest.
 
-**Damaged earlier runs stop the run instead of being guessed at.** The run stops with an error naming the file and line, and nothing is saved, if the earlier run file:
+**Damaged earlier runs stop the run instead of being guessed at.** The run stops with an error, and nothing is saved, if the earlier run file meets any of the conditions below. The error names the file, plus the line number when the problem is in the header or a row; problems with the whole file or the folder have no line number.
 - has rows that don't match the header, an empty domain, or an account (any of its domains) listed twice
 - repeats a header column
 - has a rank that isn't a unique positive whole number of at most 9 digits
 - isn't UTF-8 text
 - can't be read, or the runs folder can't be read
 
-**Choosing which run to compare against never guesses.** Only a runs folder that doesn't exist yet counts as a first run. A `--runs` path that is a file, a broken or looping link, or unreadable is an error. So is a run-like file name with an impossible date, such as `2026-11-31.csv`, because then the latest run can't be determined.
+**Choosing which run to compare against never guesses.** A run counts as the first run in two cases: the runs folder doesn't exist yet, or it is a usable folder with no run file dated before `--as-of`. A `--runs` path that is a file, a broken or looping link, or unreadable is an error. So is a run-like file name with an impossible date, such as `2026-11-31.csv`, because then the latest run can't be determined.
 
 The newest run dated before `--as-of` is checked on disk. If it's a broken link, a folder, or unreadable, the run stops instead of quietly comparing against an older run. Older oddities don't affect the choice, and a link to a valid run file is followed.
 
