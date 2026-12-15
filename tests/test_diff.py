@@ -55,10 +55,10 @@ def test_previous_run_is_the_newest_one_before_as_of(tmp_path):
     assert find_previous_run(tmp_path, AS_OF) == tmp_path / "2026-11-24.csv"
 
 
-def test_previous_run_ignores_other_files(tmp_path):
-    for name in ("2026-11-28_training.csv", "2026-13-01.csv", "notes.csv", "2026-11-29.txt"):
+def test_previous_run_ignores_files_not_named_like_runs(tmp_path):
+    for name in ("2026-11-28_training.csv", "notes.csv", "2026-11-29.txt", ".2026-11-30.csv.ab12cd34.bak"):
         (tmp_path / name).write_text("domain\n")
-    (tmp_path / "2026-11-30.csv").mkdir()
+    (tmp_path / "2026-11-10.csv").mkdir()  # an older oddity doesn't affect which run is newest
     (tmp_path / "2026-11-20.csv").write_text("domain\n")
     assert find_previous_run(tmp_path, AS_OF) == tmp_path / "2026-11-20.csv"
 
@@ -219,8 +219,7 @@ def test_cli_runs_path_that_is_a_file_exits_2(tmp_path, capsys):
     not_a_folder.write_text("")
     assert cli.main(cli_args(tmp_path, "--runs", str(not_a_folder))) == 2
     err = capsys.readouterr().err
-    assert err.startswith("error: can't save the run to") and "Traceback" not in err
-    assert "The run files for 2026-12-01 are as they were." in err
+    assert "the runs folder" in err and "is not a folder" in err and "Traceback" not in err
 
 
 def test_refused_run_never_becomes_the_comparison_base(tmp_path, capsys):
@@ -274,6 +273,8 @@ H = "rank,domain,company_name,domains\n"
         (H + "1.5,a.example,A,\n", "line 2: rank '1.5' is not a positive whole number"),
         (H + "\u00b2,a.example,A,\n", "line 2: rank '\u00b2' is not a positive whole number"),
         (H + "1,a.example,A,\n1,b.example,B,\n", "line 3: rank 1 is repeated \\(also on line 2\\)"),
+        (H + "9" * 5000 + ",a.example,A,\n", "line 2: rank 999999999999\\.\\.\\. \\(5000 digits\\) is too large"),
+        (H + "1234567890,a.example,A,\n", "line 2: rank 1234567890\\.\\.\\. \\(10 digits\\) is too large"),
     ],
 )
 def test_malformed_previous_run_is_refused_never_guessed(tmp_path, body, message):
@@ -425,3 +426,109 @@ def test_cli_save_failure_whose_undo_also_fails_says_what_may_be_wrong(tmp_path,
     err = capsys.readouterr().err
     assert "undoing it failed too" in err and "2026-12-01_training.csv may be from the failed run" in err
     assert "is unchanged" in err and "are as they were" not in err
+
+
+# --- choosing the comparison base: never skip a broken latest run, never guess "first run" ------
+
+needs_posix_user = pytest.mark.skipif(
+    not chmod_blocks_reading(None), reason="needs POSIX permissions and a non-root user"
+)
+
+
+def test_genuinely_absent_runs_folder_means_first_run(tmp_path):
+    assert find_previous_run(tmp_path / "not" / "yet" / "created", AS_OF) is None
+
+
+@pytest.mark.parametrize("kind", ["dangling-link", "link-loop", "directory", "link-to-directory"])
+def test_broken_latest_run_is_refused_not_skipped(tmp_path, kind):
+    (tmp_path / "2026-11-20.csv").write_text(H)  # an older, valid run that must not be used silently
+    latest = tmp_path / "2026-11-24.csv"
+    if kind == "dangling-link":
+        latest.symlink_to(tmp_path / "gone.csv")
+    elif kind == "link-loop":
+        latest.symlink_to(latest)
+    elif kind == "directory":
+        latest.mkdir()
+    else:
+        (tmp_path / "somewhere").mkdir()
+        latest.symlink_to(tmp_path / "somewhere")
+    with pytest.raises(RunFileError, match="latest earlier run .*2026-11-24\\.csv") as excinfo:
+        find_previous_run(tmp_path, AS_OF)
+    assert FIX_HINT in str(excinfo.value)
+
+
+def test_symlinked_latest_run_that_is_valid_is_used(tmp_path):
+    (tmp_path / "2026-11-20.csv").write_text(H)
+    real = tmp_path / "archive.txt"
+    real.write_text(H + "1,a.example,A,\n")
+    (tmp_path / "2026-11-24.csv").symlink_to(real)
+    assert compare(result(scored("a.example")), tmp_path).new == frozenset()
+
+
+@needs_posix_user
+def test_latest_run_behind_an_unsearchable_folder_is_refused(tmp_path):
+    (tmp_path / "2026-11-20.csv").write_text(H)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "run.csv").write_text(H)
+    (tmp_path / "2026-11-24.csv").symlink_to(locked / "run.csv")
+    locked.chmod(0)
+    try:
+        with pytest.raises(RunFileError, match="can't read the latest earlier run .*Permission denied"):
+            find_previous_run(tmp_path, AS_OF)
+    finally:
+        locked.chmod(0o755)
+
+
+def test_impossible_date_in_a_run_name_is_refused(tmp_path):
+    (tmp_path / "2026-11-20.csv").write_text(H)
+    (tmp_path / "2026-11-31.csv").write_text(H)
+    with pytest.raises(RunFileError, match="2026-11-31 isn't a real date"):
+        find_previous_run(tmp_path, AS_OF)
+
+
+@pytest.mark.parametrize("kind", ["regular-file", "under-a-file", "dangling-link", "link-loop"])
+def test_runs_path_that_is_not_a_usable_folder_is_refused(tmp_path, kind):
+    runs = tmp_path / "runs"
+    if kind == "regular-file":
+        runs.write_text("")
+        match = "is not a folder"
+    elif kind == "under-a-file":
+        (tmp_path / "file").write_text("")
+        runs = tmp_path / "file" / "runs"
+        match = "can't use the runs folder"
+    elif kind == "dangling-link":
+        runs.symlink_to(tmp_path / "nowhere")
+        match = "is a link to something that doesn't exist"
+    else:
+        runs.symlink_to(runs)
+        match = "can't use the runs folder"
+    with pytest.raises(RunFileError, match=match):
+        find_previous_run(runs, AS_OF)
+
+
+def test_cli_broken_latest_run_exits_2_and_saves_nothing(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "2026-11-20.csv").write_text(H)
+    (runs / "2026-11-24.csv").symlink_to(runs / "gone.csv")
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    err = capsys.readouterr().err
+    assert "can't read the latest earlier run" in err and "Traceback" not in err
+    assert sorted(p.name for p in runs.iterdir()) == ["2026-11-20.csv", "2026-11-24.csv"]
+
+
+@needs_posix_user
+def test_cli_unwritable_runs_folder_reports_files_as_they_were(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "2026-11-24.csv").write_text(H)
+    runs.chmod(0o555)  # readable, so the comparison works; not writable, so the save fails
+    try:
+        assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    finally:
+        runs.chmod(0o755)
+    err = capsys.readouterr().err
+    assert err.startswith("error: can't save the run to") and "Permission denied" in err
+    assert "The run files for 2026-12-01 are as they were." in err
+    assert sorted(p.name for p in runs.iterdir()) == ["2026-11-24.csv"]

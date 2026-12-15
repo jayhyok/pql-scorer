@@ -8,7 +8,9 @@ account if a domain alias was added between runs.
 from __future__ import annotations
 
 import csv
+import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -39,28 +41,61 @@ class RunDiff:
 
 
 def find_previous_run(runs_dir: Path | str, as_of: date) -> Path | None:
-    """The newest run file dated strictly before ``as_of``, or None."""
+    """The newest run file dated strictly before ``as_of``; None only when there is none.
+
+    None means a first run, so it is returned only when that is certain: the runs folder doesn't
+    exist at all, or holds no run file dated before ``as_of``. Anything that would make the choice
+    a guess raises RunFileError instead of quietly falling back to an older run or to none: a runs
+    path that isn't a usable folder (a file, a broken or looping link, unreadable), a run-like name
+    with an impossible date, or a newest run that isn't a readable file. Names that don't look like
+    runs (training files, hidden temporary and backup files, other files) are ignored.
+    """
     runs_dir = Path(runs_dir)
-    if not runs_dir.is_dir():
-        return None
-    candidates: list[tuple[date, Path]] = []
+    try:
+        folder = os.stat(runs_dir)
+    except FileNotFoundError as exc:
+        if os.path.lexists(runs_dir):
+            raise RunFileError(
+                f"the runs folder {runs_dir} is a link to something that doesn't exist. Point it at a folder."
+            ) from exc
+        return None  # genuinely absent: this is the first run
+    except OSError as exc:
+        raise RunFileError(f"can't use the runs folder {runs_dir}: {exc.strerror or exc}.") from exc
+    if not stat.S_ISDIR(folder.st_mode):
+        raise RunFileError(f"the runs folder {runs_dir} is not a folder. Point it at a folder.")
     try:
         entries = list(runs_dir.iterdir())
     except OSError as exc:
         raise RunFileError(
             f"can't read the runs folder {runs_dir}: {exc.strerror or exc}. Check its permissions."
         ) from exc
+    candidates: list[tuple[date, Path]] = []
     for path in entries:
         match = RUN_FILE.match(path.name)
-        if not match or not path.is_file():
+        if not match:
             continue
         try:
             run_date = date.fromisoformat(match.group(1))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise RunFileError(
+                f"{path}: named like a run file, but {match.group(1)} isn't a real date, so the latest run "
+                f"can't be determined. Rename it or move it out of the runs folder, then rerun."
+            ) from exc
         if run_date < as_of:
             candidates.append((run_date, path))
-    return max(candidates)[1] if candidates else None
+    if not candidates:
+        return None
+    latest = max(candidates)[1]
+    try:
+        entry = os.stat(latest)  # follows links: a broken or looping link fails here
+    except OSError as exc:
+        raise RunFileError(
+            f"can't read the latest earlier run {latest}: {exc.strerror or exc}. It is not skipped, so the "
+            f"comparison doesn't silently use an older run. {FIX_HINT}"
+        ) from exc
+    if not stat.S_ISREG(entry.st_mode):
+        raise RunFileError(f"the latest earlier run {latest} is not a regular file. {FIX_HINT}")
+    return latest
 
 
 def compare(result: Result, runs_dir: Path | str) -> RunDiff:
@@ -122,6 +157,8 @@ def _parse_run_rows(path: Path, reader) -> list[tuple[str, str, set[str]]]:
         row = dict(zip(columns, fields, strict=True))
         if "rank" in row:
             text = row["rank"].strip()
+            if re.fullmatch(r"[0-9]{10,}", text):  # also keeps int() below its digit limit
+                raise RunFileError(f"{where}: rank {text[:12]}... ({len(text)} digits) is too large. {FIX_HINT}")
             if not re.fullmatch(r"[0-9]+", text) or int(text) < 1:  # ASCII digits only
                 raise RunFileError(f"{where}: rank {text!r} is not a positive whole number. {FIX_HINT}")
             if int(text) in rank_lines:
