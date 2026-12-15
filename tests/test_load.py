@@ -227,3 +227,89 @@ def test_generated_data_rolls_up_as_planted(tmp_path):
     # Open-opportunity flags survive the rollup.
     flagged = {d for d, a in data.accounts.items() if a.has_open_opportunity}
     assert flagged == {d for d, p in truth.items() if p == "open_opportunity"}
+
+
+# --- rows that don't match the header ----------------------------------------
+
+GOOD_ROWS = {
+    "accounts.csv": (
+        "domain,company_name,employee_count,industry,has_open_opportunity",
+        "acme.example,Acme,200,Software,false",
+    ),
+    "users.csv": ("user_id,email,signup_date,plan,last_active_date", "u1,bob@acme.example,2026-01-01,free,2026-12-01"),
+    "events.csv": (
+        "user_id,date,words_dictated,apps_used,snippets_used,dictionary_words_added,command_mode_used",
+        "u1,2026-12-01,1000,2,0,0,0",
+    ),
+}
+
+
+def write_raw(folder, overrides=None):
+    """Write all three files from GOOD_ROWS; ``overrides`` maps a file name to its full raw text."""
+    for name, (header, row) in GOOD_ROWS.items():
+        text = (overrides or {}).get(name, f"{header}\n{row}\n")
+        (folder / name).write_text(text)
+    return folder
+
+
+@pytest.mark.parametrize("name", list(GOOD_ROWS))
+@pytest.mark.parametrize("change", ["short", "long", "long_more"])
+def test_rows_with_too_few_or_too_many_fields_name_the_file_and_line(tmp_path, config, name, change):
+    header, row = GOOD_ROWS[name]
+    fields = row.split(",")
+    expected = len(fields)
+    bad = {
+        "short": ",".join(fields[:4]),
+        "long": ",".join(fields + ["extra"]),
+        "long_more": ",".join(fields + ["x"] * 3),
+    }[change]
+    got = f"got {len(bad.split(','))}"
+    # The good row stays first, so the error must point at line 3, not 2.
+    write_raw(tmp_path, {name: f"{header}\n{row}\n{bad}\n"})
+    with pytest.raises(DataError, match=rf"^{name} line 3: expected {expected} fields to match the header, {got}\.$"):
+        load(tmp_path, config)
+
+
+def test_line_numbers_count_blank_lines_and_quoted_line_breaks(tmp_path, config):
+    header, row = GOOD_ROWS["accounts.csv"]
+    text = f'{header}\n\nacme.example,"Acme\nTranscription",200,Software,false\n\nbad.example,Bad\n'
+    write_raw(tmp_path, {"accounts.csv": text})
+    # Line 1 header, 2 blank, 3-4 the quoted row, 5 blank, 6 the short row.
+    with pytest.raises(DataError, match=r"^accounts\.csv line 6: expected 5 fields to match the header, got 2\.$"):
+        load(tmp_path, config)
+
+
+def test_value_errors_report_the_real_line_after_blank_lines(tmp_path, config):
+    header, row = GOOD_ROWS["users.csv"]
+    write_raw(tmp_path, {"users.csv": f"{header}\n\n\n{row.replace('free', 'enterprise')}\n"})
+    with pytest.raises(DataError, match=r"users\.csv line 4: plan must be free or pro"):
+        load(tmp_path, config)
+
+
+def test_valid_rows_with_quotes_blank_lines_and_extra_columns_still_load(tmp_path, config):
+    accounts = (
+        "domain,company_name,employee_count,industry,has_open_opportunity,notes\n"
+        '\nacme.example,"Acme, Inc.",200,Software,false,"multi\nline note"\n\n'
+    )
+    users = (
+        "user_id,email,signup_date,plan,last_active_date\n"
+        "u1,bob@acme.example,2026-01-01,free,2026-12-01\n"
+        "\n"
+        "u2,ann@acme.example,2026-01-01,pro,2026-12-01\n"
+    )
+    events = (
+        "user_id,date,words_dictated,apps_used,snippets_used,dictionary_words_added,command_mode_used\n"
+        "u1,2026-12-01,1000,2,0,0,0\n"
+        "u2,2026-12-01,500,1,1,0,0\n\n"
+    )
+    data = load(write_raw(tmp_path, {"accounts.csv": accounts, "users.csv": users, "events.csv": events}), config)
+    account = data.accounts["acme.example"]
+    assert account.company_name == "Acme, Inc."
+    assert account.user_ids == ["u1", "u2"]
+    assert [e.words_dictated for e in data.events] == [1000, 500]
+
+
+def test_header_only_files_load_as_empty(tmp_path, config):
+    overrides = {name: header + "\n" for name, (header, _) in GOOD_ROWS.items()}
+    data = load(write_raw(tmp_path, overrides), config)
+    assert (data.accounts, data.users, data.events) == ({}, [], [])
