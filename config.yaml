@@ -7,6 +7,29 @@ weights:
   paid_share: 0.20        # share of the account's users on the Pro plan
   size_fit: 0.20          # how well the company's size matches who sales targets
 
+scoring:
+  top_n: 25                 # how many accounts make the list
+  min_active_users: 2       # fewer active users than this in 14 days: left out as single-user noise
+  active_users_cap: 10      # 10 or more active users in 14 days earns full marks
+  growth_cap: 1.0           # +100% words week over week (or more) earns full marks
+  growth_floor_words: 10000 # last week's words count as at least this, so tiny accounts don't look explosive
+
+# How well a company's size matches who sales targets (0 to 1). Each band covers sizes up to
+# and including up_to; the last band has up_to: null to cover everything bigger.
+# Companies missing from accounts.csv have unknown size and get 0.
+size_bands:
+  - {up_to: 9, fit: 0.1}
+  - {up_to: 49, fit: 0.6}
+  - {up_to: 999, fit: 1.0}
+  - {up_to: 4999, fit: 0.6}
+  - {up_to: null, fit: 0.2}
+
+# Training play: heavy dictation, little use of snippets, custom dictionary or command mode.
+# Flagged separately; it never changes the score.
+training:
+  min_words_per_user: 3000   # average words per active user per active day, last 14 days
+  max_feature_adoption: 0.2  # at most this share of active users tried any power feature
+
 # Personal email domains. Users on these belong to no company and are skipped.
 personal_domains:
   - gmail.com

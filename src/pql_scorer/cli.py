@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import sys
 from datetime import date
 from pathlib import Path
 
 from pql_scorer import generate as gen
+from pql_scorer.config import ConfigError, load_config
+from pql_scorer.load import DataError, load
+from pql_scorer.score import check_can_save, format_report, score_accounts, write_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,11 +31,45 @@ def main(argv: list[str] | None = None) -> int:
         help="Last day of usage history, YYYY-MM-DD (default: %(default)s).",
     )
 
+    score = commands.add_parser("score", help="Rank accounts and write the run to runs/.")
+    score.add_argument("--data", type=Path, default=Path("data"), help="Input folder (default: %(default)s).")
+    score.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
+    score.add_argument("--runs", type=Path, default=Path("runs"), help="Output folder (default: %(default)s).")
+    score.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        default=None,
+        help="Score as of this day, YYYY-MM-DD (default: the latest event date).",
+    )
+    score.add_argument(
+        "--allow-outside-observed-range",
+        action="store_true",
+        help="Save the run even if --as-of is outside the dates of the observed usage events "
+        "(for example a genuinely quiet period). Without it, such a run is refused and nothing is saved.",
+    )
+
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
+
     if args.command == "generate":
         summary = gen.generate(args.out, seed=args.seed, as_of=args.as_of)
         print(
             f"Wrote {summary.accounts} accounts, {summary.users} users and "
             f"{summary.events} events to {summary.out_dir}/"
         )
+        return 0
+
+    try:
+        config = load_config(args.config)
+        data = load(args.data, config)
+        result = score_accounts(data, config, args.as_of)
+        check_can_save(result, args.allow_outside_observed_range)
+    except (ConfigError, DataError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    top_path, training_path = write_run(
+        result, args.runs, allow_outside_observed_range=args.allow_outside_observed_range
+    )
+    print(format_report(result, config))
+    print(f"\nWrote {top_path} and {training_path}")
     return 0

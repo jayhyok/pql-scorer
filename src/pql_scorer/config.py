@@ -19,8 +19,32 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class Scoring:
+    top_n: int  # how many accounts make the list
+    min_active_users: int  # accounts with fewer active users in 14 days are left out
+    active_users_cap: int  # this many active users earns full marks
+    growth_cap: float  # this week-over-week growth (1.0 = +100%) earns full marks
+    growth_floor_words: int  # last week's words count as at least this, so tiny bases don't look explosive
+
+
+@dataclass(frozen=True)
+class SizeBand:
+    up_to: int | None  # largest employee count in the band; None = no upper limit
+    fit: float
+
+
+@dataclass(frozen=True)
+class Training:
+    min_words_per_user: float  # average words per active user per active day, last 14 days
+    max_feature_adoption: float  # share of active users who touched any power feature
+
+
+@dataclass(frozen=True)
 class Config:
     weights: dict[str, float]
+    scoring: Scoring
+    size_bands: tuple[SizeBand, ...]
+    training: Training
     personal_domains: frozenset[str] = field(default_factory=frozenset)
     domain_aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical domain
 
@@ -48,12 +72,22 @@ def parse_config(raw: object, source: str = "config") -> Config:
 
     errors: list[str] = []
     weights = _parse_weights(raw.get("weights"), errors)
+    scoring = _parse_scoring(raw.get("scoring"), errors)
+    size_bands = _parse_size_bands(raw.get("size_bands"), errors)
+    training = _parse_training(raw.get("training"), errors)
     personal = _parse_personal_domains(raw.get("personal_domains"), errors)
     aliases = _parse_aliases(raw.get("domain_aliases"), personal, errors)
 
     if errors:
         raise ConfigError(f"{source} is invalid:\n" + "\n".join(f"  - {e}" for e in errors))
-    return Config(weights=weights, personal_domains=personal, domain_aliases=aliases)
+    return Config(
+        weights=weights,
+        scoring=scoring,
+        size_bands=size_bands,
+        training=training,
+        personal_domains=personal,
+        domain_aliases=aliases,
+    )
 
 
 def normalize_domain(domain: str) -> str:
@@ -89,6 +123,113 @@ def _parse_weights(raw: object, errors: list[str]) -> dict[str, float]:
         if abs(total - 1) > WEIGHT_SUM_TOLERANCE:
             errors.append(f"weights: must add up to 1, but add up to {total:g}.")
     return weights
+
+
+def _number(
+    section: dict,
+    key: str,
+    where: str,
+    errors: list[str],
+    *,
+    integer: bool = False,
+    minimum: float = 0,
+    maximum: float | None = None,
+    above_minimum: bool = False,
+) -> float | None:
+    """A validated number from ``section[key]``, or None (with an error) if it's missing or bad."""
+    if key not in section:
+        errors.append(f"{where}.{key}: missing.")
+        return None
+    value = section[key]
+    kind = "whole number" if integer else "number"
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (integer and not isinstance(value, int))
+        or not math.isfinite(value)
+    ):
+        errors.append(f"{where}.{key}: expected a {kind}, got {value!r}.")
+        return None
+    if value < minimum or (above_minimum and value == minimum):
+        errors.append(f"{where}.{key}: must be {'above' if above_minimum else 'at least'} {minimum}, got {value}.")
+        return None
+    if maximum is not None and value > maximum:
+        errors.append(f"{where}.{key}: must be at most {maximum}, got {value}.")
+        return None
+    return value
+
+
+def _section(raw: object, where: str, keys: tuple[str, ...], errors: list[str]) -> dict | None:
+    if not isinstance(raw, dict):
+        errors.append(f"{where}: expected a mapping with {', '.join(keys)}.")
+        return None
+    unknown = sorted(str(k) for k in raw if k not in keys)
+    if unknown:
+        errors.append(f"{where}: unknown {', '.join(unknown)} (expected {', '.join(keys)}).")
+    return raw
+
+
+def _parse_scoring(raw: object, errors: list[str]) -> Scoring:
+    keys = ("top_n", "min_active_users", "active_users_cap", "growth_cap", "growth_floor_words")
+    section = _section(raw, "scoring", keys, errors)
+    if section is None:
+        return Scoring(25, 1, 1, 1.0, 1)  # placeholder; parse_config raises because errors is non-empty
+    values = [
+        _number(section, "top_n", "scoring", errors, integer=True, minimum=1),
+        _number(section, "min_active_users", "scoring", errors, integer=True, minimum=1),
+        _number(section, "active_users_cap", "scoring", errors, integer=True, minimum=1),
+        _number(section, "growth_cap", "scoring", errors, minimum=0, above_minimum=True),
+        _number(section, "growth_floor_words", "scoring", errors, integer=True, minimum=1),
+    ]
+    if any(v is None for v in values):
+        return Scoring(25, 1, 1, 1.0, 1)
+    top_n, min_active, cap, growth_cap, floor = values
+    return Scoring(int(top_n), int(min_active), int(cap), float(growth_cap), int(floor))
+
+
+def _parse_size_bands(raw: object, errors: list[str]) -> tuple[SizeBand, ...]:
+    shape = "a list of {up_to: <employees or null>, fit: <0 to 1>}, smallest first, last one up_to: null"
+    if not isinstance(raw, list) or not raw:
+        errors.append(f"size_bands: expected {shape}.")
+        return ()
+
+    bands: list[SizeBand] = []
+    for i, item in enumerate(raw):
+        where = f"size_bands[{i}]"
+        section = _section(item, where, ("up_to", "fit"), errors)
+        if section is None:
+            continue
+        fit = _number(section, "fit", where, errors, maximum=1)
+        up_to = section.get("up_to", "missing")
+        if up_to == "missing":
+            errors.append(f"{where}.up_to: missing (use null for no upper limit).")
+            continue
+        if up_to is not None:
+            up_to = _number(section, "up_to", where, errors, integer=True, minimum=0)
+            if up_to is None:
+                continue
+        if fit is not None:
+            bands.append(SizeBand(None if up_to is None else int(up_to), float(fit)))
+
+    if len(bands) == len(raw):
+        limits = [b.up_to for b in bands]
+        if limits[-1] is not None:
+            errors.append("size_bands: the last band must have up_to: null so every size is covered.")
+        if any(limit is None for limit in limits[:-1]):
+            errors.append("size_bands: only the last band can have up_to: null.")
+        finite = [limit for limit in limits if limit is not None]
+        if finite != sorted(set(finite)):
+            errors.append("size_bands: up_to values must increase from one band to the next.")
+    return tuple(bands)
+
+
+def _parse_training(raw: object, errors: list[str]) -> Training:
+    section = _section(raw, "training", ("min_words_per_user", "max_feature_adoption"), errors)
+    if section is None:
+        return Training(0.0, 0.0)
+    words = _number(section, "min_words_per_user", "training", errors, minimum=0, above_minimum=True)
+    adoption = _number(section, "max_feature_adoption", "training", errors, maximum=1)
+    return Training(float(words or 0), float(adoption or 0))
 
 
 def _parse_personal_domains(raw: object, errors: list[str]) -> frozenset[str]:

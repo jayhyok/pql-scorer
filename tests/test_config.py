@@ -18,7 +18,9 @@ def test_valid_config_is_parsed_and_normalized():
 
 
 def test_aliases_and_personal_domains_are_optional():
-    config = parse_config({"weights": WEIGHTS})
+    raw = raw_config()
+    del raw["domain_aliases"], raw["personal_domains"]
+    config = parse_config(raw)
     assert config.domain_aliases == {}
     assert config.personal_domains == frozenset()
 
@@ -104,3 +106,80 @@ def test_repo_config_yaml_is_valid():
     config = load_config(REPO_CONFIG)
     assert set(config.weights) == set(WEIGHTS)
     assert "gmail.com" in config.personal_domains
+
+
+# --- scoring, size bands, training ------------------------------------------
+
+
+def test_scoring_size_bands_and_training_are_parsed():
+    config = parse_config(raw_config())
+    assert config.scoring.top_n == 25
+    assert config.scoring.growth_floor_words == 1000
+    assert [b.up_to for b in config.size_bands] == [9, 49, 999, 4999, None]
+    assert config.training.max_feature_adoption == 0.2
+
+
+@pytest.mark.parametrize("section", ["scoring", "size_bands", "training"])
+def test_sections_are_required(section):
+    raw = raw_config()
+    del raw[section]
+    with pytest.raises(ConfigError, match=section):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("top_n", 0, "top_n: must be at least 1"),
+        ("top_n", 2.5, "top_n: expected a whole number"),
+        ("min_active_users", True, "min_active_users: expected a whole number"),
+        ("growth_cap", 0, "growth_cap: must be above 0"),
+        ("growth_floor_words", -1, "growth_floor_words: must be at least 1"),
+        ("bogus", 1, "scoring: unknown bogus"),
+    ],
+)
+def test_bad_scoring_values_are_rejected(key, value, message):
+    raw = raw_config()
+    raw["scoring"][key] = value
+    with pytest.raises(ConfigError, match=message):
+        parse_config(raw)
+
+
+def test_missing_scoring_value_is_rejected():
+    raw = raw_config()
+    del raw["scoring"]["top_n"]
+    with pytest.raises(ConfigError, match="scoring.top_n: missing"):
+        parse_config(raw)
+
+
+@pytest.mark.parametrize(
+    ("bands", "message"),
+    [
+        ([], "size_bands: expected"),
+        ([{"up_to": 9, "fit": 0.5}], "last band must have up_to: null"),
+        ([{"up_to": None, "fit": 0.5}, {"up_to": None, "fit": 0.5}], "only the last band"),
+        ([{"up_to": 50, "fit": 0.5}, {"up_to": 10, "fit": 0.5}, {"up_to": None, "fit": 0.1}], "must increase"),
+        ([{"up_to": 10, "fit": 0.5}, {"up_to": 10, "fit": 0.5}, {"up_to": None, "fit": 0.1}], "must increase"),
+        ([{"up_to": None, "fit": 1.5}], "fit: must be at most 1"),
+        ([{"fit": 0.5}], "up_to: missing"),
+        ([{"up_to": None}], "fit: missing"),
+    ],
+)
+def test_bad_size_bands_are_rejected(bands, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_config(raw_config(size_bands=bands))
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("min_words_per_user", 0, "must be above 0"),
+        ("max_feature_adoption", 1.5, "must be at most 1"),
+        ("max_feature_adoption", "low", "expected a number"),
+    ],
+)
+def test_bad_training_values_are_rejected(key, value, message):
+    raw = raw_config()
+    raw["training"][key] = value
+    with pytest.raises(ConfigError, match=f"training.{key}: {message}"):
+        parse_config(raw)
