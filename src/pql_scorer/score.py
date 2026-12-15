@@ -347,11 +347,12 @@ def write_run(
 
     Both files are staged under hidden temporary names and swapped in with ``os.replace``, the
     training file first and the top list (the file the next run compares against) last. If saving
-    fails with OSError, the files for that date are as they were before: a previous same-date run
-    is kept, and an earlier-dated comparison base is never touched. RunWriteError means the undo
-    itself failed; the top list is still unchanged then, but the training file may be the new one.
-    This is not a transaction: a crash or kill between the two swaps can leave the new training
-    file next to the old top list.
+    fails with a plain OSError, the files for that date are as they were before: a previous same-date
+    run is kept, and an earlier-dated comparison base is never touched. RunWriteError means the undo
+    itself failed: its message says which files may be from the failed run (the top list included,
+    if so) and which backups were kept. This is not a transaction: a crash or kill between the two
+    swaps, or during the undo, can leave the files mismatched, and concurrent saves of the same
+    date are not coordinated.
     """
     check_can_save(result, allow_outside_observed_range)
     top_path, training_path = run_paths(runs_dir, result.as_of)
@@ -419,52 +420,97 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _save_files(files: list[tuple[Path, list[str], list[list[object]]]]) -> None:
-    """Stage every file, back up the ones being replaced, then swap them in order; undo on failure."""
-    staged: list[Path] = []
+    """Stage every file, back up the ones being replaced, then swap them in order; undo on failure.
+
+    What was swapped in is read from the filesystem, not from bookkeeping: os.replace either moves a
+    staged file into place or leaves it where it was, so a staged file that is gone was swapped in.
+    That stays right even if an interrupt lands just after os.replace returns.
+    """
+    staged: dict[Path, Path] = {}
     backups: dict[Path, Path] = {}
-    replaced: list[Path] = []
     try:
         for path, header, rows in files:
-            staged.append(_stage(path, header, rows))
+            staged[path] = _stage(path, header, rows)
         for path, _, _ in files:
             if path.exists():
-                backup = _hidden_sibling(path, ".bak")
-                shutil.copy2(path, backup)
-                backups[path] = backup
-        for (path, _, _), tmp in zip(files, staged, strict=True):
-            os.replace(tmp, path)
-            replaced.append(path)
+                backups[path] = _hidden_sibling(path, ".bak")  # recorded first, so a partial copy is removed
+                shutil.copy2(path, backups[path])
+        for path, _, _ in files:
+            os.replace(staged[path], path)
     except BaseException as exc:
-        not_restored: list[str] = []
-        for path in reversed(replaced):
-            try:
-                if path in backups:
-                    os.replace(backups[path], path)
-                    del backups[path]
-                else:
-                    path.unlink()
-            except OSError:
-                # Keep its backup (if any): it is now the only copy of the previous file.
-                kept = backups.pop(path, None)
-                not_restored.append(f"{path} (previous version kept as {kept})" if kept else str(path))
-        for leftover in [*staged, *backups.values()]:
-            try:
-                leftover.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if not_restored:
+        problems = _undo([path for path, _, _ in files], staged, backups)
+        if problems:
+            top = files[-1][0]
+            top_note = (
+                f"The top list {top} may be from the failed run, so the next run could compare against it."
+                if any(path == top for path, _ in problems)
+                else f"The top list {top} is unchanged."
+            )
             raise RunWriteError(
-                f"saving the run failed ({exc}), and undoing it failed too: {'; '.join(not_restored)} may be "
-                f"from the failed run. The top list {files[-1][0]} was not changed. Rerun the same command "
-                "to save the run again."
+                f"saving the run failed ({exc}), and undoing it failed too. "
+                + " ".join(note for _, note in problems)
+                + f" {top_note} Keep any backup named above until you have checked these files; rerunning "
+                "the same command saves the run again. This assumes no other save of the same date ran at "
+                "the same time."
             ) from exc
         raise
     _fsync_dir(files[-1][0].parent)
-    for backup in backups.values():
+    for path, backup in backups.items():
         try:
             backup.unlink()
         except OSError:
-            log.warning("couldn't remove the backup file %s; it is safe to delete.", backup)
+            log.warning(
+                "the run was saved, but the backup %s (the version of %s from before this save) couldn't be "
+                "removed. It may be the only copy of that earlier version: keep it until you've checked it.",
+                backup,
+                path.name,
+            )
+
+
+def _undo(paths: list[Path], staged: dict[Path, Path], backups: dict[Path, Path]) -> list[tuple[Path, str]]:
+    """Put back every file that was swapped in; return (path, note) for each one that may not be back.
+
+    Backups of files that may not be back are kept on disk and named in the note.
+    """
+    problems: list[tuple[Path, str]] = []
+    kept: set[Path] = set()
+    for path in reversed(paths):
+        tmp, backup = staged.get(path), backups.get(path)
+        if tmp is None:
+            continue  # never staged, so never swapped in
+        try:
+            os.stat(tmp)
+            continue  # still staged: this file was never swapped in
+        except FileNotFoundError:
+            pass  # swapped in: put the previous version back
+        except OSError:
+            problems.append((path, f"Couldn't tell whether {path} was replaced."))
+            kept.add(path)
+            continue
+        try:
+            if backup is not None:
+                os.replace(backup, path)
+                del backups[path]
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            if backup is not None:
+                problems.append((path, f"{path} may be from the failed run; its previous version is kept as {backup}."))
+                kept.add(path)
+            else:
+                problems.append((path, f"{path} is from the failed run (it didn't exist before this save)."))
+    for tmp in staged.values():
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for path, backup in backups.items():
+        if path not in kept:  # the original was never replaced, so this copy is redundant
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return problems
 
 
 def _flag(domain: str, new_domains: Collection[str] | None) -> str:
