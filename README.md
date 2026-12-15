@@ -73,4 +73,20 @@ uv run pql-scorer score --data data/ --only-new   # print only accounts new sinc
 
 **Run order matters.** Each run compares against the newest saved run dated *before* it, and its `new_to_top_n` flags are fixed when it is written. If you later add or redo a run for an earlier date (a backfill), newer run files are not recalculated: their flags still reflect the comparison made when they were written. To rebuild a consistent history, rerun the dates in order from oldest to newest.
 
-A damaged previous run file (rows that don't match the header, or an empty domain) stops the run with the file and line, rather than guessing. Fix or remove that file and rerun.
+**Damaged earlier runs stop the run instead of being guessed at.** The run stops with an error naming the file and line, and nothing is saved, if the earlier run file:
+- has rows that don't match the header, an empty domain, or an account (any of its domains) listed twice
+- repeats a header column
+- has a rank that isn't a unique positive whole number
+- isn't UTF-8 text
+- can't be read, or the runs folder can't be read
+
+Fix the file or move it out of the runs folder, then rerun.
+
+These still count as valid comparison bases:
+- a header-only file: a run where no account qualified, so everything this run counts as new
+- older files without `rank` or `domains` columns
+- files with extra columns
+- files with ranks out of order
+- files saved with a UTF-8 BOM by a spreadsheet app
+
+Hidden `.tmp` and `.bak` files are never read as runs.

@@ -1,11 +1,12 @@
 import csv
+import os
 from datetime import date
 from pathlib import Path
 
 import pytest
 
 from pql_scorer import cli
-from pql_scorer.diff import compare, find_previous_run, format_diff
+from pql_scorer.diff import FIX_HINT, RunFileError, compare, find_previous_run, format_diff
 from pql_scorer.load import Account
 from pql_scorer.score import AccountScore, Result, write_run
 
@@ -218,7 +219,8 @@ def test_cli_runs_path_that_is_a_file_exits_2(tmp_path, capsys):
     not_a_folder.write_text("")
     assert cli.main(cli_args(tmp_path, "--runs", str(not_a_folder))) == 2
     err = capsys.readouterr().err
-    assert err.startswith("error: can't write the run files to") and "Traceback" not in err
+    assert err.startswith("error: can't save the run to") and "Traceback" not in err
+    assert "The run files for 2026-12-01 are as they were." in err
 
 
 def test_refused_run_never_becomes_the_comparison_base(tmp_path, capsys):
@@ -244,3 +246,182 @@ def test_acknowledged_quiet_run_is_saved_and_compared_against(tmp_path, capsys):
     assert "Note: 2026-12-20 is outside the observed event dates" in out
     assert "compared with 2026-12-01" in out
     assert len((runs / "2026-12-20.csv").read_text().splitlines()) == 1  # a real, empty quiet-period list
+
+
+# --- previous run files: refuse what write_run can't produce, accept what it can ----------------
+
+H = "rank,domain,company_name,domains\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("", "not a pql-scorer run file \\(no domain column\\)"),
+        ("rank,company_name\n1,A\n", "no domain column"),
+        (H + "1,a.example,A,a.example\n2,A.Example,A2,\n", "line 3: domain a.example already appears on line 2"),
+        (
+            H + "1,a.example,A,a.example;x.example\n2,x.example,X,\n",
+            "line 3: domain x.example already appears on line 2",
+        ),
+        (
+            "rank,domain,domain,company_name\n1,a.example,b.example,A\n",
+            "line 1: column\\(s\\) domain appear more than once",
+        ),
+        (H + "one,a.example,A,\n", "line 2: rank 'one' is not a positive whole number"),
+        (H + "0,a.example,A,\n", "line 2: rank '0' is not a positive whole number"),
+        (H + "-1,a.example,A,\n", "line 2: rank '-1' is not a positive whole number"),
+        (H + ",a.example,A,\n", "line 2: rank '' is not a positive whole number"),
+        (H + "1.5,a.example,A,\n", "line 2: rank '1.5' is not a positive whole number"),
+        (H + "\u00b2,a.example,A,\n", "line 2: rank '\u00b2' is not a positive whole number"),
+        (H + "1,a.example,A,\n1,b.example,B,\n", "line 3: rank 1 is repeated \\(also on line 2\\)"),
+    ],
+)
+def test_malformed_previous_run_is_refused_never_guessed(tmp_path, body, message):
+    path = tmp_path / "2026-11-24.csv"
+    path.write_text(body, encoding="utf-8")
+    with pytest.raises(RunFileError, match=message) as excinfo:
+        compare(result(scored("a.example"), scored("b.example")), tmp_path)  # no RunDiff, so nothing invented
+    assert str(path) in str(excinfo.value) and FIX_HINT in str(excinfo.value)
+
+
+def test_header_only_previous_run_is_valid(tmp_path):
+    (tmp_path / "2026-11-24.csv").write_text(H)
+    diff = compare(result(scored("a.example"), scored("b.example")), tmp_path)
+    assert not diff.first_run  # compared with a real (empty) run, not treated as "no earlier run"
+    assert diff.new == {"a.example", "b.example"} and diff.dropped == ()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "domain,company_name\nA.EXAMPLE ,A\n",  # older file: no rank or domains column; case and spaces normalized
+        H + "2,a.example,A,a.example\n1,gone.example,Gone,\n",  # ranks out of order: membership is what counts
+        H.replace("domains", "domains,new_to_top_n,future_column")
+        + "1,a.example,A,a.example,true,x\n2,gone.example,Gone,,false,y\n",
+        "\ufeff" + H + "1,a.example,A,a.example\n2,gone.example,Gone,\n",  # BOM from a spreadsheet app
+    ],
+    ids=["older-columns", "ranks-out-of-order", "extra-columns", "utf8-bom"],
+)
+def test_legitimate_previous_runs_still_compare(tmp_path, body):
+    (tmp_path / "2026-11-24.csv").write_text(body, encoding="utf-8")
+    diff = compare(result(scored("a.example"), scored("b.example")), tmp_path)
+    assert diff.new == {"b.example"}
+    assert [d for d, _ in diff.dropped] == (["gone.example"] if "gone" in body else [])
+
+
+def test_previous_run_that_is_not_utf8_is_refused(tmp_path):
+    (tmp_path / "2026-11-24.csv").write_bytes((H + "1,a.example,Caf\xe9,\n").encode("latin-1"))
+    with pytest.raises(RunFileError, match=r"not UTF-8 text \(bad byte at position \d+\).*CSV UTF-8"):
+        compare(result(scored("a.example")), tmp_path)
+
+
+def chmod_blocks_reading(path):
+    """True if removing permissions really blocks reading here (not, for example, when running as root)."""
+    return os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0
+
+
+@pytest.mark.skipif(not chmod_blocks_reading(None), reason="needs POSIX permissions and a non-root user")
+def test_unreadable_previous_run_is_refused(tmp_path):
+    path = tmp_path / "2026-11-24.csv"
+    path.write_text(H)
+    path.chmod(0)
+    try:
+        with pytest.raises(
+            RunFileError, match=r"can't read .*2026-11-24\.csv: Permission denied\. Check its permissions"
+        ):
+            compare(result(scored("a.example")), tmp_path)
+    finally:
+        path.chmod(0o644)
+
+
+@pytest.mark.skipif(not chmod_blocks_reading(None), reason="needs POSIX permissions and a non-root user")
+def test_unreadable_runs_folder_is_refused(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    runs.chmod(0)
+    try:
+        with pytest.raises(RunFileError, match="can't read the runs folder .*: Permission denied"):
+            find_previous_run(runs, AS_OF)
+    finally:
+        runs.chmod(0o755)
+
+
+def test_hidden_leftovers_from_a_killed_save_are_never_read_as_runs(tmp_path):
+    (tmp_path / "2026-11-20.csv").write_text(H)
+    for name in [".2026-11-30.csv.ab12cd34.tmp", ".2026-11-29.csv.ab12cd34.bak", ".2026-11-28.csv"]:
+        (tmp_path / name).write_text("garbage\n")
+    assert find_previous_run(tmp_path, AS_OF).name == "2026-11-20.csv"
+
+
+# --- CLI: malformed or unreadable previous runs, and failed saves -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (H + "1,a.example,A,\n2,a.example,A,\n", "line 3: domain a.example already appears on line 2"),
+        ("rank,domain,domain\n1,a.example,b.example\n", "line 1: column(s) domain appear more than once"),
+        (H + "x,a.example,A,\n", "line 2: rank 'x' is not a positive whole number"),
+        (b"\xff\xfe", "not UTF-8 text"),
+    ],
+    ids=["duplicate-domain", "duplicate-header", "bad-rank", "encoding"],
+)
+def test_cli_refuses_malformed_previous_run_and_saves_nothing(tmp_path, capsys, body, message):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    previous = runs / "2026-11-24.csv"
+    previous.write_bytes(body if isinstance(body, bytes) else body.encode())
+    before = previous.read_bytes()
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and message in err and FIX_HINT in err and "Traceback" not in err
+    assert sorted(p.name for p in runs.iterdir()) == ["2026-11-24.csv"]  # no new run saved
+    assert previous.read_bytes() == before  # the existing file is left alone
+
+
+@pytest.mark.skipif(not chmod_blocks_reading(None), reason="needs POSIX permissions and a non-root user")
+def test_cli_unreadable_previous_run_exits_2(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    previous = runs / "2026-11-24.csv"
+    previous.write_text(H)
+    previous.chmod(0)
+    try:
+        assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    finally:
+        previous.chmod(0o644)
+    err = capsys.readouterr().err
+    assert "can't read" in err and "Permission denied" in err and "Traceback" not in err
+    assert sorted(p.name for p in runs.iterdir()) == ["2026-11-24.csv"]
+
+
+def test_cli_header_only_previous_run_compares_normally(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "2026-11-24.csv").write_text(H)
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 0
+    out = capsys.readouterr().out
+    assert "New this run (compared with 2026-11-24): 25 account(s)" in out
+    assert "Nobody dropped out since 2026-11-24." in out
+
+
+def test_cli_save_failure_whose_undo_also_fails_says_what_may_be_wrong(tmp_path, capsys, monkeypatch):
+    from pql_scorer import score as sc
+
+    runs = tmp_path / "runs"
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 0  # an existing same-date run
+    capsys.readouterr()
+    real = sc.os.replace
+    calls = {"n": 0}
+
+    def failing(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] in (2, 3):  # the top list swap fails, then restoring the training file fails
+            raise OSError(5, "injected")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sc.os, "replace", failing)
+    assert cli.main(cli_args(tmp_path, "--runs", str(runs))) == 2
+    err = capsys.readouterr().err
+    assert "undoing it failed too" in err and "2026-12-01_training.csv may be from the failed run" in err
+    assert "is unchanged" in err and "are as they were" not in err

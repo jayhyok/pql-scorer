@@ -12,7 +12,7 @@ from pql_scorer import generate as gen
 from pql_scorer.config import ConfigError, load_config
 from pql_scorer.diff import compare, format_diff
 from pql_scorer.load import DataError, load
-from pql_scorer.score import check_can_save, format_report, score_accounts, write_run
+from pql_scorer.score import RunWriteError, check_can_save, format_report, score_accounts, write_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -78,8 +78,15 @@ def main(argv: list[str] | None = None) -> int:
         top_path, training_path = write_run(
             result, args.runs, diff.new, allow_outside_observed_range=args.allow_outside_observed_range
         )
-    except OSError as exc:
-        print(f"error: can't write the run files to {args.runs}: {exc.strerror or exc}", file=sys.stderr)
+    except RunWriteError as exc:  # the save failed and so did its undo: say exactly what may be wrong
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:  # the save failed and was undone
+        print(
+            f"error: can't save the run to {args.runs}: {exc.strerror or exc}. "
+            f"The run files for {result.as_of.isoformat()} are as they were.",
+            file=sys.stderr,
+        )
         return 2
     if args.only_new:
         print(format_diff(diff, result, only_new=True))
