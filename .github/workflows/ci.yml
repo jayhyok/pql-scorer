@@ -8,9 +8,19 @@ on:
 permissions:
   contents: read
 
+# Pull requests: one group per PR, so a newer run cancels the older one (this also stops the duplicate
+# runs seen when a stacked base and head update together). Pushes to main: one group per commit, so
+# no main run is ever cancelled or replaced, even by a quick second push (a shared group would let a
+# newer pending run replace an older pending one).
+concurrency:
+  group: ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('push-{0}', github.sha) }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A full run takes about a minute; stop a hung job long before GitHub's 6-hour default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
