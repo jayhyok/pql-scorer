@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pql_scorer import generate as gen
 from pql_scorer.config import ConfigError, load_config
+from pql_scorer.diff import compare, format_diff
 from pql_scorer.load import DataError, load
 from pql_scorer.score import format_report, score_accounts, write_run
 
@@ -41,6 +42,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Score as of this day, YYYY-MM-DD (default: the latest event date).",
     )
+    score.add_argument(
+        "--only-new",
+        action="store_true",
+        help="Print only accounts new to the top list since the previous run (the run file still has all).",
+    )
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
@@ -57,10 +63,16 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         data = load(args.data, config)
         result = score_accounts(data, config, args.as_of)
+        diff = compare(result, args.runs)
     except (ConfigError, DataError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    top_path, training_path = write_run(result, args.runs)
-    print(format_report(result, config))
+    top_path, training_path = write_run(result, args.runs, diff.new)
+    if args.only_new:
+        print(format_diff(diff, result, only_new=True))
+    else:
+        print(format_report(result, config))
+        print()
+        print(format_diff(diff, result))
     print(f"\nWrote {top_path} and {training_path}")
     return 0

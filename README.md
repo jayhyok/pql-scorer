@@ -37,3 +37,13 @@ uv run pql-scorer score --data data/ [--as-of 2026-12-01] [--config config.yaml]
 Prints the top accounts with a one-line "why now" each, plus a separate **training play** list (heavy dictation, little use of snippets, custom dictionary or command mode). It writes `runs/<as_of>.csv` and `runs/<as_of>_training.csv` (gitignored). `--as-of` defaults to the latest event date.
 
 Each account gets four signals, each scaled 0–1 against fixed caps in `config.yaml`: active users in the last 14 days, week-over-week growth in words dictated, share of users on Pro, and company-size fit. The score is `100 × Σ weight × signal`. Accounts with an open opportunity, or with fewer than `min_active_users` active users, are left out. All weights, caps and thresholds live in `config.yaml`.
+
+## Comparing with the last run
+
+Each `score` run compares its top list with the newest earlier run in `runs/` and prints which accounts are new to the list and which dropped out. Accounts match on any shared domain, so adding a domain alias doesn't make a company look new. The run file's `new_to_top_n` column marks new accounts; on the first run, every account counts as new.
+
+```bash
+uv run pql-scorer score --data data/ --only-new   # print only accounts new since the last run
+```
+
+`--only-new` filters what's printed. The run file still holds the full list, because the next run compares against it.

@@ -11,6 +11,7 @@ separately and never changes the score.
 from __future__ import annotations
 
 import csv
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -32,6 +33,7 @@ RUN_COLUMNS = (
     "size_fit",
     "why_now",
     "domains",
+    "new_to_top_n",
 )
 TRAINING_COLUMNS = (
     "rank",
@@ -255,8 +257,14 @@ def run_paths(runs_dir: Path | str, as_of: date) -> tuple[Path, Path]:
     return runs_dir / f"{as_of.isoformat()}.csv", runs_dir / f"{as_of.isoformat()}_training.csv"
 
 
-def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
-    """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths."""
+def write_run(
+    result: Result, runs_dir: Path | str, new_domains: Collection[str] | None = None
+) -> tuple[Path, Path]:
+    """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths.
+
+    ``new_domains`` fills the new_to_top_n column; it is left blank when not given.
+    The run file always holds the full top list, because the next run compares against it.
+    """
     top_path, training_path = run_paths(runs_dir, result.as_of)
     top_path.parent.mkdir(parents=True, exist_ok=True)
     with top_path.open("w", newline="") as f:
@@ -266,7 +274,7 @@ def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
             writer.writerow(
                 [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
                 + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
-                + [s.why_now, ";".join(s.account.domains)]
+                + [s.why_now, ";".join(s.account.domains), _flag(s.account.domain, new_domains)]
             )
     with training_path.open("w", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
@@ -286,6 +294,12 @@ def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
                 ]
             )
     return top_path, training_path
+
+
+def _flag(domain: str, new_domains: Collection[str] | None) -> str:
+    if new_domains is None:
+        return ""
+    return "true" if domain in new_domains else "false"
 
 
 def format_report(result: Result, config: Config) -> str:
