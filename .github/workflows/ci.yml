@@ -36,4 +36,4 @@ jobs:
           uv run --locked pql-scorer generate --seed 42 --out data/
           uv run --locked pql-scorer score --data data/
           test "$(wc -l < runs/2026-12-01.csv)" -eq 26  # header + top 25
-          test -s runs/2026-12-01_training.csv
+          test "$(wc -l < runs/2026-12-01_training.csv)" -ge 2  # header + at least one training lead
