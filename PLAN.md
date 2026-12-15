@@ -4,7 +4,7 @@
 RevOps needs a ranked list of accounts that sales should contact, based on product usage (PQLs). The repo is empty apart from an uncommitted `CLAUDE.md`. We'll build it in 5 small PRs, following the CLAUDE.md rules: weights live in `config.yaml`, no real data or secrets, one feature per branch and PR.
 
 ## Status
-Step 0 and PR 1 are merged into `main`. PR 2 is in progress on `feat/load-rollup`.
+Step 0 and PR 1 are merged into `main`. PRs 2–5 are built as stacked branches (`feat/load-rollup` → `feat/scoring` → `feat/diff` → `ci/github-actions`), to be merged in that order.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)
 `main` has no commits, so PRs have nothing to target yet. Make one initial commit containing:
@@ -93,6 +93,8 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
   - Output: a separate "Training play" section in the console and `runs/<as_of>_training.csv`, sorted by words dictated. An account can be on both lists.
 - Output: `runs/<as_of>.csv` (rank, domain, company, score, the four signals, why_now), plus a console table.
 - CLI: `uv run pql-scorer score --data data/ [--as-of 2026-12-01]`
+- As built: settings live under `scoring` (`top_n`, `min_active_users`, `active_users_cap`, `growth_cap`, `growth_floor_words`), `size_bands` and `training` in `config.yaml`, all validated. On seed 42 all 8 hot accounts rank 1–8, Acme appears once with both domains, and the training list is exactly the 3 planted accounts.
+- **Open question:** an "active user" is anyone with one event in 14 days. On seed 42 a dormant account (6 users, one visit each, mostly last week) reaches rank 21. Counting only users active on 2+ days, or raising `growth_floor_words`, would stop that; it's a product call. Compared over 21 seeds: a 2-day rule keeps every hot account's rank and removes that rare dormant case, but leaves out about 8 more accounts per run and doesn't count half of users who signed up in the last 3 days. Default left at 1 day pending a decision.
 - Tests (hand-built fixtures in `conftest.py`, not the generator): each signal's math, zero last-week usage, caps, open-opportunity exclusion, a weight change in config changing the ranking, top-N cutoff, why-now text; for the training play, each threshold edge, the flag never changing the score, and its why-now text.
 
 ## PR 4: Diff vs last run (`feat/diff`)

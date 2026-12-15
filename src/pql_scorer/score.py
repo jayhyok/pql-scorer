@@ -1,0 +1,312 @@
+"""Score accounts, pick the top N, and flag the training play.
+
+Every signal is scaled to 0–1 against fixed caps from config (not against the
+other accounts), so an account's score doesn't move just because other accounts
+changed. That keeps runs comparable for the diff against the last run.
+
+The training play (heavy dictation, little power-feature use) is computed
+separately and never changes the score.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
+from pathlib import Path
+
+from pql_scorer.config import WEIGHT_NAMES, Config, SizeBand
+from pql_scorer.load import Account, Dataset
+
+WINDOW_DAYS = 14
+WEEK_DAYS = 7
+
+RUN_COLUMNS = (
+    "rank",
+    "domain",
+    "company_name",
+    "score",
+    "active_users_14d",
+    "wow_growth",
+    "paid_share",
+    "size_fit",
+    "why_now",
+    "domains",
+)
+TRAINING_COLUMNS = (
+    "rank",
+    "domain",
+    "company_name",
+    "active_users_14d",
+    "words_14d",
+    "words_per_user_day",
+    "feature_adoption",
+    "why_now",
+    "domains",
+)
+
+
+@dataclass
+class _Usage:
+    """One account's raw usage in the 14-day window."""
+
+    active_users: set[str] = field(default_factory=set)
+    feature_users: set[str] = field(default_factory=set)
+    user_days: int = 0  # (user, day) pairs with an event
+    words_14d: int = 0
+    words_this_week: int = 0
+    words_last_week: int = 0
+
+
+@dataclass(frozen=True)
+class AccountScore:
+    account: Account
+    active_users_14d: int
+    words_this_week: int
+    words_last_week: int
+    pro_users: int
+    total_users: int
+    signals: dict[str, float]  # each 0–1
+    score: float  # 0–100
+    why_now: str
+
+
+@dataclass(frozen=True)
+class TrainingLead:
+    account: Account
+    active_users_14d: int
+    feature_users: int
+    words_14d: int
+    words_per_user_day: float
+    why_now: str
+
+    @property
+    def feature_adoption(self) -> float:
+        return self.feature_users / self.active_users_14d
+
+
+@dataclass(frozen=True)
+class Result:
+    as_of: date
+    top: list[AccountScore]  # best first, at most top_n
+    training: list[TrainingLead]  # most words first
+    scored: int  # accounts that passed the filters
+    skipped_open_opportunity: int
+    skipped_few_users: int
+
+
+def default_as_of(data: Dataset) -> date:
+    """The latest event date, so the same data always scores the same way."""
+    if not data.events:
+        raise ValueError("No usage events to score.")
+    return max(e.date for e in data.events)
+
+
+def size_fit(employee_count: int | None, bands: tuple[SizeBand, ...]) -> float:
+    if employee_count is None:
+        return 0.0
+    for band in bands:
+        if band.up_to is None or employee_count <= band.up_to:
+            return band.fit
+    return 0.0
+
+
+def score_accounts(data: Dataset, config: Config, as_of: date | None = None) -> Result:
+    as_of = as_of or default_as_of(data)
+    usage = _usage_by_account(data, as_of)
+    pro_users: dict[str, int] = {}
+    for user in data.users:
+        if user.plan == "pro":
+            pro_users[user.account_domain] = pro_users.get(user.account_domain, 0) + 1
+
+    scored: list[AccountScore] = []
+    training: list[TrainingLead] = []
+    skipped_open = skipped_small = 0
+    for domain, account in data.accounts.items():
+        u = usage.get(domain, _Usage())
+        if account.has_open_opportunity:
+            skipped_open += 1
+            continue
+        if len(u.active_users) < config.scoring.min_active_users:
+            skipped_small += 1
+            continue
+        scored.append(_score(account, u, pro_users.get(domain, 0), config))
+        lead = _training_lead(account, u, config)
+        if lead:
+            training.append(lead)
+
+    scored.sort(key=lambda s: (-s.score, s.account.domain))
+    training.sort(key=lambda t: (-t.words_14d, t.account.domain))
+    return Result(
+        as_of=as_of,
+        top=scored[: config.scoring.top_n],
+        training=training,
+        scored=len(scored),
+        skipped_open_opportunity=skipped_open,
+        skipped_few_users=skipped_small,
+    )
+
+
+def _usage_by_account(data: Dataset, as_of: date) -> dict[str, _Usage]:
+    window_start = as_of - timedelta(days=WINDOW_DAYS - 1)
+    week_start = as_of - timedelta(days=WEEK_DAYS - 1)
+    usage: dict[str, _Usage] = {}
+    seen_days: set[tuple[str, date]] = set()
+    for e in data.events:
+        if not window_start <= e.date <= as_of:
+            continue
+        u = usage.setdefault(e.account_domain, _Usage())
+        u.active_users.add(e.user_id)
+        if e.snippets_used or e.dictionary_words_added or e.command_mode_used:
+            u.feature_users.add(e.user_id)
+        if (e.user_id, e.date) not in seen_days:
+            seen_days.add((e.user_id, e.date))
+            u.user_days += 1
+        u.words_14d += e.words_dictated
+        if e.date >= week_start:
+            u.words_this_week += e.words_dictated
+        else:
+            u.words_last_week += e.words_dictated
+    return usage
+
+
+def _score(account: Account, u: _Usage, pro: int, config: Config) -> AccountScore:
+    s = config.scoring
+    active = len(u.active_users)
+    total_users = len(account.user_ids)
+    growth = (u.words_this_week - u.words_last_week) / max(u.words_last_week, s.growth_floor_words)
+    signals = {
+        "active_users_14d": min(active / s.active_users_cap, 1.0),
+        "wow_growth": min(max(growth, 0.0), s.growth_cap) / s.growth_cap,
+        "paid_share": pro / total_users if total_users else 0.0,
+        "size_fit": size_fit(account.employee_count, config.size_bands),
+    }
+    score = 100 * sum(config.weights[name] * signals[name] for name in WEIGHT_NAMES)
+    result = AccountScore(
+        account=account,
+        active_users_14d=active,
+        words_this_week=u.words_this_week,
+        words_last_week=u.words_last_week,
+        pro_users=pro,
+        total_users=total_users,
+        signals=signals,
+        score=round(score, 1),
+        why_now="",
+    )
+    return replace(result, why_now=_why_now(result, config))
+
+
+def _why_now(s: AccountScore, config: Config) -> str:
+    """The two signals that added the most to the score, in plain words with the real numbers."""
+    contributions = sorted(
+        ((config.weights[name] * s.signals[name], i, name) for i, name in enumerate(WEIGHT_NAMES)),
+        key=lambda c: (-c[0], c[1]),
+    )
+    parts = [_describe(name, s) for value, _, name in contributions[:2] if value > 0]
+    if not parts:
+        return "No strong signal yet."
+    text = "; ".join(parts)
+    return text[0].upper() + text[1:] + "."
+
+
+def _describe(name: str, s: AccountScore) -> str:
+    if name == "active_users_14d":
+        people = "user" if s.active_users_14d == 1 else "users"
+        return f"{s.active_users_14d} active {people} in the last 14 days"
+    if name == "wow_growth":
+        if s.words_last_week == 0:
+            return f"{s.words_this_week:,} words dictated this week, none the week before"
+        change = round(100 * (s.words_this_week - s.words_last_week) / s.words_last_week)
+        return f"usage up {change}% week over week"
+    if name == "paid_share":
+        return f"{s.pro_users} of {s.total_users} users on Pro"
+    strength = "strong" if s.signals["size_fit"] >= 0.8 else "partial"
+    return f"{s.account.employee_count:,}-person company, a {strength} size fit"
+
+
+def _training_lead(account: Account, u: _Usage, config: Config) -> TrainingLead | None:
+    active = len(u.active_users)
+    if not active or not u.user_days:
+        return None
+    per_user_day = u.words_14d / u.user_days
+    adoption = len(u.feature_users) / active
+    t = config.training
+    if per_user_day < t.min_words_per_user or adoption > t.max_feature_adoption:
+        return None
+    rounded = round(per_user_day, -2)
+    tried = len(u.feature_users)
+    if tried == 0:
+        usage = f"none of the {active} active users has"
+    else:
+        usage = f"only {tried} of {active} active users {'has' if tried == 1 else 'have'}"
+    why = (
+        f"Heavy dictation (about {rounded:,.0f} words per user per day) but {usage} "
+        "tried snippets, dictionary or command mode."
+    )
+    return TrainingLead(account, active, tried, u.words_14d, per_user_day, why)
+
+
+# --- output ------------------------------------------------------------------
+
+
+def run_paths(runs_dir: Path | str, as_of: date) -> tuple[Path, Path]:
+    runs_dir = Path(runs_dir)
+    return runs_dir / f"{as_of.isoformat()}.csv", runs_dir / f"{as_of.isoformat()}_training.csv"
+
+
+def write_run(result: Result, runs_dir: Path | str) -> tuple[Path, Path]:
+    """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths."""
+    top_path, training_path = run_paths(runs_dir, result.as_of)
+    top_path.parent.mkdir(parents=True, exist_ok=True)
+    with top_path.open("w", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(RUN_COLUMNS)
+        for rank, s in enumerate(result.top, start=1):
+            writer.writerow(
+                [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
+                + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
+                + [s.why_now, ";".join(s.account.domains)]
+            )
+    with training_path.open("w", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(TRAINING_COLUMNS)
+        for rank, t in enumerate(result.training, start=1):
+            writer.writerow(
+                [
+                    rank,
+                    t.account.domain,
+                    t.account.company_name,
+                    t.active_users_14d,
+                    t.words_14d,
+                    f"{t.words_per_user_day:.0f}",
+                    f"{t.feature_adoption:.3f}",
+                    t.why_now,
+                    ";".join(t.account.domains),
+                ]
+            )
+    return top_path, training_path
+
+
+def format_report(result: Result, config: Config) -> str:
+    lines = [f"Top {len(result.top)} accounts to contact (as of {result.as_of.isoformat()})", ""]
+    if result.top:
+        width = max(len(s.account.company_name) for s in result.top)
+        lines.append(f"{'#':>3}  {'Company':<{width}}  {'Score':>5}  Why now")
+        for rank, s in enumerate(result.top, start=1):
+            lines.append(f"{rank:>3}  {s.account.company_name:<{width}}  {s.score:>5.1f}  {s.why_now}")
+    else:
+        lines.append("  No accounts qualified.")
+
+    lines += ["", f"Training play: {len(result.training)} account(s) to offer free power-feature training", ""]
+    for t in result.training:
+        lines.append(f"  - {t.account.company_name}: {t.why_now}")
+    if not result.training:
+        lines.append("  None this run.")
+
+    lines += [
+        "",
+        f"Scored {result.scored} accounts. Left out: {result.skipped_open_opportunity} with an open "
+        f"opportunity, {result.skipped_few_users} with fewer than "
+        f"{config.scoring.min_active_users} active users in the last 14 days.",
+    ]
+    return "\n".join(lines)
