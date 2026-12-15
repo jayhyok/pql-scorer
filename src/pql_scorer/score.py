@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
+import secrets
+import shutil
 from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
@@ -324,6 +327,10 @@ def check_can_save(result: Result, allow_outside_observed_range: bool = False) -
         )
 
 
+class RunWriteError(OSError):
+    """Saving failed *and* undoing the partial save failed, so the run files may not match each other."""
+
+
 def write_run(
     result: Result,
     runs_dir: Path | str,
@@ -337,37 +344,194 @@ def write_run(
     The run file always holds the full top list, because the next run compares against it.
     Refuses, before writing anything, a run outside the observed event dates unless
     ``allow_outside_observed_range`` is True (see ``check_can_save``).
+
+    Both files are staged under hidden temporary names and swapped in with ``os.replace``, the
+    training file first and the top list (the file the next run compares against) last. If saving
+    fails with a plain OSError, the files for that date are as they were before: a previous same-date
+    run is kept, and an earlier-dated comparison base is never touched. RunWriteError means the undo
+    itself failed: its message says which files may be from the failed run (the top list included,
+    if so) and which backups were kept. This is not a transaction: a crash or kill between the two
+    swaps, or during the undo, can leave the files mismatched, and concurrent saves of the same
+    date are not coordinated.
     """
     check_can_save(result, allow_outside_observed_range)
     top_path, training_path = run_paths(runs_dir, result.as_of)
+    top_rows = [
+        [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
+        + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
+        + [s.why_now, ";".join(s.account.domains), _flag(s.account.domain, new_domains)]
+        for rank, s in enumerate(result.top, start=1)
+    ]
+    training_rows = [
+        [
+            rank,
+            t.account.domain,
+            t.account.company_name,
+            t.active_users_14d,
+            t.words_14d,
+            f"{t.words_per_user_day:.0f}",
+            f"{t.feature_adoption:.3f}",
+            t.why_now,
+            ";".join(t.account.domains),
+        ]
+        for rank, t in enumerate(result.training, start=1)
+    ]
     top_path.parent.mkdir(parents=True, exist_ok=True)
-    with top_path.open("w", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(RUN_COLUMNS)
-        for rank, s in enumerate(result.top, start=1):
-            writer.writerow(
-                [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
-                + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
-                + [s.why_now, ";".join(s.account.domains), _flag(s.account.domain, new_domains)]
-            )
-    with training_path.open("w", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(TRAINING_COLUMNS)
-        for rank, t in enumerate(result.training, start=1):
-            writer.writerow(
-                [
-                    rank,
-                    t.account.domain,
-                    t.account.company_name,
-                    t.active_users_14d,
-                    t.words_14d,
-                    f"{t.words_per_user_day:.0f}",
-                    f"{t.feature_adoption:.3f}",
-                    t.why_now,
-                    ";".join(t.account.domains),
-                ]
-            )
+    # Order matters: the top list goes last, so it only changes once everything else has succeeded.
+    _save_files([(training_path, TRAINING_COLUMNS, training_rows), (top_path, RUN_COLUMNS, top_rows)])
     return top_path, training_path
+
+
+def _write_rows(f, header: list[str], rows: list[list[object]]) -> None:
+    writer = csv.writer(f, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+
+
+def _hidden_sibling(path: Path, suffix: str) -> Path:
+    # Starts with "." and doesn't end in ".csv", so it can never be mistaken for a run file.
+    return path.with_name(f".{path.name}.{secrets.token_hex(4)}{suffix}")
+
+
+def _stage(path: Path, header: list[str], rows: list[list[object]]) -> Path:
+    tmp = _hidden_sibling(path, ".tmp")
+    try:
+        with tmp.open("x", newline="", encoding="utf-8") as f:
+            _write_rows(f, header, rows)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return  # not supported on every platform (e.g. Windows); best effort
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _save_files(files: list[tuple[Path, list[str], list[list[object]]]]) -> None:
+    """Stage every file, back up the ones being replaced, then swap them in order; undo on failure.
+
+    What was swapped in is read from the filesystem, not from bookkeeping: os.replace either moves a
+    staged file into place or leaves it where it was, so a staged file that is gone was swapped in.
+    That stays right even if an interrupt lands just after os.replace returns.
+    """
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path] = {}
+    try:
+        for path, header, rows in files:
+            staged[path] = _stage(path, header, rows)
+        for path, _, _ in files:
+            if path.exists():
+                backups[path] = _hidden_sibling(path, ".bak")  # recorded first, so a partial copy is removed
+                shutil.copy2(path, backups[path])
+        for path, _, _ in files:
+            os.replace(staged[path], path)
+    except BaseException as exc:
+        problems = _undo([path for path, _, _ in files], staged, backups)
+        if problems:
+            top = files[-1][0]
+            top_note = (
+                f"The top list {top} may be from the failed run, so the next run could compare against it."
+                if any(path == top for path, _ in problems)
+                else f"The top list {top} is unchanged."
+            )
+            raise RunWriteError(
+                f"saving the run failed ({exc}), and undoing it failed too. "
+                + " ".join(note for _, note in problems)
+                + f" {top_note} Keep any backup named above until you have checked these files; rerunning "
+                "the same command saves the run again. This assumes no other save of the same date ran at "
+                "the same time."
+            ) from exc
+        raise
+    _fsync_dir(files[-1][0].parent)
+    for path, backup in backups.items():
+        try:
+            backup.unlink()
+        except OSError:
+            log.warning(
+                "the run was saved, but the backup %s (the version of %s from before this save) couldn't be "
+                "removed. It may be the only copy of that earlier version: keep it until you've checked it.",
+                backup,
+                path.name,
+            )
+
+
+def _exists(path: Path) -> bool | None:
+    """Whether path exists (not following links); None when that can't be determined."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _undo(paths: list[Path], staged: dict[Path, Path], backups: dict[Path, Path]) -> list[tuple[Path, str]]:
+    """Put back every file that was swapped in; return (path, note) for each one that may not be back.
+
+    Each step is checked on disk rather than trusted: os.replace and unlink either happen or don't,
+    and one can complete and still raise, so after an error the result is looked up. Anything that
+    can't be confirmed is reported as uncertain, and its backup is kept on disk and named.
+    """
+    problems: list[tuple[Path, str]] = []
+    kept: set[Path] = set()
+
+    def uncertain(path: Path, what: str) -> None:
+        backup = backups.get(path)
+        if backup is not None and _exists(backup) is not False:
+            what += f"; its previous version is kept as {backup}"
+            kept.add(path)
+        elif backup is None:
+            what += " (it didn't exist before this save)"
+        problems.append((path, what + "."))
+
+    for path in reversed(paths):
+        tmp, backup = staged.get(path), backups.get(path)
+        if tmp is None:
+            continue  # never staged, so never swapped in
+        swapped_out = _exists(tmp)
+        if swapped_out is True:
+            continue  # still staged: this file was never swapped in
+        if swapped_out is None:
+            uncertain(path, f"couldn't tell whether {path} was replaced, so it may be from the failed run")
+            continue
+        try:
+            if backup is not None:
+                os.replace(backup, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # The step may have completed before the error: a moved backup or a removed file shows it did.
+            done = _exists(backup) if backup is not None else _exists(path)
+            if done is not False:
+                uncertain(path, f"{path} may be from the failed run")
+                continue
+        if backup is not None:
+            del backups[path]
+    for tmp in staged.values():
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for path, backup in backups.items():
+        if path not in kept:  # the original was never replaced, so this copy is redundant
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return problems
 
 
 def _flag(domain: str, new_domains: Collection[str] | None) -> str:
