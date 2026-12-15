@@ -26,7 +26,8 @@ def scored(domain, *aliases, score=50.0):
 
 
 def result(*scores, as_of=AS_OF):
-    return Result(as_of, list(scores), [], len(scores), 0, 0)
+    # Events observed through as_of, so the run is inside the observed range and can be saved.
+    return Result(as_of, list(scores), [], len(scores), 0, 0, observed_first=as_of, observed_last=as_of)
 
 
 def write_previous(runs_dir, as_of, rows):

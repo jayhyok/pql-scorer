@@ -1,4 +1,6 @@
 import csv
+import logging
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -12,6 +14,8 @@ from pql_scorer.load import Account, Dataset, Event, User
 from pql_scorer.score import (
     RUN_COLUMNS,
     TRAINING_COLUMNS,
+    OutsideObservedRangeError,
+    check_can_save,
     default_as_of,
     format_report,
     score_accounts,
@@ -372,3 +376,171 @@ def test_weights_fixture_matches_repo_config():
     from pql_scorer.config import load_config
 
     assert load_config(REPO_CONFIG).weights == WEIGHTS
+
+
+# --- users who sign up after as_of ---------------------------------------------------
+
+
+def test_users_who_sign_up_after_as_of_are_not_counted(config):
+    users = [("u0", "pro"), ("u1", "free"), ("u2", "pro")]
+    data = dataset(company("a.example", users, [("u0", 0, 100), ("u1", 0, 100)]))
+    later = AS_OF + timedelta(days=1)
+    data.users[2] = replace(data.users[2], signup_date=later)  # u2 signs up after as_of
+    s = only(score_accounts(data, config, AS_OF))
+    assert (s.pro_users, s.total_users) == (1, 2)
+    assert s.signals["paid_share"] == pytest.approx(0.5)
+
+
+def test_user_signing_up_on_as_of_counts(config):
+    data = dataset(company("a.example", [("u0", "pro"), ("u1", "free")], [("u0", 0, 100), ("u1", 0, 100)]))
+    data.users[0] = replace(data.users[0], signup_date=AS_OF)
+    assert only(score_accounts(data, config, AS_OF)).total_users == 2
+
+
+def test_past_dated_run_on_generated_data_ignores_later_sign_ups(tmp_path):
+    from pql_scorer.config import load_config
+    from pql_scorer.load import load
+
+    gen.generate(tmp_path, seed=42)
+    config = load_config(REPO_CONFIG)
+    data = load(tmp_path, config)
+    past = date(2026, 11, 24)
+    signed_up = {}
+    for u in data.users:
+        if u.signup_date <= past:
+            signed_up[u.account_domain] = signed_up.get(u.account_domain, 0) + 1
+    for s in score_accounts(data, config, past).top:
+        assert s.total_users == signed_up[s.account.domain]
+
+
+# --- why-now wording for small growth ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("this_week", "last_week", "text"),
+    [(10_040, 10_000, "usage up slightly (under 1%) week over week"), (10_100, 10_000, "usage up 1% week over week")],
+)
+def test_small_growth_wording(this_week, last_week, text):
+    config = config_with(
+        weights={"active_users_14d": 0.0, "wow_growth": 1.0, "paid_share": 0.0, "size_fit": 0.0},
+        scoring={"growth_floor_words": 1, "min_active_users": 1},
+    )
+    data = dataset(company("a.example", team("u", 1), [("u0", 0, this_week), ("u0", 8, last_week)]))
+    assert only(score_accounts(data, config, AS_OF)).why_now == text[0].upper() + text[1:] + "."
+
+
+# --- CLI: real zero results are saved -----------------------
+
+
+def test_cli_saves_a_real_zero_result(tmp_path):
+    import yaml
+
+    data_dir, runs = tmp_path / "data", tmp_path / "runs"
+    gen.generate(data_dir, seed=42)
+    raw = yaml.safe_load(REPO_CONFIG.read_text())
+    raw["scoring"]["min_active_users"] = 1000  # nobody qualifies
+    strict = tmp_path / "config.yaml"
+    strict.write_text(yaml.safe_dump(raw))
+    assert cli.main(["score", "--data", str(data_dir), "--runs", str(runs), "--config", str(strict)]) == 0
+    rows = (runs / "2026-12-01.csv").read_text().splitlines()
+    assert len(rows) == 1  # header only: a real "nobody qualifies" result
+
+
+# --- as-of outside the observed event dates ------------------------------------------
+# Events below are observed from FIRST (AS_OF - 20 days) to AS_OF. Those are observations, not
+# proof of what the input covers, so dates outside them are "coverage unknown", not invalid.
+
+FIRST = AS_OF - timedelta(days=20)
+
+
+def observed_data(open_opportunity=False):
+    events = [("u0", 0, 100), ("u1", 0, 100), ("u0", 20, 100), ("u1", 10, 100)]
+    return dataset(company("a.example", team("u", 2), events, open_opportunity=open_opportunity))
+
+
+@pytest.mark.parametrize("as_of", [FIRST, FIRST + timedelta(days=12), FIRST + timedelta(days=13), AS_OF])
+def test_dates_inside_the_observed_range_save_without_override(tmp_path, config, as_of):
+    result = score_accounts(observed_data(), config, as_of)
+    assert (result.observed_first, result.observed_last) == (FIRST, AS_OF)
+    assert not result.outside_observed_range
+    top_path, _ = write_run(result, tmp_path)
+    assert top_path.exists()
+
+
+@pytest.mark.parametrize(
+    "as_of", [AS_OF + timedelta(days=1), date(2027, 12, 1), FIRST - timedelta(days=1), date(2025, 12, 1)]
+)
+def test_outside_observed_range_is_scored_but_not_saved_without_override(tmp_path, config, as_of):
+    result = score_accounts(observed_data(), config, as_of)  # scoring itself is allowed
+    assert result.outside_observed_range
+    with pytest.raises(OutsideObservedRangeError) as excinfo:
+        write_run(result, tmp_path / "runs")
+    message = str(excinfo.value)
+    assert "outside the observed event dates" in message
+    assert "usage events were observed from 2026-11-11 to 2026-12-01" in message
+    assert "--allow-outside-observed-range" in message and "allow_outside_observed_range=True" in message
+    assert "data starts" not in message and "data ends" not in message
+    assert not (tmp_path / "runs").exists()  # refused before anything was written
+
+
+def test_override_saves_a_quiet_period_outside_the_observed_range(tmp_path, config):
+    quiet_day = AS_OF + timedelta(days=30)
+    result = score_accounts(observed_data(), config, quiet_day)
+    assert result.top == []  # nobody active in a genuinely quiet window
+    top_path, training_path = write_run(result, tmp_path, allow_outside_observed_range=True)
+    assert top_path.read_text().splitlines() == [",".join(RUN_COLUMNS)]
+    assert training_path.exists()
+    assert "outside the observed event dates" in format_report(result, config)
+
+
+def test_no_events_counts_as_unknown_coverage(tmp_path, config):
+    empty = dataset(company("a.example", team("u", 2)))
+    with pytest.raises(ValueError, match="No usage events"):
+        score_accounts(empty, config)  # no --as-of and nothing to infer it from: unsupported
+    result = score_accounts(empty, config, AS_OF)  # explicit date: coverage unknown
+    assert result.outside_observed_range and result.observed_first is None
+    with pytest.raises(OutsideObservedRangeError, match="no usage events were observed"):
+        check_can_save(result)
+    check_can_save(result, allow_outside_observed_range=True)
+
+
+@pytest.mark.parametrize(("days_after_first", "warns"), [(0, True), (12, True), (13, False), (20, False)])
+def test_window_reaching_before_the_first_observed_event_warns(config, caplog, days_after_first, warns):
+    with caplog.at_level(logging.WARNING):
+        result = score_accounts(observed_data(), config, FIRST + timedelta(days=days_after_first))
+    assert not result.outside_observed_range
+    assert ("before the first observed event" in caplog.text) == warns
+    assert "data starts" not in caplog.text
+
+
+def test_sparse_zero_result_inside_the_observed_range_saves_without_override(tmp_path, config):
+    result = score_accounts(observed_data(open_opportunity=True), config, AS_OF)
+    assert result.top == [] and not result.outside_observed_range
+    top_path, _ = write_run(result, tmp_path)
+    assert len(top_path.read_text().splitlines()) == 1
+
+
+def test_cli_outside_observed_range_needs_the_override(tmp_path, capsys):
+    data_dir, runs = tmp_path / "data", tmp_path / "runs"
+    gen.generate(data_dir, seed=42)
+    args = ["score", "--data", str(data_dir), "--runs", str(runs), "--config", str(REPO_CONFIG)]
+    args += ["--as-of", "2027-12-01"]
+
+    assert cli.main(args) == 2
+    err = capsys.readouterr().err
+    assert "outside the observed event dates" in err and "--allow-outside-observed-range" in err
+    assert not runs.exists() or not any(runs.iterdir())
+
+    assert cli.main([*args, "--allow-outside-observed-range"]) == 0
+    out = capsys.readouterr().out
+    assert "Note: 2027-12-01 is outside the observed event dates" in out
+    assert (runs / "2027-12-01.csv").exists()
+
+
+def test_cli_inside_observed_range_needs_no_override(tmp_path):
+    data_dir, runs = tmp_path / "data", tmp_path / "runs"
+    gen.generate(data_dir, seed=42)
+    args = ["score", "--data", str(data_dir), "--runs", str(runs), "--config", str(REPO_CONFIG)]
+    args += ["--as-of", "2026-11-24"]
+    assert cli.main(args) == 0
+    assert (runs / "2026-11-24.csv").exists()
