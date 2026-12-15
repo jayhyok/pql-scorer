@@ -74,9 +74,13 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, DataError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    top_path, training_path = write_run(
-        result, args.runs, diff.new, allow_outside_observed_range=args.allow_outside_observed_range
-    )
+    try:
+        top_path, training_path = write_run(
+            result, args.runs, diff.new, allow_outside_observed_range=args.allow_outside_observed_range
+        )
+    except OSError as exc:
+        print(f"error: can't write the run files to {args.runs}: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     if args.only_new:
         print(format_diff(diff, result, only_new=True))
     else:

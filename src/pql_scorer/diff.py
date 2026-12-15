@@ -63,14 +63,31 @@ def compare(result: Result, runs_dir: Path | str) -> RunDiff:
 
 
 def _read_previous(path: Path) -> list[tuple[str, str, set[str]]]:
-    """(domain, company_name, every domain of the account) for each row of a run file."""
+    """(domain, company_name, every domain of the account) for each row of a run file.
+
+    Rows that don't match the header, or have no domain, are refused with the file and line, so a
+    damaged run file can't crash the comparison or invent accounts that "dropped out".
+    """
     with path.open(newline="") as f:
-        reader = csv.DictReader(f)
-        if "domain" not in (reader.fieldnames or []):
+        reader = csv.reader(f)
+        columns = [c.strip() for c in next(reader, None) or []]
+        if "domain" not in columns:
             raise ValueError(f"{path}: not a pql-scorer run file (no domain column).")
         rows = []
-        for row in reader:
+        next_line = reader.line_num + 1
+        for fields in reader:
+            line, next_line = next_line, reader.line_num + 1
+            if not fields:
+                continue  # blank line
+            if len(fields) != len(columns):
+                raise ValueError(
+                    f"{path} line {line}: expected {len(columns)} fields to match the header, got {len(fields)}. "
+                    "Fix or remove this run file."
+                )
+            row = dict(zip(columns, fields, strict=True))
             domain = row["domain"].strip().lower()
+            if not domain:
+                raise ValueError(f"{path} line {line}: empty domain. Fix or remove this run file.")
             extra = (row.get("domains") or "").split(";")
             domains = {domain} | {d.strip().lower() for d in extra if d.strip()}
             rows.append((domain, row.get("company_name") or domain, domains))

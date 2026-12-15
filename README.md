@@ -58,3 +58,7 @@ uv run pql-scorer score --data data/ --only-new   # print only accounts new sinc
 ```
 
 `--only-new` filters what's printed. The run file still holds the full list, because the next run compares against it.
+
+**Run order matters.** Each run compares against the newest saved run dated *before* it, and its `new_to_top_n` flags are fixed when it is written. If you later add or redo a run for an earlier date (a backfill), newer run files are not recalculated: their flags still reflect the comparison made when they were written. To rebuild a consistent history, rerun the dates in order from oldest to newest.
+
+A damaged previous run file (rows that don't match the header, or an empty domain) stops the run with the file and line, rather than guessing. Fix or remove that file and rerun.
