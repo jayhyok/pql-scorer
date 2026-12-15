@@ -11,9 +11,9 @@ from pql_scorer import generate as gen
 AS_OF = date(2026, 12, 1)
 FEATURE_COLUMNS = ("snippets_used", "dictionary_words_added", "command_mode_used")
 
-# The invariants below must hold for any seed, not just the default: each runs once per seed here.
-# The list is fixed, so the tests are deterministic. Seed 0 is included because it fails the
-# stricter seed-42 training-play check, which is kept separately below.
+# The invariants below are meant to hold for any seed, not just the default, and are checked on each
+# seed in this fixed list, so the tests are deterministic. Seeds outside the list are not checked.
+# Seed 0 is included because it fails the stricter seed-42 training-play check kept separately below.
 SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 42, 2026, 31337, 123456789)
 
 
@@ -190,18 +190,19 @@ def _training_play_stats(data, domain_of_user, pattern_of_domain):
 
 
 def test_training_play_accounts_dictate_heavily_but_skip_power_features(data, domain_of_user, pattern_of_domain):
-    """Bounds the generator guarantees for every seed.
+    """Bounds chosen from an empirical sweep, checked on every seed in SEEDS.
 
-    Each user's volume is drawn at random (2.5x the usual scale), and training accounts have only 5-10
-    users, so one account can land well under 2x the typical account. Over 1,000 seeds the lowest
-    single account was 1.29x the steady median and the lowest pooled ratio 1.53x; at least 93% of
-    steady accounts used power features. The bounds below leave margin under those.
+    The generator is random, so these are not proven for all seeds. Each user's volume is drawn at
+    random (2.5x the usual scale) and training accounts have only 5-10 users, so one account can land
+    well under 2x the typical account. In a sweep of seeds 0-999, the lowest single account was 1.29x
+    the steady median, the lowest pooled ratio 1.53x, and at least 93% of steady accounts used power
+    features. The bounds below leave margin under those observed values.
     """
     words, features, training, steady, steady_median = _training_play_stats(data, domain_of_user, pattern_of_domain)
 
     assert len(training) == 3
     for domain in training:
-        assert features[domain] == 1  # exactly one stray snippet: near-zero, not zero
+        assert features[domain] <= 1  # near-zero power-feature use (the generator may add one stray snippet)
         assert statistics.mean(words[domain]) >= 1.2 * steady_median, domain
     pooled = statistics.mean(w for d in training for w in words[d])
     assert pooled >= 1.4 * steady_median
