@@ -160,7 +160,7 @@ def test_failed_undo_of_a_first_save_reports_the_new_training_file(monkeypatch, 
         return real_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(type(training), "unlink", unlink)
-    with pytest.raises(RunWriteError, match=r"is from the failed run \(it didn't exist before this save\)"):
+    with pytest.raises(RunWriteError, match=r"may be from the failed run \(it didn't exist before this save\)"):
         write_run(make_result(), runs)
     assert not top.exists()  # no new comparison base appeared
 
@@ -292,3 +292,67 @@ def test_top_list_swapped_and_not_restored_is_reported_truthfully(monkeypatch, r
     kept = [p for p in runs.iterdir() if p.name.startswith(f".{top.name}.") and p.suffix == ".bak"]
     assert len(kept) == 1 and kept[0].read_text() == OLD_TOP  # the only copy of the old top list survives
     assert str(kept[0]) in message and "Keep any backup named above" in message
+
+
+# --- undo steps that complete and then raise, or whose outcome can't be checked ---------------
+
+
+def test_restore_that_lands_before_an_error_counts_as_restored(monkeypatch, runs):
+    seed_same_date_run(runs)
+    before = snapshot(runs)
+    real = sc.os.replace
+    calls = {"n": 0}
+
+    def wrapper(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the top list swap fails, so the training file must be put back
+            raise OSError(28, "injected: top swap fails")
+        real(*args, **kwargs)
+        if calls["n"] == 3:  # putting the training file back works, then raises
+            raise OSError(5, "injected: raised after the restore landed")
+
+    monkeypatch.setattr(sc.os, "replace", wrapper)
+    with pytest.raises(OSError, match="top swap fails") as excinfo:
+        write_run(make_result(), runs)
+    assert not isinstance(excinfo.value, RunWriteError)  # nothing uncertain to report
+    assert snapshot(runs) == before
+
+
+def test_removal_that_lands_before_an_error_counts_as_removed(monkeypatch, runs):
+    runs.mkdir()
+    _, training = run_paths(runs, AS_OF)
+    fail_nth_call(monkeypatch, sc.os, "replace", {2})
+    real_unlink = type(training).unlink
+
+    def unlink(self, *args, **kwargs):
+        real_unlink(self, *args, **kwargs)
+        if self == training:
+            raise OSError(5, "injected: raised after the unlink landed")
+
+    monkeypatch.setattr(type(training), "unlink", unlink)
+    with pytest.raises(OSError) as excinfo:
+        write_run(make_result(), runs)
+    assert not isinstance(excinfo.value, RunWriteError)
+    assert snapshot(runs) == {}
+
+
+def test_undo_that_cannot_check_a_swap_reports_uncertainty_and_keeps_the_backup(monkeypatch, runs):
+    seed_same_date_run(runs)
+    top, training = run_paths(runs, AS_OF)
+    fail_nth_call(monkeypatch, sc.os, "replace", {2})
+    real_lstat = sc.os.lstat
+
+    def lstat(path, *args, **kwargs):
+        name = os.fspath(path).rsplit("/", 1)[-1]
+        if name.startswith(f".{training.name}.") and name.endswith(".tmp"):
+            raise OSError(5, "injected: can't stat")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sc.os, "lstat", lstat)
+    with pytest.raises(RunWriteError) as excinfo:
+        write_run(make_result(), runs)
+    message = str(excinfo.value)
+    assert f"couldn't tell whether {training} was replaced, so it may be from the failed run" in message
+    kept = [p for p in runs.iterdir() if p.name.startswith(f".{training.name}.") and p.suffix == ".bak"]
+    assert len(kept) == 1 and kept[0].read_text() == OLD_TRAINING and str(kept[0]) in message
+    assert f"The top list {top} is unchanged" in message and top.read_text() == OLD_TOP
