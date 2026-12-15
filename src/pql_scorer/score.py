@@ -202,14 +202,14 @@ def _why_now(s: AccountScore, config: Config) -> str:
         ((config.weights[name] * s.signals[name], i, name) for i, name in enumerate(WEIGHT_NAMES)),
         key=lambda c: (-c[0], c[1]),
     )
-    parts = [_describe(name, s) for value, _, name in contributions[:2] if value > 0]
+    parts = [_describe(name, s, config) for value, _, name in contributions[:2] if value > 0]
     if not parts:
         return "No strong signal yet."
     text = "; ".join(parts)
     return text[0].upper() + text[1:] + "."
 
 
-def _describe(name: str, s: AccountScore) -> str:
+def _describe(name: str, s: AccountScore, config: Config) -> str:
     if name == "active_users_14d":
         people = "user" if s.active_users_14d == 1 else "users"
         return f"{s.active_users_14d} active {people} in the last 14 days"
@@ -220,7 +220,8 @@ def _describe(name: str, s: AccountScore) -> str:
         return f"usage up {change}% week over week"
     if name == "paid_share":
         return f"{s.pro_users} of {s.total_users} users on Pro"
-    strength = "strong" if s.signals["size_fit"] >= 0.8 else "partial"
+    best_fit = max(band.fit for band in config.size_bands)
+    strength = "strong" if s.signals["size_fit"] >= best_fit else "partial"
     return f"{s.account.employee_count:,}-person company, a {strength} size fit"
 
 

@@ -226,6 +226,18 @@ def test_why_now_mentions_pro_users_and_size(config):
     assert s.why_now == "2 of 2 users on Pro; 1,200-person company, a partial size fit."
 
 
+def test_size_fit_is_strong_only_in_the_best_band():
+    users = [("u0", "free"), ("u1", "free")]
+    events = [("u0", 0, 100), ("u1", 8, 5000)]
+    bands = [{"up_to": 49, "fit": 0.9}, {"up_to": None, "fit": 1.0}]
+    weights = {"active_users_14d": 0.1, "wow_growth": 0.1, "paid_share": 0.1, "size_fit": 0.7}
+    config = config_with(size_bands=bands, weights=weights)
+    small = only(score_accounts(dataset(company("a.example", users, events, employees=30)), config, AS_OF))
+    big = only(score_accounts(dataset(company("a.example", users, events, employees=300)), config, AS_OF))
+    assert "30-person company, a partial size fit" in small.why_now
+    assert "300-person company, a strong size fit" in big.why_now
+
+
 # --- training play ---------------------------------------------------------------
 
 
