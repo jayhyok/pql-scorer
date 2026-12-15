@@ -62,3 +62,37 @@ This is not a two-file transaction:
 **Limitations.**
 
 - **Plans are current, not historical.** `users.csv` has each user's plan today. A past-dated run ignores users who signed up after `--as-of`, but it can't know whether a user was on Pro back then.
+
+## Comparing with the last run
+
+Each `score` run compares its top list with the newest earlier run in `runs/` and prints which accounts are new to the list and which dropped out. Accounts match on any shared domain, so adding a domain alias doesn't make a company look new. The run file's `new_to_top_n` column marks new accounts; on the first run, every account counts as new.
+
+```bash
+uv run pql-scorer score --data data/ --only-new   # print only accounts new since the last run
+```
+
+`--only-new` filters what's printed. The run file still holds the full list, because the next run compares against it.
+
+**Run order matters.** Each run compares against the newest saved run dated *before* it, and its `new_to_top_n` flags are fixed when it is written. If you later add or redo a run for an earlier date (a backfill), newer run files are not recalculated: their flags still reflect the comparison made when they were written. To rebuild a consistent history, rerun the dates in order from oldest to newest.
+
+**Damaged earlier runs stop the run instead of being guessed at.** The run stops with an error, and nothing is saved, if the earlier run file meets any of the conditions below. The error names the file, plus the line number when the problem is in the header or a row; problems with the whole file or the folder have no line number.
+- has rows that don't match the header, an empty domain, or an account (any of its domains) listed twice
+- repeats a header column
+- has a rank that isn't a unique positive whole number of at most 9 digits
+- isn't UTF-8 text
+- can't be read, or the runs folder can't be read
+
+**Choosing which run to compare against never guesses.** A run counts as the first run in two cases: the runs folder doesn't exist yet, or it is a usable folder with no run file dated before `--as-of`. A `--runs` path that is a file, a broken or looping link, or unreadable is an error. So is a run-like file name with an impossible date, such as `2026-11-31.csv`, because then the latest run can't be determined.
+
+The newest run dated before `--as-of` is checked on disk. If it's a broken link, a folder, or unreadable, the run stops instead of quietly comparing against an older run. Older oddities don't affect the choice, and a link to a valid run file is followed.
+
+Fix the file or move it out of the runs folder, then rerun.
+
+These still count as valid comparison bases:
+- a header-only file: a run where no account qualified, so everything this run counts as new
+- older files without `rank` or `domains` columns
+- files with extra columns
+- files with ranks out of order
+- files saved with a UTF-8 BOM by a spreadsheet app
+
+Hidden `.tmp` and `.bak` files are never read as runs.

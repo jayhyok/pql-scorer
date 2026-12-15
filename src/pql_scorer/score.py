@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 import shutil
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -38,6 +39,7 @@ RUN_COLUMNS = (
     "size_fit",
     "why_now",
     "domains",
+    "new_to_top_n",
 )
 TRAINING_COLUMNS = (
     "rank",
@@ -329,9 +331,17 @@ class RunWriteError(OSError):
     """Saving failed *and* undoing the partial save failed, so the run files may not match each other."""
 
 
-def write_run(result: Result, runs_dir: Path | str, *, allow_outside_observed_range: bool = False) -> tuple[Path, Path]:
+def write_run(
+    result: Result,
+    runs_dir: Path | str,
+    new_domains: Collection[str] | None = None,
+    *,
+    allow_outside_observed_range: bool = False,
+) -> tuple[Path, Path]:
     """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths.
 
+    ``new_domains`` fills the new_to_top_n column; it is left blank when not given.
+    The run file always holds the full top list, because the next run compares against it.
     Refuses, before writing anything, a run outside the observed event dates unless
     ``allow_outside_observed_range`` is True (see ``check_can_save``).
 
@@ -349,7 +359,7 @@ def write_run(result: Result, runs_dir: Path | str, *, allow_outside_observed_ra
     top_rows = [
         [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
         + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
-        + [s.why_now, ";".join(s.account.domains)]
+        + [s.why_now, ";".join(s.account.domains), _flag(s.account.domain, new_domains)]
         for rank, s in enumerate(result.top, start=1)
     ]
     training_rows = [
@@ -522,6 +532,12 @@ def _undo(paths: list[Path], staged: dict[Path, Path], backups: dict[Path, Path]
             except OSError:
                 pass
     return problems
+
+
+def _flag(domain: str, new_domains: Collection[str] | None) -> str:
+    if new_domains is None:
+        return ""
+    return "true" if domain in new_domains else "false"
 
 
 def format_report(result: Result, config: Config) -> str:

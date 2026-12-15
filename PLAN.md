@@ -102,6 +102,7 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 - Console output adds a "New this run" section. With `--only-new`, only new accounts are printed or written.
 - If there's no previous run, everything is marked new and a note says so.
 - Tests: new, staying and dropped accounts; no previous file; the previous file is chosen correctly when there are several.
+- As built: `--only-new` filters only what's printed. The run file always keeps the full top list with the `new_to_top_n` column; if it held only new accounts, the next run would compare against a partial list and wrongly flag returning accounts as new. Accounts match the previous run on any shared domain, so adding an alias between runs doesn't make a company look new.
 
 ## PR 5: CI (`ci/github-actions`)
 - `.github/workflows/ci.yml` runs on push and PR: `astral-sh/setup-uv`, `uv sync --locked`, `uv run pytest`, then a smoke test: `pql-scorer generate` followed by `pql-scorer score` on the fresh data.

@@ -10,8 +10,9 @@ from pathlib import Path
 
 from pql_scorer import generate as gen
 from pql_scorer.config import ConfigError, load_config
+from pql_scorer.diff import compare, format_diff
 from pql_scorer.load import DataError, load
-from pql_scorer.score import check_can_save, format_report, score_accounts, write_run
+from pql_scorer.score import RunWriteError, check_can_save, format_report, score_accounts, write_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Score as of this day, YYYY-MM-DD (default: the latest event date).",
     )
     score.add_argument(
+        "--only-new",
+        action="store_true",
+        help="Print only accounts new to the top list since the previous run (the run file still has all).",
+    )
+    score.add_argument(
         "--allow-outside-observed-range",
         action="store_true",
         help="Save the run even if --as-of is outside the dates of the observed usage events "
@@ -64,12 +70,29 @@ def main(argv: list[str] | None = None) -> int:
         data = load(args.data, config)
         result = score_accounts(data, config, args.as_of)
         check_can_save(result, args.allow_outside_observed_range)
+        diff = compare(result, args.runs)
     except (ConfigError, DataError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    top_path, training_path = write_run(
-        result, args.runs, allow_outside_observed_range=args.allow_outside_observed_range
-    )
-    print(format_report(result, config))
+    try:
+        top_path, training_path = write_run(
+            result, args.runs, diff.new, allow_outside_observed_range=args.allow_outside_observed_range
+        )
+    except RunWriteError as exc:  # the save failed and so did its undo: say exactly what may be wrong
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:  # the save failed and was undone
+        print(
+            f"error: can't save the run to {args.runs}: {exc.strerror or exc}. "
+            f"The run files for {result.as_of.isoformat()} are as they were.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.only_new:
+        print(format_diff(diff, result, only_new=True))
+    else:
+        print(format_report(result, config))
+        print()
+        print(format_diff(diff, result))
     print(f"\nWrote {top_path} and {training_path}")
     return 0
