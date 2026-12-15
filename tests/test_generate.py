@@ -11,27 +11,50 @@ from pql_scorer import generate as gen
 AS_OF = date(2026, 12, 1)
 FEATURE_COLUMNS = ("snippets_used", "dictionary_words_added", "command_mode_used")
 
+# The invariants below must hold for any seed, not just the default: each runs once per seed here.
+# The list is fixed, so the tests are deterministic. Seed 0 is included because it fails the
+# stricter seed-42 training-play check, which is kept separately below.
+SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 42, 2026, 31337, 123456789)
+
 
 def read(path):
     with path.open(newline="") as f:
         return list(csv.DictReader(f))
 
 
-@pytest.fixture(scope="module")
-def data(tmp_path_factory):
-    out = tmp_path_factory.mktemp("data")
-    gen.generate(out, seed=42, as_of=AS_OF)
+def generated(tmp_path_factory, seed):
+    out = tmp_path_factory.mktemp(f"data-seed-{seed}")
+    gen.generate(out, seed=seed, as_of=AS_OF)
     return {name: read(out / f"{name}.csv") for name in ("accounts", "users", "events", "_truth")}
+
+
+def user_domains(data):
+    return {u["user_id"]: u["email"].split("@")[1].lower() for u in data["users"]}
+
+
+def domain_patterns(data):
+    return {t["domain"]: t["pattern"] for t in data["_truth"]}
+
+
+@pytest.fixture(scope="module", params=SEEDS, ids=lambda seed: f"seed-{seed}")
+def data(tmp_path_factory, request):
+    return generated(tmp_path_factory, request.param)
 
 
 @pytest.fixture(scope="module")
 def domain_of_user(data):
-    return {u["user_id"]: u["email"].split("@")[1].lower() for u in data["users"]}
+    return user_domains(data)
 
 
 @pytest.fixture(scope="module")
 def pattern_of_domain(data):
-    return {t["domain"]: t["pattern"] for t in data["_truth"]}
+    return domain_patterns(data)
+
+
+@pytest.fixture(scope="module")
+def data_seed_42(tmp_path_factory):
+    """The default seed, which the documented scoring results use."""
+    return generated(tmp_path_factory, 42)
 
 
 def test_same_seed_gives_identical_files(tmp_path):
@@ -152,23 +175,49 @@ def test_hot_accounts_grow_and_declining_accounts_shrink(data, domain_of_user, p
     assert current < previous
 
 
-def test_training_play_accounts_dictate_heavily_but_skip_power_features(data, domain_of_user, pattern_of_domain):
+def _training_play_stats(data, domain_of_user, pattern_of_domain):
+    """Per-domain words per event and feature use, plus the steady accounts' median words per event."""
     words = defaultdict(list)
     features = defaultdict(int)
     for e in data["events"]:
         domain = domain_of_user[e["user_id"]]
         words[domain].append(int(e["words_dictated"]))
         features[domain] += sum(int(e[c]) for c in FEATURE_COLUMNS)
-
     training = [d for d, p in pattern_of_domain.items() if p == "training_play"]
     steady = [d for d, p in pattern_of_domain.items() if p == "steady"]
     steady_median = statistics.median(statistics.mean(words[d]) for d in steady if words[d])
+    return words, features, training, steady, steady_median
+
+
+def test_training_play_accounts_dictate_heavily_but_skip_power_features(data, domain_of_user, pattern_of_domain):
+    """Bounds the generator guarantees for every seed.
+
+    Each user's volume is drawn at random (2.5x the usual scale), and training accounts have only 5-10
+    users, so one account can land well under 2x the typical account. Over 1,000 seeds the lowest
+    single account was 1.29x the steady median and the lowest pooled ratio 1.53x; at least 93% of
+    steady accounts used power features. The bounds below leave margin under those.
+    """
+    words, features, training, steady, steady_median = _training_play_stats(data, domain_of_user, pattern_of_domain)
 
     assert len(training) == 3
     for domain in training:
-        assert features[domain] <= 1
-        assert statistics.mean(words[domain]) >= 2 * steady_median
+        assert features[domain] == 1  # exactly one stray snippet: near-zero, not zero
+        assert statistics.mean(words[domain]) >= 1.2 * steady_median, domain
+    pooled = statistics.mean(w for d in training for w in words[d])
+    assert pooled >= 1.4 * steady_median
     # Elsewhere, power features are normal.
+    assert sum(features[d] > 0 for d in steady) >= 0.8 * len(steady)
+
+
+def test_training_play_on_the_default_seed_is_at_least_twice_a_steady_account(data_seed_42):
+    """Seed 42 drives the documented results, so it keeps the original, stricter check."""
+    words, features, training, steady, steady_median = _training_play_stats(
+        data_seed_42, user_domains(data_seed_42), domain_patterns(data_seed_42)
+    )
+    assert len(training) == 3
+    for domain in training:
+        assert features[domain] <= 1
+        assert statistics.mean(words[domain]) >= 2 * steady_median, domain
     assert all(features[d] > 0 for d in steady)
 
 
