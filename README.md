@@ -45,6 +45,14 @@ Each account gets four signals, each scaled 0–1 against fixed caps in `config.
 - **Outside the observed dates (coverage unknown):** scored, but **not saved** unless you confirm the date is intended, because the next run compares against saved runs. Use `--allow-outside-observed-range` on the command line, or `write_run(result, runs_dir, allow_outside_observed_range=True)` from Python. The printed report then notes that the date is outside the observed range.
 - **Unsupported:** a malformed date, or no usage events at all with no `--as-of` to score.
 
+**How runs are saved.** Both files are written under hidden temporary names first, then swapped into place one at a time: the training list first, the top list (the file the next run compares against) last. If saving fails, for example because the disk is full or a file is locked, the swap is undone and the run files for that date are exactly as they were. An earlier same-date run is kept, and no new or half-written top list appears. Rerunning the same command saves the run again.
+
+This is not a two-file transaction:
+- If the process is killed or the machine loses power between the two swaps, the new training list can sit next to the old top list. The top list itself is always either completely old or completely new.
+- If undoing a failed swap also fails, the error names the training file that may be from the failed run, and where its previous version was kept.
+- Two runs saving the same date at the same time can mix files.
+- After a hard kill, hidden `.…tmp` or `.…bak` files may be left in the runs folder. They are never read as runs and are safe to delete.
+
 **Limitations.**
 
 - **Plans are current, not historical.** `users.csv` has each user's plan today. A past-dated run ignores users who signed up after `--as-of`, but it can't know whether a user was on Pro back then.

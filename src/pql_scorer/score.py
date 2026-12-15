@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
+import secrets
+import shutil
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -322,42 +325,136 @@ def check_can_save(result: Result, allow_outside_observed_range: bool = False) -
         )
 
 
+class RunWriteError(OSError):
+    """Saving failed *and* undoing the partial save failed, so the run files may not match each other."""
+
+
 def write_run(result: Result, runs_dir: Path | str, *, allow_outside_observed_range: bool = False) -> tuple[Path, Path]:
     """Write runs/<as_of>.csv and runs/<as_of>_training.csv; returns both paths.
 
     Refuses, before writing anything, a run outside the observed event dates unless
     ``allow_outside_observed_range`` is True (see ``check_can_save``).
+
+    Both files are staged under hidden temporary names and swapped in with ``os.replace``, the
+    training file first and the top list (the file the next run compares against) last. If saving
+    fails with OSError, the files for that date are as they were before: a previous same-date run
+    is kept, and an earlier-dated comparison base is never touched. RunWriteError means the undo
+    itself failed; the top list is still unchanged then, but the training file may be the new one.
+    This is not a transaction: a crash or kill between the two swaps can leave the new training
+    file next to the old top list.
     """
     check_can_save(result, allow_outside_observed_range)
     top_path, training_path = run_paths(runs_dir, result.as_of)
+    top_rows = [
+        [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
+        + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
+        + [s.why_now, ";".join(s.account.domains)]
+        for rank, s in enumerate(result.top, start=1)
+    ]
+    training_rows = [
+        [
+            rank,
+            t.account.domain,
+            t.account.company_name,
+            t.active_users_14d,
+            t.words_14d,
+            f"{t.words_per_user_day:.0f}",
+            f"{t.feature_adoption:.3f}",
+            t.why_now,
+            ";".join(t.account.domains),
+        ]
+        for rank, t in enumerate(result.training, start=1)
+    ]
     top_path.parent.mkdir(parents=True, exist_ok=True)
-    with top_path.open("w", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(RUN_COLUMNS)
-        for rank, s in enumerate(result.top, start=1):
-            writer.writerow(
-                [rank, s.account.domain, s.account.company_name, f"{s.score:.1f}"]
-                + [f"{s.signals[name]:.3f}" for name in WEIGHT_NAMES]
-                + [s.why_now, ";".join(s.account.domains)]
-            )
-    with training_path.open("w", newline="") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(TRAINING_COLUMNS)
-        for rank, t in enumerate(result.training, start=1):
-            writer.writerow(
-                [
-                    rank,
-                    t.account.domain,
-                    t.account.company_name,
-                    t.active_users_14d,
-                    t.words_14d,
-                    f"{t.words_per_user_day:.0f}",
-                    f"{t.feature_adoption:.3f}",
-                    t.why_now,
-                    ";".join(t.account.domains),
-                ]
-            )
+    # Order matters: the top list goes last, so it only changes once everything else has succeeded.
+    _save_files([(training_path, TRAINING_COLUMNS, training_rows), (top_path, RUN_COLUMNS, top_rows)])
     return top_path, training_path
+
+
+def _write_rows(f, header: list[str], rows: list[list[object]]) -> None:
+    writer = csv.writer(f, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+
+
+def _hidden_sibling(path: Path, suffix: str) -> Path:
+    # Starts with "." and doesn't end in ".csv", so it can never be mistaken for a run file.
+    return path.with_name(f".{path.name}.{secrets.token_hex(4)}{suffix}")
+
+
+def _stage(path: Path, header: list[str], rows: list[list[object]]) -> Path:
+    tmp = _hidden_sibling(path, ".tmp")
+    try:
+        with tmp.open("x", newline="", encoding="utf-8") as f:
+            _write_rows(f, header, rows)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return  # not supported on every platform (e.g. Windows); best effort
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _save_files(files: list[tuple[Path, list[str], list[list[object]]]]) -> None:
+    """Stage every file, back up the ones being replaced, then swap them in order; undo on failure."""
+    staged: list[Path] = []
+    backups: dict[Path, Path] = {}
+    replaced: list[Path] = []
+    try:
+        for path, header, rows in files:
+            staged.append(_stage(path, header, rows))
+        for path, _, _ in files:
+            if path.exists():
+                backup = _hidden_sibling(path, ".bak")
+                shutil.copy2(path, backup)
+                backups[path] = backup
+        for (path, _, _), tmp in zip(files, staged, strict=True):
+            os.replace(tmp, path)
+            replaced.append(path)
+    except BaseException as exc:
+        not_restored: list[str] = []
+        for path in reversed(replaced):
+            try:
+                if path in backups:
+                    os.replace(backups[path], path)
+                    del backups[path]
+                else:
+                    path.unlink()
+            except OSError:
+                # Keep its backup (if any): it is now the only copy of the previous file.
+                kept = backups.pop(path, None)
+                not_restored.append(f"{path} (previous version kept as {kept})" if kept else str(path))
+        for leftover in [*staged, *backups.values()]:
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not_restored:
+            raise RunWriteError(
+                f"saving the run failed ({exc}), and undoing it failed too: {'; '.join(not_restored)} may be "
+                f"from the failed run. The top list {files[-1][0]} was not changed. Rerun the same command "
+                "to save the run again."
+            ) from exc
+        raise
+    _fsync_dir(files[-1][0].parent)
+    for backup in backups.values():
+        try:
+            backup.unlink()
+        except OSError:
+            log.warning("couldn't remove the backup file %s; it is safe to delete.", backup)
 
 
 def format_report(result: Result, config: Config) -> str:
