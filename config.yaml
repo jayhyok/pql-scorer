@@ -1,0 +1,30 @@
+# pql-scorer configuration. Scoring settings live here, never in code.
+
+# How much each signal counts toward an account's score. Must add up to 1.
+weights:
+  active_users_14d: 0.35  # people using the product in the last 14 days
+  wow_growth: 0.25        # words dictated in the last 7 days vs the 7 before
+  paid_share: 0.20        # share of the account's users on the Pro plan
+  size_fit: 0.20          # how well the company's size matches who sales targets
+
+# Personal email domains. Users on these belong to no company and are skipped.
+personal_domains:
+  - gmail.com
+  - googlemail.com
+  - outlook.com
+  - hotmail.com
+  - live.com
+  - msn.com
+  - yahoo.com
+  - icloud.com
+  - me.com
+  - mac.com
+  - aol.com
+  - proton.me
+  - protonmail.com
+  - gmx.com
+
+# One company on several email domains: map each extra domain to the company's main domain.
+# No chains (an alias can't point to another alias) and no personal domains.
+domain_aliases:
+  acme-io.example: acme.example

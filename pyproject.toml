@@ -7,7 +7,9 @@ authors = [
     { name = "Jay Chung", email = "86394959+jayhyok@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pyyaml>=6.0",
+]
 
 [project.scripts]
 pql-scorer = "pql_scorer.cli:main"

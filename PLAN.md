@@ -4,7 +4,7 @@
 RevOps needs a ranked list of accounts that sales should contact, based on product usage (PQLs). The repo is empty apart from an uncommitted `CLAUDE.md`. We'll build it in 5 small PRs, following the CLAUDE.md rules: weights live in `config.yaml`, no real data or secrets, one feature per branch and PR.
 
 ## Status
-Step 0 is done and pushed to `main`. PR 1 is in progress on `feat/synthetic-data`.
+Step 0 and PR 1 are merged into `main`. PR 2 is in progress on `feat/load-rollup`.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)
 `main` has no commits, so PRs have nothing to target yet. Make one initial commit containing:
@@ -35,7 +35,7 @@ pql-scorer/
 ├── runs/                    # dated output CSVs (gitignored)
 └── .github/workflows/ci.yml # (PR5)
 ```
-Dependencies: `pandas`, `pyyaml`. The generator uses stdlib `random` with a seed, so Faker isn't needed.
+Dependencies: `pyyaml` (for `config.yaml`). CSVs are read with the standard library's `csv` module, so `pandas` isn't needed so far. The generator uses stdlib `random` with a seed, so Faker isn't needed.
 
 ## PR 1: Synthetic data generator (`feat/synthetic-data`)
 - `generate.py`: `generate(out_dir, seed, as_of)` writes `users.csv`, `events.csv`, `accounts.csv`. The date defaults to the fixed value 2026-12-01, so a given seed always gives identical files.
@@ -67,6 +67,8 @@ Dependencies: `pandas`, `pyyaml`. The generator uses stdlib `random` with a seed
   Apply the same normalization and aliasing to `accounts.csv` domains. If two accounts rows land on the same canonical domain, merge them: keep the canonical domain's company_name and employee_count, set `has_open_opportunity = any(...)` so an open opportunity on either domain still excludes the account, and log a warning.
   Then group users by canonical domain and left-join accounts. Domains with no accounts row are kept, with `company_name = domain` and unknown size.
 - Output: one row per account, with its users and their events attached, plus a `domains` column listing every domain that was merged in.
+- As built: `load()` returns accounts (keyed by main domain), users and events, each tagged with its account. Companies in `accounts.csv` with no users are dropped. Users with unusable emails and events for unknown users are skipped with a warning. Broken files (missing columns, bad dates, unknown plans, duplicate user IDs, negative counts) stop with an error naming the file and line.
+- `config.py` keeps all checks in `parse_config()` and reads YAML only in `load_config()`. A test reads and validates the real `config.yaml`.
 - Tests: personal domains are dropped; case is normalized (`Bob@Acme.example`); alias users roll up to the canonical account; an open opportunity on the alias domain excludes the merged account; each bad alias config is rejected; domains without an accounts row are handled.
 
 ## PR 3: Scoring with tests (`feat/scoring`)
