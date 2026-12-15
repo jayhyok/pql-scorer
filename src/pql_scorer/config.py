@@ -250,7 +250,9 @@ def _parse_aliases(raw: object, personal: frozenset[str], errors: list[str]) -> 
 
     aliases: dict[str, str] = {}
     for alias_raw, target_raw in raw.items():
-        if not (isinstance(alias_raw, str) and alias_raw.strip() and isinstance(target_raw, str) and target_raw.strip()):
+        if not (
+            isinstance(alias_raw, str) and alias_raw.strip() and isinstance(target_raw, str) and target_raw.strip()
+        ):
             errors.append(f"domain_aliases: {alias_raw!r}: {target_raw!r} must map a domain name to a domain name.")
             continue
         alias, target = normalize_domain(alias_raw), normalize_domain(target_raw)

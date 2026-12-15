@@ -7,6 +7,7 @@ Turns product-usage data into a ranked list of accounts sales should talk to (pr
 ```bash
 uv sync
 uv run pytest
+uv run ruff check . && uv run ruff format --check .   # lint, as CI does
 ```
 
 ## Synthetic data

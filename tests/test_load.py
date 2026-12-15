@@ -2,8 +2,8 @@ import logging
 from datetime import date
 
 import pytest
-
 from conftest import raw_config, user
+
 from pql_scorer import generate as gen
 from pql_scorer.config import parse_config
 from pql_scorer.load import DataError, canonical_domain, email_domain, load
@@ -174,7 +174,12 @@ def test_missing_column(write_data, config):
         ([("u1", "bob@acme.example", "2026-13-01", "free", "2026-12-01")], [ACME], None, "line 2: signup_date"),
         ([user("u1", "bob@acme.example", plan="enterprise")], [ACME], None, "plan must be free or pro"),
         ([user("u1", "bob@acme.example"), user("u1", "ann@acme.example")], [ACME], None, "line 3: user_id u1 appears"),
-        ([user("u1", "bob@acme.example")], [("acme.example", "Acme", "lots", "Software", "false")], None, "employee_count"),
+        (
+            [user("u1", "bob@acme.example")],
+            [("acme.example", "Acme", "lots", "Software", "false")],
+            None,
+            "employee_count",
+        ),
         ([user("u1", "bob@acme.example")], [("acme.example", "Acme", 200, "Software", "maybe")], None, "true or false"),
         ([user("u1", "bob@acme.example")], [ACME], [("u1", "2026-12-01", -5, 1, 0, 0, 0)], "can't be negative"),
         ([user("u1", "bob@acme.example")], [ACME], [("u1", "2026-12-01", 10, 1, "x", 0, 0)], "snippets_used"),

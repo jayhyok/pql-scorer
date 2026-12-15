@@ -5,8 +5,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-
 from conftest import WEIGHTS, raw_config
+
 from pql_scorer import cli
 from pql_scorer import generate as gen
 from pql_scorer.config import parse_config
@@ -177,14 +177,19 @@ def test_changing_weights_changes_the_ranking():
 
     favor_users = config_with(weights={"active_users_14d": 0.7, "wow_growth": 0.1, "paid_share": 0.1, "size_fit": 0.1})
     favor_growth = config_with(weights={"active_users_14d": 0.1, "wow_growth": 0.7, "paid_share": 0.1, "size_fit": 0.1})
-    assert [s.account.domain for s in score_accounts(data, favor_users, AS_OF).top] == ["wide.example", "growing.example"]
-    assert [s.account.domain for s in score_accounts(data, favor_growth, AS_OF).top] == ["growing.example", "wide.example"]
+    assert [s.account.domain for s in score_accounts(data, favor_users, AS_OF).top] == [
+        "wide.example",
+        "growing.example",
+    ]
+    assert [s.account.domain for s in score_accounts(data, favor_growth, AS_OF).top] == [
+        "growing.example",
+        "wide.example",
+    ]
 
 
 def test_top_n_cutoff_keeps_the_best():
     specs = [
-        company(f"c{n}.example", team(f"c{n}x", n), [(f"c{n}x{i}", 0, 100) for i in range(n)])
-        for n in (2, 3, 4, 5)
+        company(f"c{n}.example", team(f"c{n}x", n), [(f"c{n}x{i}", 0, 100) for i in range(n)]) for n in (2, 3, 4, 5)
     ]
     result = score_accounts(dataset(*specs), config_with(scoring={"top_n": 2}), AS_OF)
     assert [s.account.domain for s in result.top] == ["c5.example", "c4.example"]
@@ -246,15 +251,14 @@ def test_size_fit_is_strong_only_in_the_best_band():
 
 
 def heavy_team(words, feature_users=0, n=5, open_opportunity=False):
-    events = [
-        (f"t{i}", 0, words, (1, 0, 0) if i < feature_users else (0, 0, 0))
-        for i in range(n)
-    ]
+    events = [(f"t{i}", 0, words, (1, 0, 0) if i < feature_users else (0, 0, 0)) for i in range(n)]
     return company("heavy.example", team("t", n), events, open_opportunity=open_opportunity)
 
 
 def training_for(spec, config):
-    return score_accounts(dataset(spec, company("b.example", team("b", 2), [("b0", 0, 1), ("b1", 0, 1)])), config, AS_OF)
+    return score_accounts(
+        dataset(spec, company("b.example", team("b", 2), [("b0", 0, 1), ("b1", 0, 1)])), config, AS_OF
+    )
 
 
 @pytest.mark.parametrize(
