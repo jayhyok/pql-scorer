@@ -4,7 +4,11 @@
 RevOps needs a ranked list of accounts that sales should contact, based on product usage (PQLs). The repo is empty apart from an uncommitted `CLAUDE.md`. We'll build it in 5 small PRs, following the CLAUDE.md rules: weights live in `config.yaml`, no real data or secrets, one feature per branch and PR.
 
 ## Status
-Step 0 and PR 1 are merged into `main`. PRs 2–5 are built as stacked branches (`feat/load-rollup` → `feat/scoring` → `feat/diff` → `ci/github-actions`), to be merged in that order.
+All five PRs are merged into `main`. Step 0 and PR 1 (#1) came first. PRs 2–5 were built as stacked branches and merged bottom-up with merge commits on 2026-12-15: #2 `feat/load-rollup` (`9341dd9`), #3 `feat/scoring` (`2b5df59`), #4 `feat/diff` (`9a4316c`) and #5 `ci/github-actions` (`a154e77`). CI passed on `main` at `a154e77`.
+
+Follow-ups:
+- **Done (local branch, not yet a PR):** this status update, CI concurrency and a job timeout, and multi-seed generator tests. See the PR 1 and PR 5 notes.
+- **Open:** the active-user definition. It's a product decision; see the PR 3 open question.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)
 `main` has no commits, so PRs have nothing to target yet. Make one initial commit containing:
@@ -48,7 +52,10 @@ Dependencies: `pyyaml` (for `config.yaml`). CSVs are read with the standard libr
 - CLI: `uv run pql-scorer generate --seed 42 --out data/` (`cli.py` replaces the `uv init` placeholder).
 - Tests: same seed gives identical output; columns and types are correct; every event's `user_id` exists in users; all company domains end in `.example`; every planted pattern is present; training-play accounts have high words and near-zero feature use.
 
-- **Follow-up: multi-seed robustness check.** The pattern tests run on seed 42 only. Add a check that the planted patterns hold across many seeds. A first attempt (rewriting the seed into a copy of the test file run outside `tests/`) failed `test_training_play_accounts_dictate_heavily_but_skip_power_features` for every seed, including 42, which passes in the repo. That suggests a problem with the harness, but the cause hasn't been found yet.
+- **Multi-seed robustness check (follow-up, done).** The generator's invariants now run on 14 fixed seeds, including 0 and 42, instead of seed 42 only. The earlier attempt's "fails on every seed, including 42" result came from that harness; run directly, seed 42 passes. The real finding was seed sensitivity in one check. Training-play accounts were required to average at least 2× a typical steady account, but each user's volume is random and these accounts have only 5–10 users. Over 100 seeds, 29 had an account under 2×; over 1,000 seeds the lowest was 1.29× (pooled 1.53×). A few seeds also had one steady account with no feature use.
+  - **Across seeds:** each training account must reach ≥ 1.2× the steady median and the three pooled ≥ 1.4×, with exactly one stray snippet each and ≥ 80% of steady accounts using features.
+  - **Seed 42 only:** the original 2× check is kept as a separate test, because the documented results use seed 42.
+  - **Generator unchanged,** so the seed-42 data and results are the same. Breaking the generator in the training words, training feature use, hot growth or domains fails these tests on every seed.
 
 ## PR 2: Loading and rollup (`feat/load-rollup`)
 - `config.py`: load `config.yaml`, fail with a clear error if a weight is missing or the weights don't sum to 1.
@@ -94,7 +101,30 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 - Output: `runs/<as_of>.csv` (rank, domain, company, score, the four signals, why_now), plus a console table.
 - CLI: `uv run pql-scorer score --data data/ [--as-of 2026-12-01]`
 - As built: settings live under `scoring` (`top_n`, `min_active_users`, `active_users_cap`, `growth_cap`, `growth_floor_words`), `size_bands` and `training` in `config.yaml`, all validated. On seed 42 all 8 hot accounts rank 1–8, Acme appears once with both domains, and the training list is exactly the 3 planted accounts.
-- **Open question:** an "active user" is anyone with one event in 14 days. On seed 42 a dormant account (6 users, one visit each, mostly last week) reaches rank 21. Counting only users active on 2+ days, or raising `growth_floor_words`, would stop that; it's a product call. Compared over 21 seeds: a 2-day rule keeps every hot account's rank and removes that rare dormant case, but leaves out about 8 more accounts per run and doesn't count half of users who signed up in the last 3 days. Default left at 1 day pending a decision.
+- **Open question: what counts as an active user (default unchanged: 1+ day in the last 14).** On seed 42 a dormant account (6 users, one visit each, mostly last week) reaches rank 21. Several definitions were compared on synthetic seeds 1–20 and 42, changing only the active-user count. Totals over 21 runs:
+
+  | Rule | Hot in top 8 (of 168) | Dormant in top 25 | Declining in top 25 | Left out for too few active | Top-25 changes vs current | Users who signed up in the last 7 days who are counted |
+  |---|---|---|---|---|---|---|
+  | **14 days, 1+ day (current)** | 165 | 1 | 26 | 240 | — | 667/667 |
+  | 14 days, 2+ days | 165 | 0 | 22 | 410 | 10 | 513/667 |
+  | 7 days, 1+ day | 166 | 0 | 18 | 329 | 10 | 667/667 |
+  | 28 days, 1+ day | 165 | 3 | 27 | 171 | 3 | 667/667 |
+  | 28 days, 2+ days | 164 | 0 | 27 | 295 | 5 | 513/667 |
+
+  **Recommendation: keep 14 days, 1+ day,** until there is a product basis to change it.
+  - Finding growing accounts, the main job, is the same under every rule.
+  - It counts every new user immediately. Growing accounts often add people in the last week or two, and a 2-day rule misses 23% of those users.
+  - It leaves out the fewest real accounts apart from 28 days. 28 days drops fewer but lets more dormant and declining accounts through.
+  - It matches the 14 days the growth signal already spans (this week plus last week), and `active_users_cap` (10) was set for a 14-day count.
+  - Its costs are small: about 0.4 more declining accounts per top 25 than a 7-day window (26 vs 18 over 21 runs), and the rare dormant case (1 in 21 runs).
+  - A 7-day window looks best on paper, but it duplicates the week-over-week growth signal and drops users who dictate weekly rather than daily. The synthetic generator barely models those users (it uses high daily activity rates), so these numbers can't settle it.
+
+  **What would justify a change:**
+  - which past PQLs converted (to backtest the definitions on real outcomes)
+  - how often real customers dictate (daily or weekly)
+  - feedback from sales about one-visit trial teams showing up
+
+  If it changes, the window and the minimum active days should become settings in `config.yaml`, not code. `WINDOW_DAYS` is currently a constant in `score.py`.
 - Tests (hand-built fixtures in `conftest.py`, not the generator): each signal's math, zero last-week usage, caps, open-opportunity exclusion, a weight change in config changing the ranking, top-N cutoff, why-now text; for the training play, each threshold edge, the flag never changing the score, and its why-now text.
 
 ## PR 4: Diff vs last run (`feat/diff`)
@@ -106,8 +136,8 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 
 ## PR 5: CI (`ci/github-actions`)
 - `.github/workflows/ci.yml` runs on push and PR: `astral-sh/setup-uv`, `uv sync --locked`, `uv run pytest`, then a smoke test: `pql-scorer generate` followed by `pql-scorer score` on the fresh data.
-- I'd also add `ruff check` and `ruff format --check`. It's optional; tell me if you don't want it.
-- As built: runs on pushes to `main` and on every pull request (not on every branch push, which would run twice for PR branches). Uses `actions/checkout@v7` and `astral-sh/setup-uv@v10.4.2` (setup-uv has no moving `v10` tag; the first CI run failed on it). The smoke test checks the run file has 25 rows and the training file isn't empty. Ruff (approved) is a dev dependency; CI runs `ruff check` and `ruff format --check` before the tests. Rules: pycodestyle errors, pyflakes, import order, bugbear and pyupgrade, with 120-character lines.
+- Ruff was approved and added (see As built).
+- As built: runs on pushes to `main` and on every pull request (not on every branch push, which would run twice for PR branches). Uses `actions/checkout@v7` and `astral-sh/setup-uv@v10.4.2` (setup-uv has no moving `v10` tag; the first CI run failed on it). The smoke test checks the run file has 25 rows and the training file has at least one lead. Concurrency: pull-request runs are grouped per PR, so a newer run cancels the older one. Pushes to `main` get one group per commit, so they are never cancelled. The job times out after 10 minutes (a run takes about a minute). Ruff (approved) is a dev dependency; CI runs `ruff check` and `ruff format --check` before the tests. Rules: pycodestyle errors, pyflakes, import order, bugbear and pyupgrade, with 120-character lines.
 
 ## Verification
 - Step 0 (tonight): `uv sync` and `uv run python -c "import pql_scorer"` succeed, `git log` shows one commit, and `git show --stat HEAD` lists only the bootstrap files (`pyproject.toml`, `uv.lock`, `.python-version` if uv creates one, `README.md` if uv creates one, `src/pql_scorer/__init__.py`, `.gitignore`, `CLAUDE.md`, `PLAN.md`).
