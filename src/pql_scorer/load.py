@@ -218,19 +218,36 @@ def _merge_account_rows(rows: list[tuple[int, dict[str, str]]], config: Config) 
 
 
 def _read_csv(path: Path, required: tuple[str, ...]) -> list[tuple[int, dict[str, str]]]:
-    """Rows as (line number, row); fails if the file or a required column is missing."""
+    """Rows as (line number, row).
+
+    Fails if the file or a required column is missing, or if a row has more or fewer
+    fields than the header. Line numbers are the file's own (blank lines and quoted
+    line breaks included), pointing at the line where the row starts.
+    """
     try:
         f = path.open(newline="")
     except FileNotFoundError as exc:
         raise DataError(f"Input file not found: {path}") from exc
     with f:
-        reader = csv.DictReader(f)
-        columns = [c.strip() for c in reader.fieldnames or []]
+        reader = csv.reader(f)
+        header = next(reader, None)
+        columns = [c.strip() for c in header or []]
         missing = [c for c in required if c not in columns]
         if missing:
             raise DataError(f"{path.name}: missing column(s) {', '.join(missing)}.")
-        reader.fieldnames = columns
-        return [(line, row) for line, row in enumerate(reader, start=2)]
+
+        rows = []
+        next_line = reader.line_num + 1
+        for fields in reader:
+            line, next_line = next_line, reader.line_num + 1
+            if not fields:
+                continue  # blank line
+            if len(fields) != len(columns):
+                raise DataError(
+                    f"{path.name} line {line}: expected {len(columns)} fields to match the header, got {len(fields)}."
+                )
+            rows.append((line, dict(zip(columns, fields, strict=True))))
+        return rows
 
 
 def _parse_date(value: str, where: str, column: str) -> date:
