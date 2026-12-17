@@ -21,5 +21,5 @@ uv run pytest tests/test_file.py::test_name     # run a single test
 
 - **Scoring weights live in `config.yaml`.** Never hard-code weights or thresholds in Python; read them from config.
 - **No secrets or real customer data in git.** `.env` and data exports must be in `.gitignore`. Use synthetic data in tests and fixtures.
-- **Small steps.** One feature per branch and PR.
+- **Small steps, straight to main.** Commit small, working, tested changes directly to `main`; open PRs later, when someone needs to review.
 - **Plan first.** Explain your plan before writing code, and keep each change small enough to review.

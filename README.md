@@ -10,6 +10,28 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .   # lint, as CI does
 ```
 
+## Product signals v1: four alerts (`pql-scorer alerts`)
+
+```bash
+./demo.sh            # generate the demo data, then run the alerts
+./demo.sh --tests    # same, after running the alert tests
+```
+
+This is the alert design from the GTM case study (Q2 and Q3). Four alerts create work; six ranking factors only order it; company size and the named list decide who owns it. Each account gets a one-line reason with a next step. Every threshold and weight is in the `alerts` block of `config.yaml`, and the thresholds are low-confidence starting points to calibrate on accounts that actually converted.
+
+| Alert | Fires when (starting point) | Next step |
+|---|---|---|
+| Named account activity | a named account has any new signup, workspace or page visit in 7 days | help the first user; find the buyer |
+| Team adoption | 15+ daily users (5+ days a week) on one team; 15+ company-wide under 100 employees; or 10%+ of employees daily, whichever comes first | reach that team's leader with their own usage |
+| Consolidation | 2+ paid workspaces or 2+ billing owners, no company plan | admin review: one plan, one bill, admin controls |
+| Security or admin interest | SSO, SCIM or HIPAA pages, admin limit hit, admin settings or a security ticket in 14 days | send the security pack; bring in IT |
+
+**Ranking factors** (weights in `config.yaml`): self-paid Pro upgrades across the domain, daily over weekly use, work apps (Slack, Teams, IDE, Jira, work email) over personal, Flow + Notetaker over one product, words dictated (volume and week-over-week rise), and target personas (engineering, AI/ML, product, security, innovation, or a head-of-AI title). Score = 100 × Σ weight × factor, each factor 0 to 1.
+
+**Routing:** named accounts go to their named AE first, whatever the score. Companies under 50 employees go to the self-serve path. Everyone else goes to the AE queue, ranked. A Talk to Sales request is never scored: it is listed for a person to triage.
+
+**Data** (`pql-scorer generate-alerts-data`, written to `data/alerts/`): `accounts.csv` (with the named list and AE), `users.csv` (department, title, plan, who pays), `usage.csv` (per user, day, product and app: counts only, never content), `workspaces.csv` (plan, billing owner) and `web_events.csv` (security pages, admin limits, Talk to Sales). Twelve scripted companies each show one rule (see `_truth.csv`), surrounded by 24 quiet filler companies that never fire. Output goes to `runs/alerts_<as_of>.csv`.
+
 ## Synthetic data
 
 All data is made up. Generate it with:

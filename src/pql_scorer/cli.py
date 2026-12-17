@@ -8,6 +8,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from pql_scorer import alerts as alerts_mod
+from pql_scorer import alerts_data
 from pql_scorer import generate as gen
 from pql_scorer.config import ConfigError, load_config
 from pql_scorer.diff import compare, format_diff
@@ -54,6 +56,35 @@ def main(argv: list[str] | None = None) -> int:
         "(for example a genuinely quiet period). Without it, such a run is refused and nothing is saved.",
     )
 
+    alerts_gen = commands.add_parser(
+        "generate-alerts-data", help="Write synthetic inputs for the four product-signal alerts."
+    )
+    alerts_gen.add_argument(
+        "--seed", type=int, default=alerts_data.DEFAULT_SEED, help="Random seed (default: %(default)s)."
+    )
+    alerts_gen.add_argument(
+        "--out", type=Path, default=Path("data/alerts"), help="Output folder (default: %(default)s)."
+    )
+    alerts_gen.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        default=alerts_data.DEFAULT_AS_OF,
+        help="Last day of usage history, YYYY-MM-DD (default: %(default)s).",
+    )
+
+    alerts = commands.add_parser(
+        "alerts", help="Fire the four alerts, rank them, route them, and give each a one-line reason."
+    )
+    alerts.add_argument("--data", type=Path, default=Path("data/alerts"), help="Input folder (default: %(default)s).")
+    alerts.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
+    alerts.add_argument("--runs", type=Path, default=Path("runs"), help="Output folder (default: %(default)s).")
+    alerts.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        default=None,
+        help="Evaluate as of this day, YYYY-MM-DD (default: the latest usage date).",
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
 
@@ -63,6 +94,27 @@ def main(argv: list[str] | None = None) -> int:
             f"Wrote {summary.accounts} accounts, {summary.users} users and "
             f"{summary.events} events to {summary.out_dir}/"
         )
+        return 0
+
+    if args.command == "generate-alerts-data":
+        summary = alerts_data.generate(args.out, seed=args.seed, as_of=args.as_of)
+        print(
+            f"Wrote {summary.accounts} accounts, {summary.users} users and "
+            f"{summary.usage_rows} usage rows to {summary.out_dir}/"
+        )
+        return 0
+
+    if args.command == "alerts":
+        try:
+            settings = alerts_mod.load_alert_settings(args.config)
+            companies = alerts_mod.load_companies(args.data, settings)
+            result = alerts_mod.evaluate(companies, settings, args.as_of)
+            path = alerts_mod.write_alerts(result, args.runs)
+        except (ConfigError, alerts_mod.AlertDataError, ValueError, KeyError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(alerts_mod.format_report(result))
+        print(f"\nWrote {path}")
         return 0
 
     try:

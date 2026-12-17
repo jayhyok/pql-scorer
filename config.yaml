@@ -51,3 +51,40 @@ personal_domains:
 # No chains (an alias can't point to another alias) and no personal domains.
 domain_aliases:
   acme-io.example: acme.example
+
+# Product signals v1 (`pql-scorer alerts`), from the case study's Q2 and Q3 slides.
+# Four alerts create the work; the ranking factors only order it. Every threshold here is a
+# low-confidence starting point, to be calibrated on accounts that actually converted.
+alerts:
+  window_days: 14                 # look-back for usage and security signals
+  daily_min_days_per_week: 5      # "daily user" = active 5+ days a week (10 of 14 days)
+  self_serve_below_employees: 50  # companies under this many employees go to the self-serve path
+  named_lookback_days: 7          # named accounts: any new signup, workspace or page visit this recently
+
+  team_adoption:                  # fires on whichever comes first
+    min_daily_users_one_team: 15  # 15+ daily users on one team
+    small_company:                # or 15+ daily users company-wide at a company under 100 employees
+      under_employees: 100
+      min_daily_users: 15
+    min_daily_share_of_employees: 0.10  # or 10%+ of employees daily
+
+  consolidation:
+    min_paid_workspaces: 2        # 2+ paid workspaces, or
+    min_billing_owners: 2         # 2+ billing owners, with no company plan
+
+  security_events: [sso_page, scim_page, hipaa_page, admin_limit_hit, admin_settings, security_ticket]
+  explicit_request_events: [talk_to_sales]   # never scored: a person triages them
+  work_apps: [slack, teams, ide, jira, work_email]
+  target_departments: [engineering, ai_ml, product, security, innovation]
+  target_titles: [head of ai, ai adoption, ai systems]
+
+  ranking_weights:                # order alerts, never create them. Must add up to 1.
+    self_paid_upgrades: 0.25      # people already paying for Pro themselves: the strongest opener
+    daily_habit: 0.20             # share of active users who are daily users
+    work_apps: 0.15               # share of Flow use in Slack, Teams, IDE, Jira, work email
+    both_products: 0.15           # Flow + Notetaker = 1, Flow only = 0.5, Notetaker only = 0.25
+    words_dictated: 0.10          # half volume per active user, half week-over-week rise
+    target_persona: 0.15          # share of active users in target teams; a head of AI = full marks
+  ranking_caps:
+    self_paid_upgrades: 10        # 10+ self-paid users earns full marks
+    words_per_user_week: 8000     # words per active user last week for full volume marks

@@ -8,6 +8,7 @@ All five PRs are merged into `main`. Step 0 and PR 1 (#1) came first. PRs 2–5 
 
 Follow-ups:
 - **Done (local branch, not yet a PR):** this status update, CI concurrency and a job timeout, and multi-seed generator tests. See the PR 1 and PR 5 notes.
+- **Done (2026-12-17, straight to `main`):** product signals v1, `pql-scorer alerts`: the case study's four alerts, six ranking factors, self-serve routing under 50 employees, and a one-line reason per account, on its own scripted synthetic data. See the README.
 - **Open:** the active-user definition. It's a product decision; see the PR 3 open question.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)

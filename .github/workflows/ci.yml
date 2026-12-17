@@ -47,3 +47,9 @@ jobs:
           uv run --locked pql-scorer score --data data/
           test "$(wc -l < runs/2026-12-01.csv)" -eq 26  # header + top 25
           test "$(wc -l < runs/2026-12-01_training.csv)" -ge 2  # header + at least one training lead
+
+      - name: Smoke test (product-signal alerts on the scripted demo data)
+        run: |
+          uv run --locked pql-scorer generate-alerts-data --out data/alerts
+          uv run --locked pql-scorer alerts --data data/alerts
+          test "$(wc -l < runs/alerts_2026-12-15.csv)" -eq 11  # header + 10 alerting accounts
