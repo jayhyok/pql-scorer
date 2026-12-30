@@ -25,7 +25,7 @@ This is a prototype on synthetic data. It has no live CRM, enrichment or email. 
 |---|---|
 | **Stated need** (the clearest signal): a known contact asks for something on the need list, such as SCIM or audit logs | Alert to the account's Sales owner, listing every need with its date |
 | **Adoption:** daily users reach 20% of employees (never below 50 people, never above 1,000) | Alert to the account's Sales owner |
-| **Growth:** more active people than about 90 days ago, or since the first snapshot for newer accounts | Weekly list for each AE, up to 20 accounts. Never an alert |
+| **Growth:** more active people than about 90 days ago, or since the first snapshot for newer accounts | The **warm outbound list**: growing accounts that would likely convert through self-serve eventually, which sales can help convert sooner. Weekly, up to 20 accounts per AE, worked when an AE has time or needs more pipeline. Optional to work and never an alert |
 | **Unclear:** an unknown sender, a request whose only need is "Other" or isn't on the list, or an invalid employee count | A review file for a person |
 
 A "daily user" is someone active on 10 or more different dates in a 14-day window. The window ends on a fixed date, 2026-12-15, so every run gives the same result.

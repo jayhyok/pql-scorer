@@ -483,7 +483,7 @@ def test_the_demo_runs_end_to_end(tmp_path):
         "1. Synthetic data",
         "2. Adoption alert",
         "3. Inbound requests",
-        "4. Weekly growth list",
+        "4. Warm outbound list",
         "5. Re-segmentation",
         "6. Quality checks",
     ):

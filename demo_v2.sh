@@ -57,7 +57,7 @@ echo "  Stated-need alerts:"
 show table "$RUN/inbound/alerts.csv" --cols account_id,owner_id,segment,stated_needs \
   --labels Account,AE,Segment,"Needs (date)"
 
-step "4. Weekly growth list: accounts that grew, per AE (never an alert)"
+step "4. Warm outbound list: growing accounts sales can help convert sooner (never an alert)"
 quiet $PQL growth-list-v2 --data "$RUN/data" --out "$RUN/growth"
 show table "$RUN/growth/growth_list.csv" \
   --cols owner_id,segment,rank,account_id,active_people_now,change,days_compared,adoption_alert \
