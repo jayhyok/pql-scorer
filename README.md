@@ -15,7 +15,11 @@ uv run ruff check . && uv run ruff format --check .   # lint, as CI does
 ```bash
 ./demo_v2.sh                 # the whole flow on synthetic data, about two minutes
 DEMO_PAUSE=3 ./demo_v2.sh    # same, with a pause before each step
+DEMO_INTERNAL=1 ./demo_v2.sh # also shows a change of segment cutoffs (an internal check)
+DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   # short mode for a two-minute recording, every line within 120 characters
 ```
+
+The demo runs on `generate-v2-data --demo` (the base data plus demo accounts A-2001 up) and 20 made-up Talk to Sales requests in `demo/v2_requests/requests.csv`, in this order: data, inbound requests, adoption alerts, the warm outbound list, quality checks.
 
 v2 is a simpler design, built after feedback on v1. It answers one question for each account: does a rep need to act now, and which rep?
 
@@ -23,10 +27,11 @@ This is a prototype on synthetic data. It has no live CRM, enrichment or email. 
 
 | What happens | Where it goes |
 |---|---|
-| **Stated need** (the clearest signal): a known contact asks for something on the need list, such as SCIM or audit logs | Alert to the account's Sales owner, listing every need with its date |
+| **Stated need** (the clearest signal): a known contact, or a sender whose email domain belongs to just one account, asks for something on the need list, such as SCIM or audit logs | Alert to the account's Sales owner (or, with none, an AE picked by round robin from its segment, for a person to confirm), listing every need with its date, plus a mock email and Slack message that is never sent |
+| **"Other" with text:** a sales-facing question such as pricing or billing / a support question such as an open ticket | To the AE with no alert / to Support, not Sales (a keyword list in config, a placeholder) |
 | **Adoption:** daily users reach 20% of employees (never below 50 people, never above 1,000) | Alert to the account's Sales owner |
-| **Growth:** more active people than about 90 days ago, or since the first snapshot for newer accounts | The **warm outbound list**: growing accounts that would likely convert through self-serve eventually, which sales can help convert sooner. Only accounts near the top of their segment's size range, where the estimated contract value should be higher: at least half the segment's max (SMB 250, MM 1,250, Enterprise 5,000; no minimum for Strategic). That half is an untested placeholder. Weekly, up to 20 accounts per AE, worked when an AE has time or needs more pipeline. Optional to work and never an alert |
-| **Unclear:** an unknown sender, a request whose only need is "Other" or isn't on the list, or an invalid employee count | A review file for a person |
+| **Growth:** more active people than up to 90 days ago (the most it compares), or since the first snapshot for newer accounts | The **warm outbound list**: accounts growing via self-serve that sales can help convert sooner to the enterprise plan. Accounts with an alert in the same run are left off: an adoption alert, or a stated-need alert when the list is given that run's inbound output (`--inbound`, as the demo does). A request that made no alert doesn't remove an account. Only accounts near the top of their segment's size range, where the estimated contract value should be higher: at least half the segment's max (SMB 250, MM 1,250, Enterprise 5,000; no minimum for Strategic). That half is an untested placeholder. Weekly, up to 20 accounts per AE, worked when an AE has time or needs more pipeline. Optional to work and never an alert |
+| **Unclear:** an unknown sender on a personal, shared or unknown domain, a request whose only need is "Other" with unclear text or isn't on the list, two Sales owners, or an invalid employee count | A review file for RevOps |
 
 A "daily user" is someone active on 10 or more different dates in a 14-day window. The window ends on a fixed date, 2026-12-15, so every run gives the same result.
 
@@ -35,16 +40,18 @@ Two cases need care. An account with an invalid employee count can still send an
 **What changed from v1**
 - **Segments own the rules.** SMB, MM, Enterprise and Strategic each have their own block in `config.yaml`. All four start with the same values. You can change a rule, move a size cutoff, add a segment or merge two without touching the Python.
 - **One Sales owner per account.** Each AE covers one segment. If an account's size puts it in another segment, the alert still goes to its current AE, and RevOps gets a review item. Nothing is reassigned automatically.
-- **Simpler data.** Accounts and contacts link by a stable `account_id`. Team is a field on the contact, and there is no department object. An email domain is a clue for a reviewer, never proof of a match.
+- **Simpler data.** Accounts and contacts link by a stable `account_id`. Team is a field on the contact, and there is no department object. An email domain is a clue for a reviewer, except that since 2026-12-30 a domain claimed by exactly one account routes an unknown sender to that account's AE (a placeholder rule in config).
 - **Fewer alerts.** Growth alone doesn't interrupt a rep.
 
-**How it's checked.** The demo ends with 9 quality checks on the output files, such as "every alert has one current Sales owner" and "no alert comes from an unknown sender". They work out segments, thresholds and owners again without using the rule code. They still read the daily-user counts from the rule code's output, so they would miss a mistake in that count.
+**How it's checked.** The demo ends with 14 quality checks on the output files, such as "every alert has one current Sales owner (or a round-robin AE from its segment)" and "every routed request has one mock message, never sent". They work out segments, thresholds and owners again without using the rule code. They still read the daily-user counts from the rule code's output, so they would miss a mistake in that count.
 
 **Known limits**
 - **It keeps no history between runs.** Each new run can alert again on the same request or the same adoption. The next step is a record of alerts already sent.
+- **Round robin restarts every run.** With no history, the first AE in a segment gets the first unowned request of every run.
 - **It assumes complete usage data.** A missing day counts as no activity, which is not safe for a real export.
 - **The thresholds are untested.** They need to be checked against accounts that actually upgraded.
 - **Segments don't have different rules yet.** Job titles by segment are the likely first difference.
+- **The need list is not the live form.** The Talk to Sales dropdown values aren't in the repo, so `v2.stated_need_list` stands in for them, unverified.
 
 `PLAN.md` has the full rules, the decisions behind them and the open questions.
 

@@ -70,7 +70,31 @@ each once, in config order, with its latest received date and the requests that 
 data has no plan field, so the prototype treats every account as being on the Growth plan. This alert is
 separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchanged.
 
-**Output.** ``routed.csv``, ``inbound_review.csv``, ``alerts.csv`` and ``summary.csv`` in a new folder this run creates,
+**Demo feedback (2026-12-30; every rule a placeholder in config.yaml, not verified Wispr policy).**
+
+* *Form fields.* The requests file may also have ``requester_name, job_title, department`` and ``other_text``
+  (the free text behind a stated need of "Other"); the old five columns are still read.
+* *"Other".* A request whose only stated need is Other is sorted by its free text with two keyword lists
+  (``v2.other_need_keywords``), matched ignoring case as whole words or phrases: a sales-facing word (billing
+  included) and no support word routes like any request, with no alert (Other never alerts); a support word
+  and no sales word goes to ``support.csv`` for Support, whoever sent it; neither or both is unclear, for
+  RevOps review as before. Beside a listed need, Other's text is sorted the same way, but only for the alert
+  reason ("also stated, sales-facing / support / unclear"); the listed need still routes the request.
+* *Domain routing* (``v2.route_unique_domain``). An unknown sender (no contact row) whose domain is claimed by
+  exactly one account, and isn't a personal or shared mail domain, routes to that account's Sales owner as a
+  domain match, not a known contact. Not being a Wispr Flow user doesn't by itself send a request to review.
+  Two or more accounts, a personal domain or no match still go to review. This replaced "a unique domain is
+  only a candidate" (step 5 below) on 2026-12-30.
+* *Round robin* (``v2.round_robin_unowned``). When the account has no current Sales owner (none at all, or a
+  gap), the request goes to an AE who covers the account's segment, in ``owners.csv`` order, one turn per
+  routed request in request-id order. A mock assignment for a person to confirm; nothing is written to the
+  owner data. Two current owners, or an invalid count (no segment), still go to review.
+* *Mock messages* (``mock_messages.csv``). One per routed request, for email and Slack, **never sent**: why
+  this AE, the stated need (Other with its text), the requester's name, title, department and email, and the
+  account's employees, users signed up and users active in the window.
+
+**Output.** ``routed.csv``, ``inbound_review.csv``, ``alerts.csv``, ``summary.csv``, ``support.csv`` and
+``mock_messages.csv`` in a new folder this run creates,
 outside the data folder, the requests file's folder and their subfolders. Files are created
 exclusively and written one at a time (not atomically as a set); on failure the error names every
 file already created and nothing is deleted.
@@ -80,7 +104,7 @@ from __future__ import annotations
 
 import csv
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -88,6 +112,17 @@ from pql_scorer.v2 import evaluate as ev
 from pql_scorer.v2.settings import V2Settings, segment_for
 
 REQUEST_COLUMNS = ["request_id", "received_date", "email", "company_name", "stated_need"]
+FORM_COLUMNS = [  # 2026-12-30: the Talk to Sales form's fields, as synthetic data
+    "request_id",
+    "received_date",
+    "email",
+    "company_name",
+    "requester_name",
+    "job_title",
+    "department",
+    "stated_need",
+    "other_text",
+]
 ROUTED_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "contact_id", "account_id", "owner_id", "reason"]
 REVIEW_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "reason_code", "detail", "candidate_accounts"]
 ALERT_COLUMNS = [
@@ -101,12 +136,33 @@ ALERT_COLUMNS = [
     "reason",
 ]
 SUMMARY_COLUMNS = ["metric", "value"]
+SUPPORT_COLUMNS = ["request_id", "lines", "email", "requester_name", "account_id", "other_text", "detail"]
+MESSAGE_COLUMNS = [
+    "request_id",
+    "owner_id",
+    "account_id",
+    "account_name",
+    "segment",
+    "requester_name",
+    "job_title",
+    "department",
+    "email",
+    "why_this_ae",
+    "stated_need",
+    "alert",
+    "channels",
+    "sent",
+    "message",
+]
 OUTPUT_FILES = {
     "routed.csv": ROUTED_COLUMNS,
     "inbound_review.csv": REVIEW_COLUMNS,
     "alerts.csv": ALERT_COLUMNS,
     "summary.csv": SUMMARY_COLUMNS,
+    "support.csv": SUPPORT_COLUMNS,
+    "mock_messages.csv": MESSAGE_COLUMNS,
 }
+CHANNELS = "email; Slack"  # mock only: nothing is ever sent
 STATED_NEED_ALERT = "stated_need"
 
 
@@ -123,10 +179,24 @@ class Request:
     company_name: str  # raw; never used to match
     stated_need: str  # raw; one or more needs separated by ";"
     lines: tuple[int, ...]  # every line this request appeared on
+    requester_name: str = ""  # form fields (2026-12-30); blank in the old five-column file
+    job_title: str = ""
+    department: str = ""
+    other_text: str = ""  # the free text behind "Other"
 
     @property
     def payload(self) -> tuple[str, ...]:
-        return (self.raw_request_id, self.received_date, self.email, self.company_name, self.stated_need)
+        return (
+            self.raw_request_id,
+            self.received_date,
+            self.email,
+            self.company_name,
+            self.stated_need,
+            self.requester_name,
+            self.job_title,
+            self.department,
+            self.other_text,
+        )
 
 
 @dataclass
@@ -136,6 +206,8 @@ class InboundResult:
     review: list[dict]
     alerts: list[dict]
     summary: list[dict]
+    support: list[dict] = field(default_factory=list)
+    messages: list[dict] = field(default_factory=list)
 
 
 # --- reading requests -----------------------------------------------------------------------------
@@ -149,15 +221,18 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             header = next(reader, None)
-            if header != REQUEST_COLUMNS:
-                raise RequestDataError(f"{path}:1: expected columns {', '.join(REQUEST_COLUMNS)}; got {header}.")
+            if header not in (REQUEST_COLUMNS, FORM_COLUMNS):
+                raise RequestDataError(
+                    f"{path}:1: expected columns {', '.join(REQUEST_COLUMNS)} (or the form's "
+                    f"{', '.join(FORM_COLUMNS)}); got {header}."
+                )
             rows = []
             for line, row in enumerate(reader, start=2):
-                if len(row) != len(REQUEST_COLUMNS):
+                if len(row) != len(header):
                     raise RequestDataError(
-                        f"{path}:{line}: expected {len(REQUEST_COLUMNS)} fields, got {len(row)}; nothing written."
+                        f"{path}:{line}: expected {len(header)} fields, got {len(row)}; nothing written."
                     )
-                rows.append((line, row))
+                rows.append((line, dict(zip(header, row, strict=True))))
     except FileNotFoundError as exc:
         raise RequestDataError(f"{path} not found.") from exc
     except UnicodeDecodeError as exc:
@@ -165,8 +240,21 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
 
     by_id: dict[str, Request] = {}
     blank: list[Request] = []
-    for line, (rid, received, email, company, need) in rows:
-        request = Request(rid.strip(), rid, received, email, company, need, (line,))
+    for line, f in rows:
+        rid = f["request_id"]
+        request = Request(
+            rid.strip(),
+            rid,
+            f["received_date"],
+            f["email"],
+            f["company_name"],
+            f["stated_need"],
+            (line,),
+            f.get("requester_name", ""),
+            f.get("job_title", ""),
+            f.get("department", ""),
+            f.get("other_text", ""),
+        )
         if not request.request_id:
             blank.append(request)  # can't be matched with anything: each goes to review on its own
             continue
@@ -235,17 +323,33 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
         if email:
             by_email.setdefault(email, []).append(cid)
 
-    routed, review = [], []
+    routed, review, support, messages = [], [], [], []
     needs_by_account: dict[str, dict] = {}
     routed_by_account: dict[str, dict] = {}  # for the owner_segment_mismatch rows, one per account
+    metrics = {m["account_id"]: m for m in ev.evaluate_v2(data, s).metrics}  # account context for messages
+    turns: dict[str, int] = {}  # round robin: routed turns taken so far in each segment, this run
     for req in requests:
         base = {
             "request_id": req.request_id,
             "lines": ";".join(str(n) for n in req.lines),
             "duplicate_count": str(len(req.lines)),
         }
-        outcome = _outcome(req, as_of, data, s, by_email)
+        outcome = _outcome(req, as_of, data, s, by_email, turns)
+        if outcome["kind"] == "support":
+            support.append(
+                {
+                    "request_id": req.request_id,
+                    "lines": base["lines"],
+                    "email": outcome["email"],
+                    "requester_name": req.requester_name.strip(),
+                    "account_id": outcome["account_id"],
+                    "other_text": req.other_text.strip(),
+                    "detail": outcome["detail"],
+                }
+            )
+            continue
         if outcome["kind"] == "route":
+            messages.append(_message(req, outcome, data, metrics, s))
             routed.append(
                 {**base, **{k: outcome[k] for k in ("email", "contact_id", "account_id", "owner_id", "reason")}}
             )
@@ -263,10 +367,13 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
                         "quiet": [],
                         "unclear": [],
                         "ids": set(),
+                        "domain_ids": set(),  # requests matched by domain, not a known contact (2026-12-30)
                     },
                 )
                 if outcome["listed"]:
                     acc["ids"].add(req.request_id)
+                    if not outcome["contact_id"]:
+                        acc["domain_ids"].add(req.request_id)
                 acc["quiet"] += [(need, req.request_id) for need in outcome["quiet"]]
                 for need in outcome["listed"]:
                     seen = acc["needs"].setdefault(need, {"date": outcome["received"], "ids": []})
@@ -274,10 +381,21 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
                         seen["date"], seen["ids"] = outcome["received"], []
                     if outcome["received"] == seen["date"]:
                         seen["ids"].append(req.request_id)
-                acc["unclear"] += [(part, req.request_id) for part in outcome["unclear"]]
+                # Beside a listed need, Other's text is sorted with the same keyword rules (2026-12-30), for the
+                # alert reason only: "sales-facing", "support" or "unclear". Unlisted parts stay "unclear".
+                text = req.other_text.strip() or "no text given"
+                other_label = {"sales": "sales-facing", "support": "support"}.get(
+                    classify_other(req.other_text, s), "unclear"
+                )
+                acc["unclear"] += [
+                    (other_label, f"{part} ({text})", req.request_id)
+                    if part.casefold() == s.stated_need_other.casefold()
+                    else ("unclear", part, req.request_id)
+                    for part in outcome["unclear"]
+                ]
         else:
             if outcome["reason_code"] != "need_unclear" and _need_parts(req.stated_need):
-                outcome["detail"] += f"; stated need: {req.stated_need.strip()}"
+                outcome["detail"] += f"; stated need: {need_display(req, s)}"
             review.append({**base, **{k: outcome[k] for k in ("email", "reason_code", "detail", "candidate_accounts")}})
     alerts = [_need_alert(aid, acc, s) for aid, acc in sorted(needs_by_account.items()) if acc["needs"]]
     for aid, seen_on in sorted(routed_by_account.items()):
@@ -310,8 +428,82 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
         {"metric": "routed", "value": str(len(routed))},
         {"metric": "review", "value": str(len(review))},
         {"metric": "alerts", "value": str(len(alerts))},
+        {"metric": "support", "value": str(len(support))},
     ] + [{"metric": f"review:{code}", "value": str(n)} for code, n in sorted(counts.items())]
-    return InboundResult(as_of, routed, review, alerts, summary)
+    support.sort(key=lambda r: r["request_id"])
+    messages.sort(key=lambda r: r["request_id"])
+    return InboundResult(as_of, routed, review, alerts, summary, support, messages)
+
+
+def classify_other(text: str, s: V2Settings) -> str:
+    """ "sales", "support" or "unclear" for the free text behind a stated need of Other: whole words or phrases
+    from ``v2.other_need_keywords``, ignoring case. One list only decides; neither or both is unclear."""
+    folded = " ".join(text.split()).casefold()
+
+    def hit(words: tuple[str, ...]) -> bool:
+        return any(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", folded) for w in words)
+
+    sales, support = hit(s.other_sales_keywords), hit(s.other_support_keywords)
+    if sales and not support:
+        return "sales"
+    if support and not sales:
+        return "support"
+    return "unclear"
+
+
+def need_display(req: Request, s: V2Settings) -> str:
+    """The stated need as the requester gave it, with Other shown with its free text: "Other (text)"."""
+    text = req.other_text.strip() or "no text given"
+    parts = [
+        f"{p} ({text})" if p.casefold() == s.stated_need_other.casefold() else p for p in _need_parts(req.stated_need)
+    ]
+    return "; ".join(parts)
+
+
+def _thousands(value: str) -> str:
+    return f"{int(value):,}" if str(value).isdigit() else str(value)
+
+
+def _message(req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, dict], s: V2Settings) -> dict:
+    """One mock message (email and Slack) for a routed request. Never sent: a local file only."""
+    aid, owner = outcome["account_id"], outcome["owner_id"]
+    account = data.accounts[aid]
+    contact = data.contacts.get(outcome["contact_id"], {}) if outcome["contact_id"] else {}
+    name = req.requester_name.strip() or "name not given"
+    title = req.job_title.strip() or contact.get("title", "") or "title not given"
+    dept = req.department.strip() or contact.get("team", "") or "department not given"
+    signed_up = sum(1 for c in data.contacts.values() if c["account_id"] == aid)
+    m = metrics.get(aid, {})
+    employees = account["employee_count"].strip()
+    size = f"{int(employees):,} employees" if employees.isdigit() else "employee count unknown"
+    who = "known contact" if outcome["contact_id"] else "not a known contact: no Wispr Flow sign-up in the data"
+    alert = "yes" if outcome["listed"] else "no"
+    need = need_display(req, s)
+    active = _thousands(m.get("active_contacts_window", "?"))
+    text = (
+        f"[Mock, not sent: {CHANNELS} to {owner}] Talk to Sales request {req.request_id} from "
+        f"{account['account_name']} ({aid}, {_segment_name(outcome['segment'])}). Why you: {outcome['why']}. "
+        f"Stated need: {need}{' (stated-need alert)' if alert == 'yes' else ''}. "
+        f"From: {name}, {title}, {dept}, {outcome['email']} ({who}). "
+        f"Account: {size}, {signed_up:,} users signed up, {active} active in the last {s.active_window_days} days."
+    )
+    return {
+        "request_id": req.request_id,
+        "owner_id": owner,
+        "account_id": aid,
+        "account_name": account["account_name"],
+        "segment": outcome["segment"],
+        "requester_name": name,
+        "job_title": title,
+        "department": dept,
+        "email": outcome["email"],
+        "why_this_ae": outcome["why"],
+        "stated_need": need,
+        "alert": alert,
+        "channels": CHANNELS,
+        "sent": "no",
+        "message": text,
+    }
 
 
 def _need_parts(raw: str) -> list[str]:
@@ -345,15 +537,23 @@ def _need_alert(account_id: str, acc: dict, s: V2Settings) -> dict:
     order = [n for n in s.stated_need_list if n in acc["needs"]]
     dated = [(n, acc["needs"][n]["date"].isoformat(), sorted(acc["needs"][n]["ids"])) for n in order]
     word = "need" if len(dated) == 1 else "needs"
-    reason = f"stated {word} from known contacts on {account_id} ({_segment_name(acc['segment'])}): " + "; ".join(
+    domain_ids = sorted(acc["domain_ids"])
+    who = "known contacts"
+    if domain_ids:
+        who = "a domain match" if acc["ids"] == acc["domain_ids"] else "known contacts and a domain match"
+    reason = f"stated {word} from {who} on {account_id} ({_segment_name(acc['segment'])}): " + "; ".join(
         f"{n} ({d}; {', '.join(ids)})" for n, d, ids in dated
     )
+    if domain_ids:
+        reason += f"; domain match, not a known contact: {', '.join(domain_ids)}"
     if acc["quiet"]:
         reason += f"; not an alert need for {_segment_name(acc['segment'])}: " + ", ".join(
             f"{need} ({rid})" for need, rid in acc["quiet"]
         )
-    if acc["unclear"]:
-        reason += "; also stated, unclear: " + ", ".join(f"{part} ({rid})" for part, rid in acc["unclear"])
+    for label in ("sales-facing", "support", "unclear"):  # each other part, sorted (Other by its text)
+        parts = [f"{part} ({rid})" for kind, part, rid in acc["unclear"] if kind == label]
+        if parts:
+            reason += f"; also stated, {label}: " + ", ".join(parts)
     return {
         "alert_type": STATED_NEED_ALERT,
         "account_id": account_id,
@@ -376,7 +576,9 @@ def _review(email: str, code: str, detail: str, candidates: list[str] | tuple[st
     }
 
 
-def _outcome(req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email: dict[str, list[str]]) -> dict:
+def _outcome(
+    req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email: dict[str, list[str]], turns: dict[str, int]
+) -> dict:
     raw_email = req.email.strip()
     missing = [
         name
@@ -400,6 +602,19 @@ def _outcome(req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email
     claimed = [] if personal else data.domains.get(domain, [])
     contacts = sorted(by_email.get(email, []))
 
+    listed, unclear = split_needs(req.stated_need, s)
+    other_kind = ""
+    if unclear and not listed and all(p.casefold() == s.stated_need_other.casefold() for p in unclear):
+        other_kind = classify_other(req.other_text, s)
+    if other_kind == "support":  # Support, not Sales: whoever sent it
+        linked = [data.contacts[c]["account_id"] for c in contacts if data.contacts[c]["account_id"]]
+        return {
+            "kind": "support",
+            "email": email,
+            "account_id": linked[0] if len(contacts) == 1 and linked else "",
+            "detail": f"stated need {need_display(req, s)} is a support matter: for Support, not Sales",
+        }
+
     if len(contacts) >= 2:
         accounts = sorted({data.contacts[c]["account_id"] for c in contacts if data.contacts[c]["account_id"]})
         unlinked = sum(1 for c in contacts if not data.contacts[c]["account_id"])
@@ -421,39 +636,29 @@ def _outcome(req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email
                 f"contact {cid} has no account link, so it is not a known match; {where}",
                 claimed,
             )
-        owner, status, detail = sales_owner_on(data.assignments, aid, as_of)
-        if status != "ok":
-            return _review(email, status, f"known contact {cid} on {aid}; {detail}", [aid])
-        size, rules = segment_for(data.accounts[aid]["employee_count"], s)  # the same lookup as the evaluator
-        listed, unclear = split_needs(req.stated_need, s)
-        if unclear and not listed:  # a need was stated, but none is on the list: a person decides
-            return _review(
-                email,
-                "need_unclear",
-                f"stated need {req.stated_need.strip()!r} is not a listed need; known contact {cid} on {aid}; {detail}",
-                [aid],
-            )
-        alerting = [n for n in listed if n in rules.stated_need_alerts]
-        quiet = [n for n in listed if n not in rules.stated_need_alerts]  # listed, but not for this segment
-        reason = f"known contact {cid} (exact email match) on {aid}; {detail}"
-        if quiet:
-            verb = "is not an alert need" if len(quiet) == 1 else "are not alert needs"
-            word = "need" if len(quiet) == 1 else "needs"
-            reason += f"; stated {word} {', '.join(quiet)} {verb} for {_segment_name(size.band or '')}"
-        return {
-            "kind": "route",
-            "received": received,
-            "listed": alerting,
-            "quiet": quiet,
-            "unclear": unclear,
-            "segment": size.band or "",
-            "mismatch": ev.owner_mismatch(owner, "ok", size, data.owner_segments, subject=aid),
-            "email": email,
-            "contact_id": cid,
-            "account_id": aid,
-            "owner_id": owner,
-            "reason": reason,
-        }
+        return _route_to(
+            req,
+            received,
+            email,
+            cid,
+            aid,
+            f"known contact {cid} (exact email match) on {aid}",
+            data,
+            s,
+            listed,
+            unclear,
+            other_kind,
+            turns,
+        )
+
+    if (
+        not personal and len(claimed) == 1 and s.route_unique_domain
+    ):  # 2026-12-30: a domain claimed by exactly one account routes there, as a domain match
+        aid = claimed[0]
+        match = (
+            f"no contact has this email; domain {domain} is claimed only by {aid} (a domain match, not a known contact)"
+        )
+        return _route_to(req, received, email, "", aid, match, data, s, listed, unclear, other_kind, turns)
 
     if personal:
         return _review(
@@ -468,6 +673,79 @@ def _outcome(req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email
             email, "unique_domain_only", f"no contact has this email; {_domain_note(domain, claimed)}", claimed
         )
     return _review(email, "no_match", f"no contact has this email and no account claims {domain}")
+
+
+def _route_to(
+    req: Request,
+    received: date,
+    email: str,
+    cid: str,
+    aid: str,
+    match: str,
+    data: ev.V2Data,
+    s: V2Settings,
+    listed: list[str],
+    unclear: list[str],
+    other_kind: str,
+    turns: dict[str, int],
+) -> dict:
+    """Route a matched request (a known contact, or a domain match) to the account's Sales owner, or to a
+    round-robin AE when the account has none; review when the owner or the need is unclear."""
+    who = f"known contact {cid} on {aid}" if cid else f"domain match on {aid}"
+    owner, status, detail = sales_owner_on(data.assignments, aid, s.as_of)
+    size, rules = segment_for(data.accounts[aid]["employee_count"], s)  # the same lookup as the evaluator
+    pool = []
+    if status in ("sales_owner_missing", "sales_owner_gap") and s.round_robin_unowned and size.band:
+        pool = [o for o, seg in data.owner_segments.items() if seg == size.band and data.owners.get(o) == "sales"]
+    if status != "ok" and not pool:
+        return _review(email, status, f"{who}; {detail}", [aid])
+    if unclear and not listed and other_kind != "sales":  # a need was stated, but none is clear: a person decides
+        return _review(
+            email,
+            "need_unclear",
+            f"stated need {need_display(req, s)!r} is not a listed need; {who}; {detail}",
+            [aid],
+        )
+    if status == "ok":
+        why = (
+            f"you are {aid}'s current Sales owner"
+            if cid
+            else f"the sender's domain belongs only to {aid}, and you are its current Sales owner"
+        )
+        owner_note = detail
+    else:
+        turn = turns.get(size.band, 0)
+        turns[size.band] = turn + 1
+        owner = pool[turn % len(pool)]
+        owner_note = f"{detail}; {owner} by round robin among {size.band} AEs (mock assignment; a person confirms)"
+        why = (
+            f"{aid} has no Sales owner, so you were picked by round robin among {size.band} AEs "
+            "(mock; a person confirms)"
+        )
+    alerting = [n for n in listed if n in rules.stated_need_alerts]
+    quiet = [n for n in listed if n not in rules.stated_need_alerts]  # listed, but not for this segment
+    reason = f"{match}; {owner_note}"
+    if quiet:
+        verb = "is not an alert need" if len(quiet) == 1 else "are not alert needs"
+        word = "need" if len(quiet) == 1 else "needs"
+        reason += f"; stated {word} {', '.join(quiet)} {verb} for {_segment_name(size.band or '')}"
+    if other_kind == "sales":
+        reason += f"; stated need {need_display(req, s)} is sales-facing: routed with no alert (Other never alerts)"
+    return {
+        "kind": "route",
+        "received": received,
+        "listed": alerting,
+        "quiet": quiet,
+        "unclear": [] if other_kind == "sales" else unclear,
+        "segment": size.band or "",
+        "mismatch": ev.owner_mismatch(owner, "ok", size, data.owner_segments, subject=aid) if status == "ok" else "",
+        "email": email,
+        "contact_id": cid,
+        "account_id": aid,
+        "owner_id": owner,
+        "reason": reason,
+        "why": why,
+    }
 
 
 def _domain_note(domain: str, claimed: list[str]) -> str:
@@ -485,6 +763,8 @@ def write_inbound_outputs(result: InboundResult, out_dir: Path | str, input_dirs
         "inbound_review.csv": (REVIEW_COLUMNS, result.review),
         "alerts.csv": (ALERT_COLUMNS, result.alerts),
         "summary.csv": (SUMMARY_COLUMNS, result.summary),
+        "support.csv": (SUPPORT_COLUMNS, result.support),
+        "mock_messages.csv": (MESSAGE_COLUMNS, result.messages),
     }
     return ev.write_new_folder(Path(out_dir), input_dirs, tables, lambda p: _open_new(p))
 

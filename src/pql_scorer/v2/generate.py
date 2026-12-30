@@ -27,9 +27,17 @@ nothing here talks to a CRM, an enrichment service or email.
   days and growing, for the weekly growth list. Its rows come after every other row, so no existing row
   or ID moves; its contact IDs follow the filler's.
 
+* *Demo accounts* (``A-2001`` up, 2026-12-30) only with ``--demo``: made-up accounts for ``demo_v2.sh`` (a
+  second adoption alert in each segment, growing accounts on AE-5, an account with no Sales owner, one
+  with two, one with a duplicate email, and named contacts for the demo's Talk to Sales requests; A-2016
+  and A-2017, two more growing AE-5 accounts, come after those contacts). Their rows come after every base
+  row (``usage.csv`` is sorted by date, so there they interleave), so the base files are unchanged without
+  ``--demo``. They add no ``_expected.csv`` rows: no test compares them.
+
 ``account_snapshots.csv`` (2026-12-29) has each account's active people once a week, ending on as_of and
-going back 91 days (Hazel: 42). The as-of value is the evaluator's active contacts; older values follow a
-fixed made-up pattern (no random draws): see ``SNAPSHOT_CHANGE``.
+going back 90 days, at 90, 83, ..., 6 days, then as-of (91 days until 2026-12-30; Hazel: 42). The as-of
+value is the evaluator's active contacts; older values follow a fixed made-up pattern (no random draws): see
+``SNAPSHOT_CHANGE``.
 
 Before writing, the generator checks the settings are ones the fixtures support, then measures the
 rows it built and confirms every expectation holds. If not, it writes nothing rather than emit a
@@ -127,7 +135,7 @@ HAZEL_USERS = 6  # active every day with the same words: not hot (under any supp
 # Snapshots (synthetic, made up): weekly for 91 days. Each account's change over that span, ending on the
 # evaluator's active contacts; filler cycles through grew, flat and shrank. Not real history.
 SNAPSHOT_EVERY_DAYS = 7
-SNAPSHOT_HISTORY_DAYS = 91
+SNAPSHOT_HISTORY_DAYS = 90  # 2026-12-30: 90, 83, ..., 6, then as-of (91 before), so 90 days back is compared
 SNAPSHOT_CHANGE = {"A-0001": 30, "A-0002": 2, "A-0003": 0, "A-0004": -2, "A-0005": 1, "A-0006": 1, HAZEL_ID: 4}
 FILLER_SNAPSHOT_CHANGE = (1, 0, -1)
 FILLER_FIRST = ("Alder", "Beacon", "Bramble", "Cinder", "Copper", "Granite", "Harbor", "Lantern", "Quarry", "Willow")
@@ -217,7 +225,7 @@ class Summary:
     usage_rows: int
 
 
-def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED) -> Summary:
+def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED, demo: bool = False) -> Summary:
     """Write the v2 inputs to ``out_dir``. The same seed and settings always give identical files.
 
     Nothing is written if the settings are unsupported, or if ``out_dir`` already has any file this
@@ -230,7 +238,10 @@ def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED
     _fixtures(out, settings)
     _filler(out, random.Random(seed), settings)  # the only random part; fixtures above never see the seed
     _hazel(out, settings)  # after the filler, so no existing row or ID moves
-    _verify_expectations(out, settings)
+    hot = {"A-0001"}
+    if demo:
+        hot |= _demo(out, settings)  # after every base row, so no base row or ID moves
+    _verify_expectations(out, settings, hot)
     _snapshots(out, settings)
     out.rows["usage.csv"].sort(key=lambda r: (r[1], r[0]))
 
@@ -549,6 +560,80 @@ def _hazel(out: _Out, s: V2Settings) -> None:
         out.usage(cid, list(range(out.history_days)), 700)
 
 
+# --- demo accounts (2026-12-30, ``--demo`` only): made up for demo_v2.sh ----------------------------------------
+# (id, name, employees, domain, Sales owners, daily users "hot" or active people, 90-day gain). Owners cover the
+# account's segment under the repo cutoffs, except Violet (none: round robin) and Xylem (two: a conflict).
+DEMO_ACCOUNTS = (
+    ("A-2001", "Juniper Labs", "300", "juniper.example", ("AE-2",), "hot", 10),  # SMB
+    ("A-2002", "Kestrel Health", "500", "kestrel.example", ("AE-4",), "hot", 12),  # MM
+    ("A-2003", "Larch Logistics", "700", "larch.example", ("AE-6",), "hot", 15),  # MM
+    ("A-2004", "Maple Finance", "2500", "maple.example", ("AE-7",), "hot", 20),  # Enterprise
+    ("A-2005", "Nettle Retail", "4000", "nettle.example", ("AE-9",), "hot", 25),  # Enterprise
+    ("A-2006", "Oak Global", "12000", "oak.example", ("AE-10",), "hot", 40),  # Strategic, at the cap
+    ("A-2007", "Pine Systems", "20000", "pine.example", ("AE-11",), "hot", 30),  # Strategic, at the cap
+    ("A-2008", "Quince Media", "1400", "quince.example", ("AE-5",), 14, 8),  # MM, growing
+    ("A-2009", "Rowan Bank", "1800", "rowan.example", ("AE-5",), 20, 12),
+    ("A-2010", "Spruce Energy", "2200", "spruce.example", ("AE-5",), 9, 3),
+    ("A-2011", "Tamarack Travel", "1300", "tamarack.example", ("AE-5",), 15, 5),
+    ("A-2012", "Umber Studio", "600", "umber.example", ("AE-5",), 8, 4),  # MM, under the list's minimum
+    ("A-2013", "Violet Dental", "150", "violet.example", (), 5, 2),  # SMB, no Sales owner
+    ("A-2014", "Wren Legal", "80", "wren.example", ("AE-3",), 4, 1),  # SMB, a duplicate email
+    ("A-2015", "Xylem Labs", "900", "xylem.example", ("AE-4", "AE-6"), 6, 1),  # MM, two Sales owners
+)
+# Added 2026-12-30, after every row above so no existing ID moves: two more growing MM accounts on AE-5, with
+# no alert and no request, so AE-5 keeps five once stated-need alerts leave Hazel and Quince off. Both gain
+# fewer people than Rowan (+12), which stays first.
+DEMO_LATE_ACCOUNTS = (
+    ("A-2016", "Yarrow Foods", "1600", "yarrow.example", ("AE-5",), 11, 7),
+    ("A-2017", "Zinnia Software", "1350", "zinnia.example", ("AE-5",), 10, 6),
+)
+DEMO_SNAPSHOT_CHANGE = {aid: gain for aid, *_, gain in DEMO_ACCOUNTS + DEMO_LATE_ACCOUNTS}
+DEMO_HOT_DAYS = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]  # 10 distinct dates, 5 in each week: no week-over-week rise
+# Named contacts the demo requests come from (signed up, no usage): account, email, team.
+DEMO_CONTACTS = (
+    ("A-0003", "dana.kim@dunlin.example", "it"),
+    ("A-0007", "omar.haddad@hazel.example", "finance"),
+    ("A-2002", "priya.shah@kestrel.example", "it"),
+    ("A-2006", "li.wei@oak.example", "security"),
+    ("A-2013", "sam.rivera@violet.example", "operations"),
+    ("A-2004", "ana.costa@maple.example", "procurement"),
+    ("A-2001", "ben.okafor@juniper.example", "finance"),
+    ("A-2008", "eva.novak@quince.example", "it"),
+    ("A-2009", "tom.baker@rowan.example", "engineering"),
+    ("A-2010", "mia.chen@spruce.example", "marketing"),
+    ("A-2014", "alex.moore@wren.example", "it"),
+    ("A-2014", "Alex.Moore@wren.example", "legal"),  # the same address once normalized: a duplicate identity
+    ("A-2015", "jo.park@xylem.example", "it"),
+)
+
+
+def _demo(out: _Out, s: V2Settings) -> set[str]:
+    """Add the demo accounts; returns the ones built to be hot (exactly their threshold under ``s``)."""
+    hot = set()
+    for aid, name, employees, domain, owners, users, _gain in DEMO_ACCOUNTS:
+        _demo_account(out, s, hot, aid, name, employees, domain, owners, users)
+    for aid, email, team in DEMO_CONTACTS:
+        out.contact(aid, "", team, signup=60, email=email)
+    for aid, name, employees, domain, owners, users, _gain in DEMO_LATE_ACCOUNTS:
+        _demo_account(out, s, hot, aid, name, employees, domain, owners, users)
+    return hot
+
+
+def _demo_account(out: _Out, s: V2Settings, hot: set[str], aid, name, employees, domain, owners, users) -> None:
+    """One demo account: its owners, and either exactly its adoption threshold in daily users ("hot", added
+    to ``hot``) or ``users`` people active on two dates, one in each week (not daily, no rise)."""
+    out.account(aid, name, employees, [domain])
+    for owner in owners:
+        out.assign(aid, owner, "sales", start=120)
+    if users == "hot":
+        hot.add(aid)
+        for _ in range(hot_threshold(*segment_for(employees, s)).min_daily):
+            out.usage(out.contact(aid, domain, "engineering", signup=120), DEMO_HOT_DAYS, 400)
+    else:
+        for _ in range(users):
+            out.usage(out.contact(aid, domain, "operations", signup=120), [1, 8], 300)
+
+
 def _snapshots(out: _Out, s: V2Settings) -> None:
     """Weekly active people per account, oldest first, ending on as_of with the evaluator's active contacts
     (known contacts active at least once in the window). Older values move in a straight line, rounded down,
@@ -561,17 +646,17 @@ def _snapshots(out: _Out, s: V2Settings) -> None:
             active[account_of[cid]].add(cid)
     for account_id, *_ in out.rows["accounts.csv"]:
         now = len(active[account_id])
-        change = SNAPSHOT_CHANGE.get(account_id)
+        change = SNAPSHOT_CHANGE.get(account_id, DEMO_SNAPSHOT_CHANGE.get(account_id))
         if change is None:  # filler: A-1001 up
             change = FILLER_SNAPSHOT_CHANGE[(int(account_id[2:]) - 1001) % len(FILLER_SNAPSHOT_CHANGE)]
         change = min(change, now)
-        weeks = (HAZEL_DAYS_LIVE if account_id == HAZEL_ID else SNAPSHOT_HISTORY_DAYS) // SNAPSHOT_EVERY_DAYS
-        for k in range(weeks, -1, -1):
-            value = now - change + change * (weeks - k) // weeks
-            out.rows["account_snapshots.csv"].append([account_id, out.day(k * SNAPSHOT_EVERY_DAYS), value])
+        span = HAZEL_DAYS_LIVE if account_id == HAZEL_ID else SNAPSHOT_HISTORY_DAYS
+        for offset in [*range(span, 0, -SNAPSHOT_EVERY_DAYS), 0]:
+            value = now - change + change * (span - offset) // span
+            out.rows["account_snapshots.csv"].append([account_id, out.day(offset), value])
 
 
-def _verify_expectations(out: _Out, s: V2Settings) -> None:
+def _verify_expectations(out: _Out, s: V2Settings, expected_hot: set[str] = frozenset({"A-0001"})) -> None:
     """Measure the rows just built and confirm the expectations: only Acme is hot, with exactly its
     threshold in daily users, and only Birch shows the week-over-week signal. A safety net under
     ``check_supported``, not the Day 4 engine: it reads the fixture's own rows, not the written files."""
@@ -609,7 +694,7 @@ def _verify_expectations(out: _Out, s: V2Settings) -> None:
             hot = False  # unassociated contacts belong to no account, so they're never hot
             bar = min(r.min_wow_growth for r in _all_rules(s))  # nor a signal, under any segment's rule
         signal = prior[group] > 0 and (last[group] - prior[group]) / prior[group] >= bar
-        if hot != (group == "A-0001") or signal != (group == "A-0002"):
+        if hot != (group in expected_hot) or signal != (group == "A-0002"):
             problems.append(f"{group}: hot {hot}, signal {signal}")
     acme = sum(daily["A-0001"].values())
     if acme != acme_daily_users(s):

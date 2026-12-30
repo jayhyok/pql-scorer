@@ -259,10 +259,19 @@ def test_a_dangling_account_link_is_rejected_before_any_output(tmp_path, capsys)
 # --- owners on the routing date -------------------------------------------------------------------
 
 
+def _strict(tmp_path: Path) -> Path:
+    """The repo config with the 2026-12-30 domain routing and round robin turned off, so the tests that check
+    the underlying owner status and domain classification keep checking exactly what they did."""
+    return _config_file(
+        tmp_path / "strict-cfg", lambda v2: v2.update(route_unique_domain=False, round_robin_unowned=False)
+    )
+
+
 def _owner_case(tmp_path, data: Data, as_of: date = AS_OF) -> tuple:
     # Usage on 2026-11-25, before every as-of used below: later rows would make the loader reject the data.
     data.contact("C-1", "A-0001", "alice@a-0001.example", used=20)
-    return _outcomes(_run(tmp_path, data, [_req("R1", "alice@a-0001.example", received=_day(30))], as_of))["R1"]
+    rows = [_req("R1", "alice@a-0001.example", received=_day(30))]
+    return _outcomes(_run(tmp_path, data, rows, as_of, config=_strict(tmp_path)))["R1"]
 
 
 def test_no_sales_assignment_is_missing(tmp_path):
@@ -362,10 +371,10 @@ def test_unknown_senders_always_go_to_review(tmp_path):
         _req("P1", "someone@gmail.com"),
         _req("P2", "someone@Outlook.com"),
         _req("S1", "new@shared.example"),
-        _req("U1", "new@a-0001.example"),  # the domain belongs to exactly one account: still only a candidate
+        _req("U1", "new@a-0001.example"),  # one account's domain: a candidate only with domain routing off
         _req("N1", "new@nowhere.example"),
     ]
-    out = _run(tmp_path, data, rows)
+    out = _run(tmp_path, data, rows, config=_strict(tmp_path))  # default config: see the domain routing tests
     assert _read(out, "routed.csv") == []
     assert _outcomes(out) == {
         "P1": ("review", "personal_domain", ""),
@@ -483,7 +492,7 @@ def test_on_the_day3_fixtures(tmp_path):
         _req("R2", "user0021@birch.example"),  # Birch's known contact; reassigned to AE-2 before signing
         _req("R3", "user0030@northwind.example"),  # unassociated contact on the shared domain
         _req("R4", "synthetic.user.0001@gmail.com"),  # unassociated contact on a personal domain
-        _req("R5", "new.person@birch.example"),  # unknown sender on a single-account domain
+        _req("R5", "new.person@birch.example"),  # unknown sender on a single-account domain: routes since 12-30
         _req("R6", "user0028@elm.example", need="SCIM"),  # Elm's known contact (3,000 employees); also in CI
     ]
     req = _requests(tmp_path / "req", rows)
@@ -495,7 +504,7 @@ def test_on_the_day3_fixtures(tmp_path):
         "R2": ("route", "AE-2", "A-0002", "C-0021"),
         "R3": ("review", "unassociated_contact", "A-0003;A-0004"),
         "R4": ("review", "unassociated_contact", ""),
-        "R5": ("review", "unique_domain_only", "A-0002"),
+        "R5": ("route", "AE-2", "A-0002", ""),  # a domain match, not a known contact (route_unique_domain)
         "R6": ("route", "AE-8", "A-0004", "C-0028"),  # Elm moved to AE-8 (Enterprise) on 2026-12-29
     }
     assert [(a["alert_type"], a["account_id"], a["owner_id"], a["segment"]) for a in _read(out, "alerts.csv")] == [
@@ -632,7 +641,7 @@ def test_common_valid_addresses_including_plus_addressing_route(tmp_path, email)
 def test_plus_addressing_is_not_stripped(tmp_path):
     # alice+news@ is a different address from alice@ here: no sub-address folding.
     out = _run(tmp_path, _base(), [_req("R1", "alice+news@a-0001.example")])
-    assert _outcomes(out) == {"R1": ("review", "unique_domain_only", "A-0001")}
+    assert _outcomes(out) == {"R1": ("route", "AE-1", "A-0001", "")}  # a domain match only: never C-1
 
 
 # --- synthetic precedence: a unique linked contact routes even on personal or shared domains -------
@@ -761,11 +770,11 @@ def _fixtures(tmp_path: Path) -> Path:
     return data_dir
 
 
-def _route(tmp_path: Path, data_dir: Path, rows: list[list[str]]) -> Path:
+def _route(tmp_path: Path, data_dir: Path, rows: list[list[str]], config=REPO_CONFIG) -> Path:
     req = _requests(tmp_path / "req", rows)
     out = tmp_path / "out"
     args = ["route-inbound-v2", "--data", str(data_dir), "--requests", str(req), "--as-of", AS_OF.isoformat()]
-    assert main([*args, "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    assert main([*args, "--out", str(out), "--config", str(config)]) == 0
     return out
 
 
@@ -808,7 +817,7 @@ def test_elm_blank_need_routes_with_no_alert(tmp_path):
     [("new.person@elm.example", "unique_domain_only"), ("someone@gmail.com", "personal_domain")],
 )
 def test_unknown_sender_asking_for_scim_goes_to_review_with_no_alert(tmp_path, email, code):
-    out = _route(tmp_path, _fixtures(tmp_path), [_req("R1", email, need="SCIM")])
+    out = _route(tmp_path, _fixtures(tmp_path), [_req("R1", email, need="SCIM")], config=_strict(tmp_path))
     review = _read(out, "inbound_review.csv")
     assert [r["reason_code"] for r in review] == [code]
     assert review[0]["detail"].endswith("; stated need: SCIM")
@@ -817,7 +826,7 @@ def test_unknown_sender_asking_for_scim_goes_to_review_with_no_alert(tmp_path, e
 
 def test_owner_problem_keeps_its_review_and_shows_the_need(tmp_path):
     data = _base().account("A-0002", owner="").contact("C-2", "A-0002", "dan@a-0002.example")
-    out = _run(tmp_path, data, [_req("R1", "dan@a-0002.example", need="SCIM; MDM")])
+    out = _run(tmp_path, data, [_req("R1", "dan@a-0002.example", need="SCIM; MDM")], config=_strict(tmp_path))
     review = _read(out, "inbound_review.csv")
     assert [r["reason_code"] for r in review] == ["sales_owner_missing"]
     assert review[0]["detail"].endswith("; stated need: SCIM; MDM")
@@ -891,8 +900,8 @@ def test_a_listed_need_plus_other_routes_with_an_alert_and_no_review(tmp_path):
     (a,) = _alerts(out)
     assert a["stated_needs"] == "SCIM (2026-12-14)"
     assert (
-        a["reason"]
-        == "stated need from known contacts on A-0001 (SMB): SCIM (2026-12-14; R1); also stated, unclear: Other (R1)"
+        a["reason"] == "stated need from known contacts on A-0001 (SMB): SCIM (2026-12-14; R1); also stated, unclear: "
+        "Other (no text given) (R1)"  # Other is shown with its free text since 2026-12-30
     )
 
 
@@ -901,8 +910,9 @@ def test_only_unclear_needs_go_to_review_naming_the_owner(tmp_path, need):
     out = _run(tmp_path, _base(), [_req("R1", "alice@a-0001.example", need=need)])
     review = _read(out, "inbound_review.csv")
     assert [(r["reason_code"], r["candidate_accounts"]) for r in review] == [("need_unclear", "A-0001")]
-    assert review[0]["detail"] == (
-        f"stated need {need!r} is not a listed need; known contact C-1 on A-0001; Sales owner AE-1 on 2026-12-15"
+    shown = "; ".join(f"{p} (no text given)" if p.lower() == "other" else p for p in need.split("; "))
+    assert review[0]["detail"] == (  # since 2026-12-30 Other is shown with its free text, here none
+        f"stated need {shown!r} is not a listed need; known contact C-1 on A-0001; Sales owner AE-1 on 2026-12-15"
     )
     assert _read(out, "routed.csv") == [] and _alerts(out) == []
     summary = {r["metric"]: r["value"] for r in _read(out, "summary.csv")}
@@ -1015,3 +1025,210 @@ def test_no_mismatch_row_without_a_routed_request(tmp_path):
     data = _base().owner_segment("AE-1", "MM")
     out = _run(tmp_path, data, [_req("R1", "new@nowhere.example")])
     assert [r["reason_code"] for r in _read(out, "inbound_review.csv")] == ["no_match"]
+
+
+# --- demo feedback (2026-12-30): form fields, "Other" text, Support, domain routing, round robin, mock messages --
+# All of these rules are prototype assumptions (placeholders in config.yaml), not verified Wispr policy.
+
+FULL_HEADER = [
+    "request_id",
+    "received_date",
+    "email",
+    "company_name",
+    "requester_name",
+    "job_title",
+    "department",
+    "stated_need",
+    "other_text",
+]
+
+
+def _form(rid, email, need, other="", name="Pat Lee", title="IT Manager", dept="IT", company="", received=None):
+    return [rid, _day(1) if received is None else received, email, company, name, title, dept, need, other]
+
+
+def _run_form(tmp_path: Path, data: Data, rows: list[list[str]], config=REPO_CONFIG) -> Path:
+    data_dir = data.write(tmp_path / "data")
+    req = _requests(tmp_path / "req", rows, header=FULL_HEADER)
+    out = tmp_path / "out"
+    args = ["route-inbound-v2", "--data", str(data_dir), "--requests", str(req), "--as-of", AS_OF.isoformat()]
+    assert main([*args, "--out", str(out), "--config", str(config)]) == 0
+    return out
+
+
+def _support(out: Path) -> dict[str, dict]:
+    return {r["request_id"]: r for r in _read(out, "support.csv")}
+
+
+def _messages(out: Path) -> dict[str, dict]:
+    return {r["request_id"]: r for r in _read(out, "mock_messages.csv")}
+
+
+def test_the_form_columns_are_read_and_the_old_five_columns_still_work(tmp_path):
+    out = _run_form(tmp_path / "new", _base(), [_form("R1", "alice@a-0001.example", "SCIM", name="Alice Wong")])
+    assert _outcomes(out) == {"R1": ("route", "AE-1", "A-0001", "C-1")}
+    assert "Alice Wong" in _messages(out)["R1"]["message"]
+    old = _run(tmp_path / "old", _base(), [_req("R1", "alice@a-0001.example", need="SCIM")])
+    assert _outcomes(old) == {"R1": ("route", "AE-1", "A-0001", "C-1")}
+
+
+@pytest.mark.parametrize(
+    ("other", "where"),
+    [
+        ("Pricing for 300 more seats on an annual contract", "routed"),
+        ("A question about our annual billing if we add a workspace", "routed"),  # billing is sales-facing
+        ("Following up on support ticket #4821 I sent three weeks ago", "support"),
+        ("Can someone call me back?", "review"),  # no keyword: unclear
+        ("We're writing an article about voice tools", "review"),  # not sales-facing, not support: unclear
+        ("Pricing question about my open support ticket", "review"),  # both lists: unclear
+        ("", "review"),  # Other with no text: unclear
+    ],
+)
+def test_other_text_decides_sales_support_or_revops(tmp_path, other, where):
+    out = _run_form(tmp_path, _base(), [_form("R1", "alice@a-0001.example", "Other", other)])
+    routed, support = _outcomes(out), _support(out)
+    if where == "routed":
+        assert routed == {"R1": ("route", "AE-1", "A-0001", "C-1")} and support == {}
+        assert _alerts(out) == []  # Other never makes a stated-need alert; the AE still gets the request
+        assert f"Other ({other})" in _messages(out)["R1"]["message"]
+    elif where == "support":
+        assert "R1" not in routed and list(support) == ["R1"]
+        assert support["R1"]["other_text"] == other and support["R1"]["account_id"] == "A-0001"
+    else:
+        assert routed == {"R1": ("review", "need_unclear", "A-0001")} and support == {}
+        assert f"Other ({other or 'no text given'})" in _read(out, "inbound_review.csv")[0]["detail"]
+
+
+def test_a_support_request_goes_to_support_even_from_an_unknown_sender(tmp_path):
+    out = _run_form(tmp_path, _base(), [_form("R1", "new@nowhere.example", "Other", "My support ticket is open")])
+    assert _outcomes(out) == {} and list(_support(out)) == ["R1"] and _support(out)["R1"]["account_id"] == ""
+
+
+def test_a_listed_need_with_other_text_still_routes_and_alerts(tmp_path):
+    out = _run_form(tmp_path, _base(), [_form("R1", "alice@a-0001.example", "SCIM; Other", "pricing too")])
+    assert _outcomes(out)["R1"][0] == "route" and [a["stated_needs"] for a in _alerts(out)] == ["SCIM (2026-12-14)"]
+    assert "SCIM; Other (pricing too)" in _messages(out)["R1"]["message"]
+
+
+def test_a_domain_claimed_by_one_account_routes_to_its_owner(tmp_path):
+    data = _base().account("A-0002", owner="AE-2", domains=("shared.example",))
+    data.account("A-0003", owner="AE-3", domains=("shared.example",))
+    rows = [
+        _form("U1", "new@a-0001.example", "SCIM"),  # only A-0001 claims a-0001.example
+        _form("S1", "new@shared.example", "SCIM"),  # two accounts claim it: still review
+        _form("P1", "someone@gmail.com", "SCIM"),
+        _form("N1", "new@nowhere.example", "SCIM"),
+    ]
+    out = _run_form(tmp_path, data, rows)
+    assert _outcomes(out) == {
+        "U1": ("route", "AE-1", "A-0001", ""),  # no contact row: the domain is the match
+        "S1": ("review", "ambiguous_domain", "A-0002;A-0003"),
+        "P1": ("review", "personal_domain", ""),
+        "N1": ("review", "no_match", ""),
+    }
+    routed = _read(out, "routed.csv")[0]
+    assert "domain a-0001.example is claimed only by A-0001" in routed["reason"]
+    assert [(a["account_id"], a["request_ids"]) for a in _alerts(out)] == [("A-0001", "U1")]
+    assert "not a known contact" in _messages(out)["U1"]["message"]
+
+
+def test_domain_routing_can_be_turned_off_in_config(tmp_path):
+    config = _config_file(tmp_path / "cfg", lambda v2: v2.update(route_unique_domain=False))
+    out = _run_form(tmp_path, _base(), [_form("U1", "new@a-0001.example", "SCIM")], config=config)
+    assert _outcomes(out) == {"U1": ("review", "unique_domain_only", "A-0001")}
+
+
+def test_an_account_with_no_sales_owner_gets_a_round_robin_ae_from_its_segment(tmp_path):
+    data = Data().account("A-0001", owner="").account("A-0002", owner="").account("A-0003", owner="AE-3")
+    data.account("A-0004", owner="AE-1", start=300, end=5)  # a gap: the assignment ended before as-of
+    for aid in ("A-0001", "A-0002", "A-0003", "A-0004"):
+        data.contact(f"C-{aid}", aid, f"x@{aid.lower()}.example")
+    data.owner_segment("AE-1", "MM").owner_segment("AE-2", "MM").owner_segment("AE-3", "SMB")
+    data.owner_segment("AE-4", "SMB").owner_segment("AE-5", "SMB")
+    for o in ("AE-6", "AE-7", "AE-8", "AE-9", "AE-10", "AE-11"):
+        data.owner_segment(o, "Strategic")
+    rows = [_form(f"R{i}", f"x@a-000{i}.example", "SCIM") for i in (1, 2, 4)]
+    out = _run_form(tmp_path, data, rows)
+    # Every account is SMB (400 employees). SMB AEs in owners.csv order: AE-3, AE-4, AE-5; one turn per request.
+    assert _outcomes(out) == {
+        "R1": ("route", "AE-3", "A-0001", "C-A-0001"),
+        "R2": ("route", "AE-4", "A-0002", "C-A-0002"),
+        "R4": ("route", "AE-5", "A-0004", "C-A-0004"),
+    }
+    assert "round robin" in _read(out, "routed.csv")[0]["reason"]
+    assert "round robin among SMB AEs" in _messages(out)["R1"]["message"]
+
+
+def test_two_current_owners_still_go_to_review_and_round_robin_can_be_turned_off(tmp_path):
+    data = Data().account("A-0001", owner="AE-1").assign("A-0001", "AE-2", start=10)
+    data.contact("C-1", "A-0001", "alice@a-0001.example")
+    assert _outcomes(_run_form(tmp_path / "a", data, [_form("R1", "alice@a-0001.example", "SCIM")]))["R1"][1] == (
+        "sales_owner_conflict"
+    )
+    config = _config_file(tmp_path / "cfg", lambda v2: v2.update(round_robin_unowned=False))
+    data = Data().account("A-0001", owner="").contact("C-1", "A-0001", "alice@a-0001.example")
+    out = _run_form(tmp_path / "b", data, [_form("R1", "alice@a-0001.example", "SCIM")], config=config)
+    assert _outcomes(out) == {"R1": ("review", "sales_owner_missing", "A-0001")}
+
+
+def test_every_routed_request_gets_one_mock_message_and_nothing_is_sent(tmp_path):
+    data = _base().contact("C-2", "A-0001", "bob@a-0001.example", used=30)  # signed up, not active in the window
+    rows = [
+        _form("R1", "alice@a-0001.example", "MDM", name="Alice Wong", title="Head of IT", dept="IT"),
+        _form("R2", "new@nowhere.example", "MDM"),
+    ]
+    out = _run_form(tmp_path, data, rows)
+    messages = _messages(out)
+    assert list(messages) == ["R1"]  # one per routed request; review requests get none
+    m = messages["R1"]
+    assert (m["owner_id"], m["account_id"], m["channels"], m["sent"]) == ("AE-1", "A-0001", "email; Slack", "no")
+    for part in (
+        "Mock, not sent",
+        "AE-1",
+        "you are A-0001's current Sales owner",
+        "Stated need: MDM",
+        "Alice Wong",
+        "Head of IT",
+        "IT",
+        "alice@a-0001.example",
+        "400 employees",
+        "2 users signed up",
+        "1 active in the last 14 days",
+    ):
+        assert part in m["message"], part
+
+
+def test_the_new_files_are_written_with_their_columns(tmp_path):
+    out = _run_form(tmp_path, _base(), [_form("R1", "alice@a-0001.example", "SCIM")])
+    assert sorted(p.name for p in out.iterdir()) == sorted(inbound.OUTPUT_FILES)
+    assert {"support.csv", "mock_messages.csv"} <= set(inbound.OUTPUT_FILES)
+    with (out / "mock_messages.csv").open() as f:
+        assert next(csv.reader(f)) == inbound.MESSAGE_COLUMNS
+
+
+# --- a listed need plus Other: the Other text is sorted for the alert reason (2026-12-30) -------------------
+
+
+@pytest.mark.parametrize(
+    ("other", "label"),
+    [
+        ("We also need a quote for the enterprise plan", "sales-facing"),
+        ("Also our support ticket from last week", "support"),
+        ("Can someone call me back?", "unclear"),
+        ("", "unclear"),
+        ("Pricing question about my open support ticket", "unclear"),  # both lists
+    ],
+)
+def test_other_text_beside_a_listed_need_is_sorted_in_the_alert_reason(tmp_path, other, label):
+    out = _run_form(tmp_path, _base(), [_form("R1", "alice@a-0001.example", "Audit logs; Other", other)])
+    assert _outcomes(out) == {"R1": ("route", "AE-1", "A-0001", "C-1")}  # routing is unchanged: the listed need
+    assert _support(out) == {}  # never Support while a listed need routes it
+    (alert,) = _alerts(out)
+    assert alert["stated_needs"] == "Audit logs (2026-12-14)"
+    assert alert["reason"].endswith(f"; also stated, {label}: Other ({other or 'no text given'}) (R1)")
+
+
+def test_an_unlisted_part_beside_a_listed_need_is_still_unclear(tmp_path):
+    out = _run_form(tmp_path, _base(), [_form("R1", "alice@a-0001.example", "SCIM; Single sign-on")])
+    (alert,) = _alerts(out)
+    assert alert["reason"].endswith("; also stated, unclear: Single sign-on (R1)")

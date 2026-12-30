@@ -64,9 +64,10 @@ jobs:
           grep -q '^A-0001,Acme,adoption,AE-1,SMB,' runs/v2-smoke/alerts.csv
           test "$(wc -l < runs/v2-smoke/review_queue.csv)" -eq 6  # header + Gorse size_invalid + 4 unassociated
 
-      # The five synthetic requests from tests/test_v2_inbound.py::test_on_the_day3_fixtures, in their own
-      # folder (outside data/v2). Three known contacts route; the three others wait for a person. Elm's known
-      # contact (R6) asks for SCIM: one stated_need alert to Elm's Enterprise AE, AE-8 (no adoption alert).
+      # The six synthetic requests from tests/test_v2_inbound.py::test_on_the_day3_fixtures, in their own
+      # folder (outside data/v2). Three known contacts route, and since 2026-12-30 R5 (an unknown sender on
+      # birch.example, a domain only Birch claims) routes to Birch's AE as a domain match; the two others wait
+      # for a person. Elm's known contact (R6) asks for SCIM: one stated_need alert to Elm's Enterprise AE, AE-8.
       - name: Smoke test (product signals v2 inbound matcher on synthetic requests)
         run: |
           mkdir -p runs/v2-inbound-requests
@@ -81,24 +82,26 @@ jobs:
             > runs/v2-inbound-requests/requests.csv
           uv run --locked pql-scorer route-inbound-v2 --data data/v2 \
             --requests runs/v2-inbound-requests/requests.csv --as-of 2026-12-15 --out runs/v2-inbound
-          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 4  # header + R1 to AE-1 + R2 to AE-2 + R6 to AE-8
+          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 5  # header + R1 AE-1, R2 AE-2, R5 AE-2, R6 AE-8
           grep -q '^R1,.*,AE-1,' runs/v2-inbound/routed.csv
           grep -q '^R2,.*,AE-2,' runs/v2-inbound/routed.csv
-          test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 4  # header + R3, R4, R5
+          grep -q '^R5,.*,,A-0002,AE-2,' runs/v2-inbound/routed.csv  # no contact: a domain match
+          test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 3  # header + R3, R4
+          test "$(wc -l < runs/v2-inbound/mock_messages.csv)" -eq 5  # one mock message per routed request
           test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 2  # header + Elm's one stated_need alert
           grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
 
-      # Weekly growth list (2026-12-29): growth alone never makes an alert. Acme tops AE-1's SMB list (+30 over
-      # 91 days, with its adoption alert); Hazel, live 42 days, tops AE-5's MM list. Size filter (2026-12-29):
-      # Birch and fillers A-1001, A-1004, A-1007 are under their segment's minimum and Fir has no count, so they
-      # join Gorse (invalid count) in left_off.csv.
+      # Weekly growth list (2026-12-29): growth alone never makes an alert. Hazel, live 42 days, tops AE-5's MM
+      # list. Since 2026-12-30 Acme (+30 over 90 days) is left off: it has an adoption alert this run. Size
+      # filter (2026-12-29): Birch and fillers A-1001, A-1004, A-1007 are under their segment's minimum and Fir
+      # has no count, so they join Gorse (invalid count) in left_off.csv.
       - name: Smoke test (product signals v2 growth list on synthetic data)
         run: |
           uv run --locked pql-scorer growth-list-v2 --data data/v2 --out runs/v2-growth
-          grep -q '^AE-1,SMB,1,A-0001,81,30,91,0.2025,yes,$' runs/v2-growth/growth_list.csv
           grep -q '^AE-5,MM,1,A-0007,6,4,42,0.0030,no,$' runs/v2-growth/growth_list.csv
-          test "$(wc -l < runs/v2-growth/growth_list.csv)" -eq 3  # header + Acme + Hazel
-          test "$(wc -l < runs/v2-growth/left_off.csv)" -eq 7  # header + Birch, Fir, Gorse, A-1001, A-1004, A-1007
+          test "$(wc -l < runs/v2-growth/growth_list.csv)" -eq 2  # header + Hazel
+          test "$(wc -l < runs/v2-growth/left_off.csv)" -eq 8  # header + Acme, Birch, Fir, Gorse, A-1001, A-1004, A-1007
+          grep -q '^A-0001,AE-1,SMB,adoption_alert_sent$' runs/v2-growth/left_off.csv
           grep -q '^A-0006,AE-2,,invalid_employee_count$' runs/v2-growth/left_off.csv
           grep -q '^A-0002,AE-2,SMB,below_segment_minimum_size$' runs/v2-growth/left_off.csv
           grep -q '^A-0005,AE-3,SMB,missing_employee_count$' runs/v2-growth/left_off.csv

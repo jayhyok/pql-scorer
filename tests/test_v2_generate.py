@@ -741,3 +741,55 @@ def test_cli_refuses_v1_alert_data(tmp_path, capsys):
     before = _snapshot(folder)
     assert main(["generate-v2-data", "--out", str(folder), "--config", str(REPO_CONFIG)]) == 2
     assert _snapshot(folder) == before
+
+
+# --- --demo (2026-12-30): extra synthetic accounts for the demo, appended after every base row ---------------
+
+DEMO_HOT = {"A-0001", "A-2001", "A-2002", "A-2003", "A-2004", "A-2005", "A-2006", "A-2007"}  # two per segment
+
+
+@pytest.fixture(scope="module")
+def demo_dir(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("demo") / "data"
+    assert main(["generate-v2-data", "--demo", "--out", str(folder), "--config", str(REPO_CONFIG)]) == 0
+    return folder
+
+
+def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
+    for name in v2.FILES:
+        base = (default_dir / name).read_text().splitlines()
+        demo = (demo_dir / name).read_text().splitlines()
+        if name == "usage.csv":  # sorted by date, so the demo rows interleave; every base row is still there
+            assert not Counter(base) - Counter(demo), name
+            assert [r for r in demo if r in set(base)] == base, name
+        else:
+            assert demo[: len(base)] == base, name
+
+
+def test_demo_data_has_two_adoption_alerts_per_segment_and_no_new_signal(demo_dir, settings):
+    hot, signals = _hot_and_signals(demo_dir, settings)
+    assert hot == DEMO_HOT and signals == {"A-0002"}
+    employees = {a["account_id"]: a["employee_count"] for a in _read(demo_dir, "accounts.csv")}
+    labels = Counter(_rules(employees[a], settings).label for a in DEMO_HOT)
+    assert labels == {"SMB": 2, "MM": 2, "Enterprise": 2, "Strategic": 2}
+
+
+def test_demo_data_gives_ae5_five_growing_accounts_big_enough_for_the_list(demo_dir):
+    current = {a: [o for s, e, o in p if e is None] for a, p in _sales_periods(demo_dir).items()}
+    employees = {a["account_id"]: int(a["employee_count"] or 0) for a in _read(demo_dir, "accounts.csv")}
+    ae5 = sorted(a for a, owners in current.items() if owners == ["AE-5"] and employees[a] >= 1250)
+    # 2026-12-30: A-2016 and A-2017 added, so five stay listed once stated-need alerts leave Hazel and Quince off.
+    assert ae5 == ["A-0007", "A-2008", "A-2009", "A-2010", "A-2011", "A-2016", "A-2017"]
+    contacts = _read(demo_dir, "contacts.csv")
+    last_named = max(i for i, c in enumerate(contacts) if c["email"] == "jo.park@xylem.example")
+    late = [i for i, c in enumerate(contacts) if c["account_id"] in ("A-2016", "A-2017")]
+    assert late and min(late) > last_named  # after every earlier demo row: no existing contact ID moves
+    assert current.get("A-2013", []) == [] and sorted(current["A-2015"]) == ["AE-4", "AE-6"]  # round robin; a conflict
+    emails = Counter(c["email"].lower() for c in _read(demo_dir, "contacts.csv") if c["account_id"] == "A-2014")
+    assert emails["alex.moore@wren.example"] == 2  # a duplicate identity
+
+
+def test_demo_data_is_deterministic(tmp_path, demo_dir):
+    again = tmp_path / "again"
+    assert main(["generate-v2-data", "--demo", "--out", str(again), "--config", str(REPO_CONFIG)]) == 0
+    assert _snapshot(again) == _snapshot(demo_dir)

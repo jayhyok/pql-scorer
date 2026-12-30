@@ -117,6 +117,11 @@ class V2Settings:
     stated_need_list: tuple[str, ...]  # the one master list of allowed needs (placeholders, 2026-12-28)
     stated_need_other: str  # on the list, but never alerts
     draft_max_age_days: int = 3  # Day 6 (cut from v2); read from config, unused
+    # Inbound routing (2026-12-30, placeholders, not verified Wispr policy).
+    route_unique_domain: bool = False  # an unknown sender on a domain claimed by exactly one account routes there
+    round_robin_unowned: bool = False  # an account with no current Sales owner gets a mock round-robin AE
+    other_sales_keywords: tuple[str, ...] = ()  # "Other" text with one of these (and no support word) routes
+    other_support_keywords: tuple[str, ...] = ()  # ... with one of these (and no sales word) goes to Support
 
     @property
     def employee_bands(self) -> tuple[EmployeeBand, ...]:
@@ -175,6 +180,10 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
     # Day 6 key: absent in a Day 3-5 config, so default to the documented placeholder 3; validate if present.
     draft_age = _int(block, "draft_max_age_days", errors, 0, 365) if "draft_max_age_days" in block else 3
 
+    route_domain = _bool(block, "route_unique_domain", errors)
+    round_robin = _bool(block, "round_robin_unowned", errors)
+    sales_words, support_words = _other_keywords(block.get("other_need_keywords"), errors)
+
     personal = raw.get("personal_domains")
     if not isinstance(personal, list) or not all(isinstance(d, str) for d in personal):
         errors.append("personal_domains: expected a list of domains.")
@@ -195,7 +204,40 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         stated_need_list=needs,
         stated_need_other=other,
         draft_max_age_days=draft_age,
+        route_unique_domain=route_domain,
+        round_robin_unowned=round_robin,
+        other_sales_keywords=sales_words,
+        other_support_keywords=support_words,
     )
+
+
+def _bool(block: dict, key: str, errors: list[str]) -> bool:
+    value = block.get(key)
+    if not isinstance(value, bool):
+        errors.append(f"v2.{key}: expected true or false, got {value!r}.")
+        return False
+    return value
+
+
+def _other_keywords(raw: object, errors: list[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Two keyword lists for a stated need of "Other" (placeholders): sales-facing words route the request to
+    the AE, support words send it to Support; neither or both leave it unclear, for RevOps. Lower-cased."""
+    where = "v2.other_need_keywords"
+    if not isinstance(raw, dict) or set(raw) != {"sales", "support"}:
+        errors.append(f"{where}: expected exactly sales and support, got {raw!r}.")
+        return (), ()
+    lists = []
+    for key in ("sales", "support"):
+        words = raw[key]
+        if not isinstance(words, list) or not words or not all(isinstance(w, str) and w.strip() for w in words):
+            errors.append(f"{where}.{key}: expected a non-empty list of words or phrases, got {words!r}.")
+            lists.append(())
+            continue
+        lists.append(tuple(dict.fromkeys(" ".join(w.split()).casefold() for w in words)))
+    both = sorted(set(lists[0]) & set(lists[1]))
+    if both:
+        errors.append(f"{where}: {both!r} on both lists; a word can only point one way.")
+    return lists[0], lists[1]
 
 
 def _stated_need_list(value: object, other: object, errors: list[str]) -> tuple[tuple[str, ...], str]:

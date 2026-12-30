@@ -451,3 +451,38 @@ def test_the_share_is_exact_not_a_float():
         _seg(v2, "Enterprise")["growth_list"]["min_share_of_segment_max"] = 0.3  # 0.3 x 9,999 = 2,999.7
 
     assert parse_v2_settings(_edit(change)).rules_for("Enterprise").growth_list_min_employees == 3000
+
+
+# --- inbound demo feedback (2026-12-30): domain routing, round robin, Other keywords (all placeholders) ------
+
+
+def test_repo_config_holds_the_inbound_routing_placeholders(settings):
+    assert settings.route_unique_domain is True  # decided 2026-12-30: a domain claimed by one account routes
+    assert settings.round_robin_unowned is True  # an account with no Sales owner gets a mock round-robin AE
+    assert "pricing" in settings.other_sales_keywords and "billing" in settings.other_sales_keywords
+    assert "support ticket" in settings.other_support_keywords
+    assert not set(settings.other_sales_keywords) & set(settings.other_support_keywords)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda v2: v2.pop("route_unique_domain"), "route_unique_domain"),
+        (lambda v2: v2.update(route_unique_domain="yes"), "route_unique_domain"),
+        (lambda v2: v2.update(round_robin_unowned=1), "round_robin_unowned"),
+        (lambda v2: v2.pop("other_need_keywords"), "other_need_keywords"),
+        (lambda v2: v2["other_need_keywords"].pop("support"), "other_need_keywords"),
+        (lambda v2: v2["other_need_keywords"].update(extra=["x"]), "other_need_keywords"),
+        (lambda v2: v2["other_need_keywords"].update(sales=[]), "other_need_keywords.sales"),
+        (lambda v2: v2["other_need_keywords"].update(sales=["pricing", " "]), "other_need_keywords.sales"),
+        (lambda v2: v2["other_need_keywords"].update(support=["pricing"]), "both lists"),
+    ],
+)
+def test_bad_inbound_routing_settings_are_rejected(change, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_v2_settings(_edit(change))
+
+
+def test_keywords_are_folded_to_lower_case():
+    s = parse_v2_settings(_edit(lambda v2: v2["other_need_keywords"].update(sales=["Pricing", "Enterprise Plan"])))
+    assert s.other_sales_keywords == ("pricing", "enterprise plan")

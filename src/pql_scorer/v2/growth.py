@@ -6,9 +6,9 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
 
 * **Active people now** is the evaluator's active contacts: known contacts active at least once in the
   ``active_window_days`` window ending on as-of (``account_metrics.csv``'s ``active_contacts_window``).
-* **Change** is active people now minus active people in the newest snapshot (``account_snapshots.csv``)
-  at least ``v2.growth_lookback_days`` (90) days old. With less history, the first snapshot is used.
-  ``days_compared`` always says how far back that snapshot is.
+* **Change** is active people now minus active people in the oldest snapshot (``account_snapshots.csv``)
+  at most ``v2.growth_lookback_days`` (90) days old: since 2026-12-30, 90 days is the maximum comparison.
+  With less history that is the first snapshot. ``days_compared`` always says how far back it is.
 * **Listed:** only accounts that grew (change above 0), for the current Sales owner. Ranked by people
   gained, then by account_id, within one AE and one segment (each AE covers one segment), up to that
   segment's ``growth_list.max_accounts`` (20, a placeholder; 5 until 2026-12-29).
@@ -22,18 +22,25 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   ``owner_segment_mismatch`` says which segment the AE covers. Nothing is ever reassigned.
 * **Left off** (``left_off.csv``, one row per account naming every reason): an invalid employee count, no
   clear Sales owner (none, or more than one), a duplicate contact identity (counts may be inflated), or no
-  snapshot before as-of (only one data point); and, for accounts that grew, the size filter above. Accounts
+  snapshot before as-of (only one data point), or none within the lookback (``no_recent_snapshot``); and, for
+  accounts that grew, an alert in the same run and the size filter above. Accounts with an alert in the same
+  run are left off (2026-12-30: the AE already has an alert for it; "same run" because nothing keeps history
+  between runs): an adoption alert (``adoption_alert_sent``) and, with ``--inbound``, a stated-need alert in
+  that route-inbound-v2 run's ``alerts.csv`` (``stated_need_alert_sent``). A request that made no alert
+  (routed with none, Support or review) removes nothing. Without ``--inbound`` stated needs aren't read. Accounts
   that didn't grow, or are past the limit, are only counted in the printed summary.
-* **Adoption alert:** "yes" when the evaluator routes an adoption alert for the account in the same run.
+* **Adoption alert:** the column stays, and is always "no" on the list since 2026-12-30.
 """
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
 from pql_scorer.v2 import evaluate as ev
+from pql_scorer.v2 import inbound as inb
 from pql_scorer.v2.settings import SIZE_INVALID, SIZE_MISSING, SIZE_OK, V2Settings, segment_for
 
 GROWTH_COLUMNS = [
@@ -55,6 +62,55 @@ INVALID_COUNT = "invalid_employee_count"
 NO_CLEAR_OWNER = "no_clear_owner"
 DUPLICATE_IDENTITY = "duplicate_identity"
 ONLY_ONE_SNAPSHOT = "only_one_snapshot"
+NO_RECENT_SNAPSHOT = "no_recent_snapshot"  # 2026-12-30: earlier snapshots, but none within the lookback
+ADOPTION_ALERT_SENT = "adoption_alert_sent"  # 2026-12-30: an adoption alert for it in this same run
+STATED_NEED_ALERT_SENT = "stated_need_alert_sent"  # 2026-12-30: a stated-need alert in the --inbound run
+
+
+class InboundAlertsError(ValueError):
+    """The --inbound folder's alerts.csv is missing or malformed; nothing is written."""
+
+
+def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
+    """Account IDs with a stated_need alert in a route-inbound-v2 output folder's ``alerts.csv``. Strict: the
+    file must exist with exactly the matcher's columns, every row must have them all, be a stated_need alert
+    and name an account in the data; otherwise stop (fail closed) rather than guess."""
+    path = Path(folder) / "alerts.csv"
+    if not path.is_file():
+        raise InboundAlertsError(f"{path}: missing; nothing written.")
+    try:
+        with path.open(newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if header != inb.ALERT_COLUMNS:
+                raise InboundAlertsError(
+                    f"{path}:1: expected columns {', '.join(inb.ALERT_COLUMNS)}; got {header}; nothing written."
+                )
+            accounts = set()
+            for line, row in enumerate(reader, start=2):
+                if len(row) != len(header):
+                    raise InboundAlertsError(
+                        f"{path}:{line}: expected {len(header)} fields, got {len(row)}; nothing written."
+                    )
+                r = dict(zip(header, row, strict=True))
+                if r["alert_type"] != inb.STATED_NEED_ALERT:
+                    raise InboundAlertsError(
+                        f"{path}:{line}: alert_type {r['alert_type']!r} is not {inb.STATED_NEED_ALERT}; "
+                        "nothing written."
+                    )
+                aid = r["account_id"].strip()
+                if not aid:
+                    raise InboundAlertsError(f"{path}:{line}: blank account_id; nothing written.")
+                if aid not in data.accounts:
+                    raise InboundAlertsError(
+                        f"{path}:{line}: account_id {aid} is not in accounts.csv; nothing written."
+                    )
+                accounts.add(aid)
+    except UnicodeDecodeError as exc:
+        raise InboundAlertsError(f"{path}: not UTF-8 text ({exc}); nothing written.") from exc
+    return accounts
+
+
 MISSING_COUNT = "missing_employee_count"  # size filter (2026-12-29): can't tell the account's size
 BELOW_MINIMUM = "below_segment_minimum_size"  # size filter: under the segment's minimum
 
@@ -68,7 +124,8 @@ class GrowthResult:
     past_limit: list[str] = field(default_factory=list)  # account_ids that grew but are past max_accounts
 
 
-def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
+def growth_list(data: ev.V2Data, s: V2Settings, stated_need_alerted: set[str] | None = None) -> GrowthResult:
+    """``stated_need_alerted``: accounts with a stated-need alert in the same run (from ``--inbound``), or None."""
     as_of = s.as_of
     evaluated = ev.evaluate_v2(data, s)  # the same counts, owners and alerts as evaluate-v2; its outputs unused
     metrics = {m["account_id"]: m for m in evaluated.metrics}
@@ -82,6 +139,8 @@ def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
         size, rules = segment_for(data.accounts[aid]["employee_count"], s)
         owner, owner_status = ev.current_sales_owner(data.assignments, aid, as_of)
         earlier = [(d, n) for d, n in data.snapshots.get(aid, []) if d < as_of]
+        cutoff = as_of - timedelta(days=s.growth_lookback_days)
+        recent = [(d, n) for d, n in earlier if d >= cutoff]
         reasons = []
         if size.status == SIZE_INVALID:
             reasons.append(INVALID_COUNT)
@@ -91,6 +150,8 @@ def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
             reasons.append(DUPLICATE_IDENTITY)
         if not earlier:
             reasons.append(ONLY_ONE_SNAPSHOT)
+        elif not recent:
+            reasons.append(NO_RECENT_SNAPSHOT)
         if reasons:
             result.left_off.append(
                 {
@@ -103,20 +164,22 @@ def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
             continue
 
         now = int(m["active_contacts_window"])
-        cutoff = as_of - timedelta(days=s.growth_lookback_days)
-        old_enough = [(d, n) for d, n in earlier if d <= cutoff]
-        then, before = old_enough[-1] if old_enough else earlier[0]  # newest old-enough one, else the first
+        then, before = recent[0]  # the oldest within the lookback
         change = now - before
         if change <= 0:
             result.not_grown.append(aid)
             continue
         minimum = rules.growth_list_min_employees
-        too_small = MISSING_COUNT if size.status == SIZE_MISSING else None
-        if too_small is None and minimum is not None and size.employees is not None and size.employees < minimum:
-            too_small = BELOW_MINIMUM
-        if too_small:
+        grown_reasons = [ADOPTION_ALERT_SENT] if aid in alerted else []
+        if stated_need_alerted and aid in stated_need_alerted:
+            grown_reasons.append(STATED_NEED_ALERT_SENT)
+        if size.status == SIZE_MISSING:
+            grown_reasons.append(MISSING_COUNT)
+        elif minimum is not None and size.employees is not None and size.employees < minimum:
+            grown_reasons.append(BELOW_MINIMUM)
+        if grown_reasons:
             result.left_off.append(
-                {"account_id": aid, "owner_id": owner, "segment": size.band or "", "reason": too_small}
+                {"account_id": aid, "owner_id": owner, "segment": size.band or "", "reason": ";".join(grown_reasons)}
             )
             continue
         mismatch = ev.owner_mismatch(owner, owner_status, size, data.owner_segments)
@@ -148,10 +211,13 @@ def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
     return result
 
 
-def write_growth_outputs(result: GrowthResult, out_dir: Path | str, data_dir: Path | str) -> Path:
-    """Write both lists to a new folder outside the input folder; never replaces anything."""
+def write_growth_outputs(
+    result: GrowthResult, out_dir: Path | str, data_dir: Path | str, inbound_dir: Path | str | None = None
+) -> Path:
+    """Write both lists to a new folder outside the input folders; never replaces anything."""
     tables = {
         "growth_list.csv": (GROWTH_COLUMNS, result.listed),
         "left_off.csv": (LEFT_OFF_COLUMNS, result.left_off),
     }
-    return ev.write_new_folder(Path(out_dir), [Path(data_dir)], tables, ev._open_new)
+    inputs = [Path(data_dir)] + ([Path(inbound_dir)] if inbound_dir is not None else [])
+    return ev.write_new_folder(Path(out_dir), inputs, tables, ev._open_new)

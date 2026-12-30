@@ -100,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         "--out", type=Path, default=Path("data/v2"), help="New output folder; existing files are never replaced."
     )
     v2_gen.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
+    v2_gen.add_argument(
+        "--demo",
+        action="store_true",
+        help="Also add the demo accounts (A-2001 up) after every base row; the base rows are unchanged.",
+    )
 
     v2_eval = commands.add_parser(
         "evaluate-v2", help="Evaluate v2 data into local mock outputs: adoption alerts, review queue, mock CRM updates."
@@ -136,6 +141,12 @@ def main(argv: list[str] | None = None) -> int:
     v2_growth_cmd.add_argument(
         "--out", type=Path, default=None, help="New output folder (default: runs/v2/growth_<as-of>); never replaced."
     )
+    v2_growth_cmd.add_argument(
+        "--inbound",
+        type=Path,
+        default=None,
+        help="A route-inbound-v2 output folder: accounts with a stated-need alert there are left off (optional).",
+    )
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
@@ -159,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "generate-v2-data":
         try:
             v2_settings = load_v2_settings(args.config)
-            summary = v2_generate.generate(args.out, v2_settings, seed=args.seed)
+            summary = v2_generate.generate(args.out, v2_settings, seed=args.seed, demo=args.demo)
         except (ConfigError, v2_generate.UnsupportedSettingsError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -193,10 +204,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             v2_settings = load_v2_settings(args.config)
             data = v2_evaluate.load_v2_data(args.data, v2_settings)
-            g = v2_growth.growth_list(data, v2_settings)
+            stated = v2_growth.load_stated_need_alerts(args.inbound, data) if args.inbound else None
+            g = v2_growth.growth_list(data, v2_settings, stated)
             out = args.out or Path("runs") / "v2" / f"growth_{v2_settings.as_of.isoformat()}"
-            path = v2_growth.write_growth_outputs(g, out, data_dir=args.data)
-        except (ConfigError, v2_evaluate.V2DataError, OSError) as exc:
+            path = v2_growth.write_growth_outputs(g, out, data_dir=args.data, inbound_dir=args.inbound)
+        except (ConfigError, v2_evaluate.V2DataError, v2_growth.InboundAlertsError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         owners = len({r["owner_id"] for r in g.listed})
@@ -217,9 +229,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(
-            f"Inbound as of {args.as_of}: {len(result.routed)} routed to a known contact's owner, "
-            f"{len(result.review)} for human review, {len(result.alerts)} stated-need alert(s). "
-            "Synthetic mock routing only."
+            f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE, {len(result.support)} to Support, "
+            f"{len(result.review)} for RevOps review, {len(result.alerts)} stated-need alert(s), "
+            f"{len(result.messages)} mock message(s) (never sent). Synthetic mock routing only."
         )
         print(f"Wrote {path}/")
         return 0

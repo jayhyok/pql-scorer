@@ -100,7 +100,8 @@ v2:
   daily_active_min_days: 10          # placeholder: a daily user is active on 10+ distinct dates in it (same as v1)
   wow_interval_days: 7               # placeholder: week over week = the trailing 7 days vs the 7 days before
   growth_lookback_days: 90           # placeholder (2026-12-29): the weekly growth list compares active people now
-                                     # with the newest snapshot at least this many days old (or the first one)
+                                     # with the oldest snapshot at most this many days old (the most it compares,
+                                     # since 2026-12-30; the first one for newer accounts; none that recent: left off)
   draft_max_age_days: 3              # placeholder default threshold (3 if absent): drafts only when the sidecar's
                                      # data_as_of CLAIM is 0-3 days old; this does not verify input freshness.
                                      # Unused since the Day 6 draft email was cut from v2 (2026-12-28).
@@ -109,7 +110,21 @@ v2:
   # so every account is treated as being on the Growth plan.
   stated_need_list: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking,
                      Named-member usage, Other]
-  stated_need_other: Other           # placeholder: on the list, but never alerts; alone it goes to review
+  stated_need_other: Other           # placeholder: on the list, but never alerts; alone, it is sorted by its text
+                                     # (other_need_keywords below: AE, Support or RevOps review); beside a listed
+                                     # need, its text is sorted the same way for the alert reason only
+  # Inbound routing (2026-12-30, from demo feedback). Placeholders, not verified Wispr policy.
+  route_unique_domain: true          # an unknown sender whose email domain is claimed by exactly one account
+                                     # (not shared, not personal) routes to that account's Sales owner
+  round_robin_unowned: true          # an account with no current Sales owner gets a mock round-robin AE from its
+                                     # segment (owners.csv order, one turn per request); a person confirms it
+  # A stated need of "Other" routes by its free text: a sales-facing word (and no support word) routes to the
+  # AE with no alert; a support word (and no sales word) goes to Support; neither or both: RevOps review.
+  # Matched ignoring case, as whole words or phrases.
+  other_need_keywords:
+    sales: [pricing, price, quote, seats, licenses, contract, enterprise plan, upgrade, procurement,
+            security review, renewal, billing, invoice, purchase order, volume discount]
+    support: [support ticket, ticket, bug, error, crash, not working, password, log in, login]
   # Segments (2026-12-29): every v2 alert rule belongs to one, so rules and segments change here only.
   # All values are placeholders, not verified Wispr policy; the cutoffs are not verified Wispr territories.
   # All four segments start with the same values (those in use since 2026-12-28). Rules per segment:

@@ -145,7 +145,8 @@ def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
         ("C-0033", "unassociated_contact"),
     ]
     routed = {r["request_id"]: r["owner_id"] for r in _read(in_out, "routed.csv")}
-    assert routed == {"R1": "AE-1", "R2": "AE-2", "R6": "AE-8"}
+    # R5 (new.person@birch.example) routes to Birch's AE as a domain match since 2026-12-30 (route_unique_domain).
+    assert routed == {"R1": "AE-1", "R2": "AE-2", "R5": "AE-2", "R6": "AE-8"}
 
 
 # --- a: a stricter adoption rule for one segment changes only that segment -----------------------------
