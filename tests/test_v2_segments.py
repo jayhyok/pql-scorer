@@ -102,10 +102,11 @@ def _inbound_mismatch(in_out: Path) -> dict[str, str]:
     return {r["candidate_accounts"]: r["request_id"] for r in rows if r["reason_code"] == "owner_segment_mismatch"}
 
 
-DEFAULT_BANDS = (("SMB", 1, 249), ("MM", 250, 999), ("Enterprise", 1000, 9999), ("Strategic", 10000, None))
+# The repo config's cutoffs since 2026-12-29 (the Talk to Sales form's sizes; still an assumption).
+DEFAULT_BANDS = (("SMB", 1, 499), ("MM", 500, 2499), ("Enterprise", 2500, 9999), ("Strategic", 10000, None))
 
 
-# --- the default config: the same alerts as before segments, apart from Elm's and Dunlin's new AEs --------
+# --- the default config: the same two alerts (Acme's now in SMB), and no owner mismatch since the new AE split ---
 
 
 def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
@@ -116,8 +117,8 @@ def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
             "account_name": "Acme",
             "alert": "adoption",
             "owner_id": "AE-1",
-            "segment": "MM",
-            "reason": f"80 distinct contacts {WINDOW}: 20.0% of 400 employees, at or above the MM threshold of 20%",
+            "segment": "SMB",
+            "reason": f"80 distinct contacts {WINDOW}: 20.0% of 400 employees, at or above the SMB threshold of 20%",
             "as_of": "2026-12-15",
         }
     ]
@@ -152,12 +153,12 @@ def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
 
 def test_a_stricter_rule_for_one_segment_changes_only_that_segment(tmp_path, data):
     base_ev, base_in = _run(tmp_path / "base", data)
-    ev_out, in_out = _run(tmp_path / "strict", data, lambda v2: _seg(v2, "MM")["adoption"].update(share=0.3))
+    ev_out, in_out = _run(tmp_path / "strict", data, lambda v2: _seg(v2, "SMB")["adoption"].update(share=0.3))
     assert _read(ev_out, "alerts.csv") == []  # Acme's 80 daily users are now under 30% of 400 (120)
     base = {m["account_id"]: m for m in _read(base_ev, "account_metrics.csv")}
     for m in _read(ev_out, "account_metrics.csv"):
         before = base[m["account_id"]]
-        if m["size_tier"] == "MM" and m["size_status"] == "ok":
+        if m["size_tier"] == "SMB" and m["size_status"] == "ok":
             changed = {k for k in m if m[k] != before[k]}
             assert changed <= {"adoption_threshold", "adoption"}, m["account_id"]
             assert int(m["adoption_threshold"]) >= int(before["adoption_threshold"])
@@ -172,22 +173,22 @@ def test_a_stricter_rule_for_one_segment_changes_only_that_segment(tmp_path, dat
 # --- b: moving a size band moves accounts and applies the new segment's rules ---------------------------
 
 
-def _move_band(v2):
-    _seg(v2, "SMB")["max"] = 499
-    _seg(v2, "SMB")["adoption"]["share"] = 0.1  # different from MM's 20%, so the new rules show
-    _seg(v2, "MM")["min"] = 500
+def _move_band(v2):  # the demo's step 5 cutoffs: SMB 1-249, MM 250-2,499
+    _seg(v2, "SMB")["max"] = 249
+    _seg(v2, "MM")["min"] = 250
+    _seg(v2, "MM")["adoption"]["share"] = 0.1  # different from SMB's 20%, so the new rules show
 
 
 def test_moving_a_band_moves_accounts_and_applies_the_new_rules(tmp_path, data):
     ev_out, in_out = _run(tmp_path, data, _move_band)
     alerts = _read(ev_out, "alerts.csv")
-    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "SMB")]
-    assert alerts[0]["reason"] == f"80 distinct contacts {WINDOW}: 50 or more, the SMB floor (400 employees)"
+    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "MM")]
+    assert alerts[0]["reason"] == f"80 distinct contacts {WINDOW}: 50 or more, the MM floor (400 employees)"
     acme = next(m for m in _read(ev_out, "account_metrics.csv") if m["account_id"] == "A-0001")
-    assert (acme["size_tier"], acme["adoption_rule"], acme["adoption_threshold"]) == ("SMB", "floor", "50")
-    bands = (("SMB", 1, 499), ("MM", 500, 999), ("Enterprise", 1000, 9999), ("Strategic", 10000, None))
+    assert (acme["size_tier"], acme["adoption_rule"], acme["adoption_threshold"]) == ("MM", "floor", "50")
+    bands = (("SMB", 1, 249), ("MM", 250, 2499), ("Enterprise", 2500, 9999), ("Strategic", 10000, None))
     expected = _expected_mismatches(data, bands)
-    assert "A-0001" in expected and _mismatch_rows(ev_out) == expected  # AE-1 covers MM; Acme is now SMB
+    assert expected == {"A-0001"} == _mismatch_rows(ev_out)  # AE-1 covers SMB; Acme is now MM
     assert _inbound_mismatch(in_out) == {"A-0001": "R1"}  # R1 still routes to AE-1
     assert {r["request_id"]: r["owner_id"] for r in _read(in_out, "routed.csv")}["R1"] == "AE-1"
 
@@ -197,10 +198,10 @@ def test_moving_a_band_moves_accounts_and_applies_the_new_rules(tmp_path, data):
 
 def _fifth(v2):
     large = copy.deepcopy(_seg(v2, "Enterprise"))
-    large.update(label="Large", min=2500)  # a made-up label for this test only
+    large.update(label="Large", min=3000)  # a made-up label for this test only
     large["adoption"]["share"] = 0.1
     large["stated_need_alerts"] = [n for n in large["stated_need_alerts"] if n != "SCIM"]
-    _seg(v2, "Enterprise")["max"] = 2499
+    _seg(v2, "Enterprise")["max"] = 2999
     v2["segments"].insert(3, large)
 
 
@@ -210,10 +211,10 @@ def test_a_fifth_segment_works(tmp_path, data):
     assert (metrics["A-0004"]["size_tier"], metrics["A-0004"]["adoption_threshold"]) == ("Large", "300")  # 10% of 3,000
     assert [a["account_id"] for a in _read(ev_out, "alerts.csv")] == ["A-0001"]
     bands = (
-        ("SMB", 1, 249),
-        ("MM", 250, 999),
-        ("Enterprise", 1000, 2499),
-        ("Large", 2500, 9999),
+        ("SMB", 1, 499),
+        ("MM", 500, 2499),
+        ("Enterprise", 2500, 2999),
+        ("Large", 3000, 9999),
         ("Strategic", 10000, None),
     )
     expected = _expected_mismatches(data, bands)
@@ -229,18 +230,19 @@ def test_a_fifth_segment_works(tmp_path, data):
 
 
 def _merge(v2):
-    _seg(v2, "MM").update(label="MM-Ent", max=9999)  # a made-up label for this test only
+    _seg(v2, "MM").update(label="MM-Ent", max=9999)  # 500-9,999; a made-up label for this test only
     v2["segments"] = [g for g in v2["segments"] if g["label"] != "Enterprise"]
 
 
 def test_merging_two_segments_works(tmp_path, data):
     ev_out, in_out = _run(tmp_path, data, _merge)
     alerts = _read(ev_out, "alerts.csv")
-    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "MM-Ent")]
-    bands = (("SMB", 1, 249), ("MM-Ent", 250, 9999), ("Strategic", 10000, None))
+    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "SMB")]  # as before
+    bands = (("SMB", 1, 499), ("MM-Ent", 500, 9999), ("Strategic", 10000, None))
     expected = _expected_mismatches(data, bands)
-    assert {"A-0001", "A-0003", "A-0004"} <= expected  # AE-1 (MM), AE-7 and AE-8 (Enterprise): no "MM-Ent" AE
+    # Dunlin (AE-4, MM), Hazel (AE-5, MM) and Elm (AE-8, Enterprise) are MM-Ent now, which no AE covers.
+    assert {"A-0003", "A-0004", "A-0007"} <= expected and "A-0001" not in expected
     assert _mismatch_rows(ev_out) == expected
     in_alerts = _read(in_out, "alerts.csv")
     assert [(a["account_id"], a["owner_id"], a["segment"]) for a in in_alerts] == [("A-0004", "AE-8", "MM-Ent")]
-    assert _inbound_mismatch(in_out) == {"A-0001": "R1", "A-0004": "R6"}  # Dunlin had no routed request
+    assert _inbound_mismatch(in_out) == {"A-0004": "R6"}  # Dunlin and Hazel had no routed request

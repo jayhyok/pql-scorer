@@ -66,9 +66,9 @@ echo
 echo "  Left off the list:"
 show table "$RUN/growth/left_off.csv" --cols account_id,owner_id,reason --labels Account,AE,Why
 
-step "5. Re-segmentation: SMB up to 499 and MM from 500, on the same data (config copy in the run folder)"
+step "5. Re-segmentation: SMB up to 249 and MM from 250, on the same data (config copy in the run folder)"
 mkdir "$RUN/reseg"
-show set-bands --config config.yaml --out "$RUN/reseg/config.yaml" SMB=1-499 MM=500-999
+show set-bands --config config.yaml --out "$RUN/reseg/config.yaml" SMB=1-249 MM=250-2499
 quiet $PQL evaluate-v2 --data "$RUN/data" --config "$RUN/reseg/config.yaml" --out "$RUN/reseg/evaluate"
 show table "$RUN/reseg/evaluate/alerts.csv" --cols account_name,owner_id,segment,reason \
   --labels Account,AE,Segment,Why

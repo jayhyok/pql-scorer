@@ -41,7 +41,7 @@ def _read(folder: Path, name: str) -> list[dict]:
 
 
 # The repo config's bands, written out here (not looked up) so the helper can give owners a segment.
-TEST_BANDS = (("SMB", 1, 249), ("MM", 250, 999), ("Enterprise", 1000, 9999), ("Strategic", 10000, 10**9))
+TEST_BANDS = (("SMB", 1, 499), ("MM", 500, 2499), ("Enterprise", 2500, 9999), ("Strategic", 10000, 10**9))
 
 
 def _test_segment(employees: str) -> str:
@@ -54,7 +54,7 @@ def _test_segment(employees: str) -> str:
 
 
 class Data:
-    """A minimal v2 data folder. Every account gets a primary domain <id>.example and 400 employees (MM).
+    """A minimal v2 data folder. Every account gets a primary domain <id>.example and 400 employees (SMB).
 
     A Sales owner's segment is, unless a test sets it with ``owner_segment``, the segment of the first
     account it is assigned to, so ordinary cases have no owner_segment_mismatch."""
@@ -831,7 +831,7 @@ def test_two_needs_in_one_request_make_one_alert(tmp_path):
         ("A-0001", "AE-1", "SCIM (2026-12-14); Audit logs (2026-12-14)", "2026-12-14")
     ]
     assert alerts[0]["reason"] == (
-        "stated needs from known contacts on A-0001 (MM): SCIM (2026-12-14; R1); Audit logs (2026-12-14; R1)"
+        "stated needs from known contacts on A-0001 (SMB): SCIM (2026-12-14; R1); Audit logs (2026-12-14; R1)"
     )
 
 
@@ -850,7 +850,9 @@ def test_needs_in_separate_requests_on_different_dates_make_one_alert(tmp_path):
         "2026-12-14",
         "R1;R2",
     )
-    assert a["reason"] == "stated needs from known contacts on A-0001 (MM): SCIM (2026-12-14; R2); MDM (2026-12-12; R1)"
+    assert (
+        a["reason"] == "stated needs from known contacts on A-0001 (SMB): SCIM (2026-12-14; R2); MDM (2026-12-12; R1)"
+    )
 
 
 def test_a_repeated_need_is_shown_once_with_its_latest_date(tmp_path):
@@ -860,13 +862,13 @@ def test_a_repeated_need_is_shown_once_with_its_latest_date(tmp_path):
     ]
     (a,) = _alerts(_run(tmp_path, _base(), rows))
     assert (a["stated_needs"], a["received_date"], a["request_ids"]) == ("SCIM (2026-12-13)", "2026-12-13", "R1;R2")
-    assert a["reason"] == "stated need from known contacts on A-0001 (MM): SCIM (2026-12-13; R2)"  # R1 was earlier
+    assert a["reason"] == "stated need from known contacts on A-0001 (SMB): SCIM (2026-12-13; R2)"  # R1 was earlier
 
 
 def test_requests_sharing_the_latest_date_are_all_named(tmp_path):
     rows = [_req(rid, "alice@a-0001.example", need="SCIM") for rid in ("R1", "R2")]
     (a,) = _alerts(_run(tmp_path, _base(), rows))
-    assert a["reason"] == "stated need from known contacts on A-0001 (MM): SCIM (2026-12-14; R1, R2)"
+    assert a["reason"] == "stated need from known contacts on A-0001 (SMB): SCIM (2026-12-14; R1, R2)"
 
 
 def test_one_alert_per_account_and_one_for_each_account(tmp_path):
@@ -890,7 +892,7 @@ def test_a_listed_need_plus_other_routes_with_an_alert_and_no_review(tmp_path):
     assert a["stated_needs"] == "SCIM (2026-12-14)"
     assert (
         a["reason"]
-        == "stated need from known contacts on A-0001 (MM): SCIM (2026-12-14; R1); also stated, unclear: Other (R1)"
+        == "stated need from known contacts on A-0001 (SMB): SCIM (2026-12-14; R1); also stated, unclear: Other (R1)"
     )
 
 
@@ -946,7 +948,7 @@ def test_the_stated_need_is_part_of_the_repeat_payload(tmp_path, capsys):
 
 def _without(*needs):
     def change(v2):
-        _seg(v2, "MM")["stated_need_alerts"] = [n for n in _seg(v2, "MM")["stated_need_alerts"] if n not in needs]
+        _seg(v2, "SMB")["stated_need_alerts"] = [n for n in _seg(v2, "SMB")["stated_need_alerts"] if n not in needs]
 
     return change
 
@@ -956,30 +958,30 @@ def test_a_listed_need_this_segment_does_not_alert_on_routes_with_no_alert(tmp_p
     out = _run(tmp_path, _base(), [_req("R1", "alice@a-0001.example", need="SCIM")], config=config)
     assert _outcomes(out) == {"R1": ("route", "AE-1", "A-0001", "C-1")}
     assert _alerts(out) == []
-    assert _read(out, "routed.csv")[0]["reason"].endswith("; stated need SCIM is not an alert need for MM")
+    assert _read(out, "routed.csv")[0]["reason"].endswith("; stated need SCIM is not an alert need for SMB")
 
 
 def test_a_segment_alerts_on_the_needs_it_lists_and_names_the_rest(tmp_path):
     config = _config_file(tmp_path / "cfg", _without("SCIM"))
     out = _run(tmp_path, _base(), [_req("R1", "alice@a-0001.example", need="SCIM; MDM")], config=config)
     (a,) = _alerts(out)
-    assert (a["stated_needs"], a["segment"]) == ("MDM (2026-12-14)", "MM")
+    assert (a["stated_needs"], a["segment"]) == ("MDM (2026-12-14)", "SMB")
     assert a["reason"] == (
-        "stated need from known contacts on A-0001 (MM): MDM (2026-12-14; R1); not an alert need for MM: SCIM (R1)"
+        "stated need from known contacts on A-0001 (SMB): MDM (2026-12-14; R1); not an alert need for SMB: SCIM (R1)"
     )
 
 
 def test_the_same_need_alerts_in_one_segment_and_not_another(tmp_path):
     config = _config_file(tmp_path / "cfg", _without("SCIM"))
     data = _base().account("A-0002", owner="AE-2").contact("C-2", "A-0002", "dan@a-0002.example")
-    data.rows["accounts.csv"][1][2] = "60"  # A-0002 is SMB, which still alerts on SCIM
+    data.rows["accounts.csv"][1][2] = "600"  # A-0002 is MM, which still alerts on SCIM
     rows = [_req("R1", "alice@a-0001.example", need="SCIM"), _req("R2", "dan@a-0002.example", need="SCIM")]
     alerts = _alerts(_run(tmp_path, data, rows, config=config))
-    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0002", "AE-2", "SMB")]
+    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0002", "AE-2", "MM")]
 
 
 def test_an_owner_from_another_segment_still_routes_and_revops_gets_one_row_per_account(tmp_path):
-    data = _base().contact("C-3", "A-0001", "bob@a-0001.example").owner_segment("AE-1", "SMB")
+    data = _base().contact("C-3", "A-0001", "bob@a-0001.example").owner_segment("AE-1", "MM")
     rows = [
         _req("R1", "alice@a-0001.example", need="SCIM"),
         _req("R2", "bob@a-0001.example"),
@@ -999,17 +1001,17 @@ def test_an_owner_from_another_segment_still_routes_and_revops_gets_one_row_per_
             "duplicate_count": "",
             "email": "",
             "reason_code": "owner_segment_mismatch",
-            "detail": "A-0001 is MM (400 employees) but its Sales owner AE-1 covers SMB; requests R1, R2 still "
+            "detail": "A-0001 is SMB (400 employees) but its Sales owner AE-1 covers MM; requests R1, R2 still "
             "routed to AE-1; never reassigned automatically: RevOps decides",
             "candidate_accounts": "A-0001",
         }
     ]
-    assert [(a["owner_id"], a["segment"]) for a in _alerts(out)] == [("AE-1", "MM")]
+    assert [(a["owner_id"], a["segment"]) for a in _alerts(out)] == [("AE-1", "SMB")]
     summary = {r["metric"]: r["value"] for r in _read(out, "summary.csv")}
     assert (summary["routed"], summary["review"], summary["review:owner_segment_mismatch"]) == ("2", "2", "1")
 
 
 def test_no_mismatch_row_without_a_routed_request(tmp_path):
-    data = _base().owner_segment("AE-1", "SMB")
+    data = _base().owner_segment("AE-1", "MM")
     out = _run(tmp_path, data, [_req("R1", "new@nowhere.example")])
     assert [r["reason_code"] for r in _read(out, "inbound_review.csv")] == ["no_match"]

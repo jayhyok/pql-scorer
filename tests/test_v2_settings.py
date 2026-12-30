@@ -71,9 +71,9 @@ def test_repo_config_holds_the_placeholders(settings):
     assert "gmail.com" in settings.personal_domains
     # Segments (2026-12-29): every alert rule belongs to one. All four start with the same values.
     assert [(g.label, g.min_employees, g.max_employees) for g in settings.segments] == [
-        ("SMB", 1, 249),
-        ("MM", 250, 999),
-        ("Enterprise", 1000, 9999),
+        ("SMB", 1, 499),  # cutoffs since 2026-12-29: the Talk to Sales form's sizes (still an assumption)
+        ("MM", 500, 2499),
+        ("Enterprise", 2500, 9999),
         ("Strategic", 10000, None),
     ]
     for g in settings.segments:
@@ -118,11 +118,15 @@ def test_no_segment_name_is_hard_coded_in_the_rule_code(settings):
     ("value", "band"),
     [
         (1, "SMB"),
-        ("249", "SMB"),
-        ("250", "MM"),
-        (" 400 ", "MM"),
-        ("999", "MM"),
-        ("1000", "Enterprise"),
+        ("249", "SMB"),  # the old SMB/MM edge (until 2026-12-29) is now inside SMB
+        ("250", "SMB"),
+        (" 400 ", "SMB"),
+        ("499", "SMB"),
+        ("500", "MM"),
+        ("999", "MM"),  # the old MM/Enterprise edge is now inside MM
+        ("1000", "MM"),
+        ("2499", "MM"),
+        ("2500", "Enterprise"),
         ("9999", "Enterprise"),
         ("10000", "Strategic"),
         (250_000, "Strategic"),
@@ -148,7 +152,7 @@ def test_invalid_size_gets_no_segment_and_the_invalid_count_rules(settings, valu
 
 
 def test_classify_still_works_on_the_bands(settings):
-    assert classify_employee_count("400", settings.employee_bands).band == "MM"
+    assert classify_employee_count("400", settings.employee_bands).band == "SMB"
 
 
 def test_missing_segment_comes_from_config():
@@ -317,8 +321,13 @@ def test_a_segment_may_alert_on_no_needs():
         ("250", "share", 50),
         ("251", "share", 51),
         ("400", "share", 80),
-        ("1000", "share", 200),  # Enterprise
-        ("5000", "share", 1000),  # 20% of 5,000 is exactly the cap (a tie keeps the share)
+        ("499", "share", 100),  # SMB's top: 99.8 rounds up to 100
+        ("500", "share", 100),  # MM's bottom
+        ("1000", "share", 200),  # MM
+        ("2499", "share", 500),  # MM's top: 499.8 rounds up to 500
+        ("2500", "share", 500),  # Enterprise's bottom
+        ("5000", "share", 1000),  # Enterprise: 20% of 5,000 is exactly the cap (a tie keeps the share)
+        ("9999", "any_size", 1000),  # Enterprise's top
         ("5001", "any_size", 1000),  # 20% would need 1,001
         ("10000", "any_size", 1000),  # Strategic: 20% would need 2,000
         ("", "count_only", 50),  # missing count: the default segment's floor, the only rule that needs no count
@@ -338,9 +347,10 @@ def _need(s, n):
 
 
 def test_a_stricter_rule_in_one_segment_changes_only_that_segment(settings):
-    s = parse_v2_settings(_edit(_set(["adoption", "share"], 0.3)))
-    assert _need(s, "400") == ("share", 120)  # MM: 30% of 400
-    for n in ("1", "200", "1000", "5000", "20000", "", "abc"):  # every other segment, and no-segment cases
+    s = parse_v2_settings(_edit(_set(["adoption", "share"], 0.3, label="SMB")))
+    assert _need(s, "400") == ("share", 120)  # SMB: 30% of 400
+    assert _need(s, "499") == ("share", 150)  # SMB's top: 30% of 499 is 149.7
+    for n in ("500", "1000", "2499", "2500", "5000", "20000", "", "abc"):  # every other segment, and no-segment cases
         assert _need(s, n) == _need(settings, n), n
 
 
@@ -365,33 +375,35 @@ def test_floor_and_cap_are_per_segment():
 
 def test_moving_a_band_moves_accounts_to_the_new_segments_rules():
     def change(v2):
-        _seg(v2, "SMB")["max"] = 499
-        _seg(v2, "SMB")["adoption"]["share"] = 0.1
-        _seg(v2, "MM")["min"] = 500
+        _seg(v2, "SMB")["max"] = 249
+        _seg(v2, "MM")["min"] = 250
+        _seg(v2, "MM")["adoption"]["share"] = 0.1
 
     s = parse_v2_settings(_edit(change))
     size, rules = segment_for("400", s)
-    assert (size.band, rules.label) == ("SMB", "SMB")
-    assert _need(s, "400") == ("floor", 50)  # 10% of 400 is 40, under SMB's floor
+    assert (size.band, rules.label) == ("MM", "MM")
+    assert _need(s, "400") == ("floor", 50)  # 10% of 400 is 40, under MM's floor
 
 
 def test_a_fifth_segment_and_a_merge_both_work():
     def fifth(v2):
         large = copy.deepcopy(_seg(v2, "Enterprise"))
-        large.update(label="Large", min=2500)
+        large.update(label="Large", min=3000)
         large["adoption"]["share"] = 0.1
-        _seg(v2, "Enterprise")["max"] = 2499
+        _seg(v2, "Enterprise")["max"] = 2999
         v2["segments"].insert(3, large)
 
     s = parse_v2_settings(_edit(fifth))
     assert [g.label for g in s.segments] == ["SMB", "MM", "Enterprise", "Large", "Strategic"]
     assert (segment_for("3000", s)[0].band, _need(s, "3000")) == ("Large", ("share", 300))
+    assert segment_for("2999", s)[0].band == "Enterprise"
 
     def merge(v2):
         mm = _seg(v2, "MM")
-        mm.update(label="MM-Ent", max=9999)
+        mm.update(label="MM-Ent", max=9999)  # 500-9,999
         v2["segments"] = [g for g in v2["segments"] if g["label"] != "Enterprise"]
 
     s = parse_v2_settings(_edit(merge))
     assert [g.label for g in s.segments] == ["SMB", "MM-Ent", "Strategic"]
     assert segment_for("1200", s)[0].band == "MM-Ent"
+    assert (segment_for("499", s)[0].band, segment_for("3000", s)[0].band) == ("SMB", "MM-Ent")

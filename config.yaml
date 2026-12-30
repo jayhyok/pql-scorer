@@ -120,24 +120,27 @@ v2:
   #   stated_need_alerts: listed needs (from stated_need_list, never Other) that make a stated_need alert
   #   growth_list: max_accounts on each AE's weekly growth list for this segment (2026-12-29; never an alert).
   #               20 since 2026-12-29 (was 5): a placeholder that fits a full-size CRM better
+  # Cutoffs since 2026-12-29 (were SMB 1-249, MM 250-999, Enterprise 1,000-9,999): SMB 1-499, MM 500-2,499,
+  # Enterprise 2,500-9,999, Strategic 10,000+. They match the size options on Wispr's Talk to Sales form, so one
+  # form answer places an account. Still an assumption, not Wispr's confirmed segments.
   # Segments run upward from 1 with no gap or overlap; the last has max: null. Labels are unique.
   segments:
     - label: SMB
       min: 1
-      max: 249
+      max: 499
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
       growth_list: {max_accounts: 20}
     - label: MM
-      min: 250
-      max: 999
+      min: 500
+      max: 2499
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
       growth_list: {max_accounts: 20}
     - label: Enterprise
-      min: 1000
+      min: 2500
       max: 9999
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}

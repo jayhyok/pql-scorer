@@ -116,7 +116,7 @@ def reseg(tmp_path_factory, generated):
     root = tmp_path_factory.mktemp("reseg")
     raw = yaml.safe_load(REPO_CONFIG.read_text())
     segs = {g["label"]: g for g in raw["v2"]["segments"]}
-    segs["SMB"]["max"], segs["MM"]["min"] = 499, 500  # SMB 1-499, MM from 500: Acme (400) becomes SMB
+    segs["SMB"]["max"], segs["MM"]["min"] = 249, 250  # the demo's SMB 1-249, MM 250-2,499: Acme (400) becomes MM
     config = root / "config.yaml"
     config.write_text(yaml.safe_dump(raw, sort_keys=False))
     out = root / "evaluate"
@@ -151,9 +151,9 @@ def test_every_check_passes_on_the_default_run(run, capsys):
     assert f"All {CHECK_COUNT} checks passed." in out
 
 
-def test_the_resegmented_run_passes_with_acme_as_smb_and_a_mismatch(reseg, capsys):
+def test_the_resegmented_run_passes_with_acme_as_mm_and_a_mismatch(reseg, capsys):
     alerts = _read(reseg["evaluate"] / "alerts.csv")
-    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "SMB")]
+    assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "MM")]
     review = _read(reseg["evaluate"] / "review_queue.csv")
     assert "A-0001" in {r["subject"] for r in review if r["reason_code"] == "owner_segment_mismatch"}
     code, out = _check(reseg, capsys)
@@ -297,13 +297,12 @@ BREAKS = {
         lambda p: _edit(
             p["evaluate"] / "alerts.csv",
             lambda rows: (
-                rows
-                + [{**rows[0], "account_id": "A-0007", "alert": "growth", "owner_id": "AE-8", "segment": "Enterprise"}]
+                rows + [{**rows[0], "account_id": "A-0007", "alert": "growth", "owner_id": "AE-5", "segment": "MM"}]
             ),
         ),
         {6: ["A-0007", "growth"]},
     ),
-    "over_the_limit": (  # AE-4 has 2 SMB rows; 4 more makes 6, over a limit of 5 set in this test's own config
+    "over_the_limit": (  # AE-3 has 3 SMB rows; 3 more makes 6, over a limit of 5 set in this test's own config
         lambda p: (
             _limit_config(p, 5)
             or _edit(
@@ -311,13 +310,13 @@ BREAKS = {
                 lambda rows: (
                     rows
                     + [
-                        {**_first(rows, owner_id="AE-4"), "account_id": f"A-90{i}", "rank": str(3 + i)}
-                        for i in range(4)
+                        {**_first(rows, owner_id="AE-3"), "account_id": f"A-90{i}", "rank": str(4 + i)}
+                        for i in range(3)
                     ]
                 ),
             )
         ),
-        {7: ["AE-4", "SMB", "6", "5"]},
+        {7: ["AE-3", "SMB", "6", "5"]},
     ),
     "expected_adoption_alert_removed": (
         lambda p: _edit(p["evaluate"] / "alerts.csv", lambda rows: []),
@@ -353,7 +352,7 @@ def test_a_missing_mismatch_row_fails(tmp_path, reseg, capsys):
         ],
     )
     code, out = _check(paths, capsys)
-    assert code == 1 and "A-0001" in _fails(out)[8] and "AE-1 covers MM" in _fails(out)[8], out
+    assert code == 1 and "A-0001" in _fails(out)[8] and "AE-1 covers SMB" in _fails(out)[8], out
 
 
 # --- check 1 and an invalid employee count: a blank segment passes only with a size review row --------------

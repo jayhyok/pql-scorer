@@ -39,7 +39,7 @@ GROWTH_COLUMNS = [
     "owner_segment_mismatch",
 ]
 LEFT_OFF_COLUMNS = ["account_id", "owner_id", "segment", "reason"]
-AE_SEGMENT = {oid: seg for oid, role, seg in gen.OWNERS if role == "sales"}  # AE-1 MM, AE-2 SMB, AE-8 Enterprise
+AE_SEGMENT = {oid: seg for oid, role, seg in gen.OWNERS if role == "sales"}  # AE-1/2 SMB, AE-4/5 MM, AE-8 Enterprise
 
 
 @pytest.fixture(scope="module")
@@ -70,8 +70,9 @@ def _seg(v2: dict, label: str) -> dict:
 
 class Builder:
     """A minimal v2 input folder. Days are offsets back from AS_OF (0 = as-of). Owners and their segments are
-    the generator's (AE-1 covers MM, AE-2 SMB, AE-8 Enterprise). Each account's active contacts are active on
-    two dates in the window with the same words, so nothing is hot and nothing signals unless a test says so."""
+    the generator's (AE-1 and AE-2 cover SMB, AE-4 and AE-5 MM, AE-8 Enterprise). Each account's active
+    contacts are active on two dates in the window with the same words, so nothing is hot and nothing signals
+    unless a test says so."""
 
     def __init__(self):
         self.rows = {name: [] for name in ev.INPUT_FILES}
@@ -184,11 +185,11 @@ def _seven_growing(b: Builder) -> Builder:
 def test_an_ae_with_seven_growing_accounts_gets_five_ranked_by_gain_then_account(tmp_path):
     result = _growth(_seven_growing(Builder()), tmp_path, _limit(5))  # a limit of 5, set here
     assert [(r["owner_id"], r["segment"], r["rank"], r["account_id"], r["change"]) for r in result.listed] == [
-        ("AE-1", "MM", "1", "A-0105", "7"),
-        ("AE-1", "MM", "2", "A-0102", "5"),  # a tie on gain: account_id decides
-        ("AE-1", "MM", "3", "A-0103", "5"),
-        ("AE-1", "MM", "4", "A-0107", "4"),
-        ("AE-1", "MM", "5", "A-0101", "3"),
+        ("AE-1", "SMB", "1", "A-0105", "7"),
+        ("AE-1", "SMB", "2", "A-0102", "5"),  # a tie on gain: account_id decides
+        ("AE-1", "SMB", "3", "A-0103", "5"),
+        ("AE-1", "SMB", "4", "A-0107", "4"),
+        ("AE-1", "SMB", "5", "A-0101", "3"),
     ]
     assert result.past_limit == ["A-0106", "A-0104"]  # counted in the summary, not listed
     assert result.left_off == [] and result.not_grown == []
@@ -196,20 +197,20 @@ def test_an_ae_with_seven_growing_accounts_gets_five_ranked_by_gain_then_account
 
 def test_a_different_max_accounts_for_one_segment_by_config_only(tmp_path):
     b = _seven_growing(Builder())
-    for aid, gain in (("A-0201", 2), ("A-0202", 4), ("A-0203", 1)):  # SMB, AE-2
-        b.account(aid, employees="60", owner="AE-2", active=6, history={91: 6 - gain})
+    for aid, gain in (("A-0201", 2), ("A-0202", 4), ("A-0203", 1)):  # MM, AE-4
+        b.account(aid, employees="600", owner="AE-4", active=6, history={91: 6 - gain})
     folder = b.write(tmp_path / "in")
     default = _limit(5)  # every segment at 5, set here
     strict = _config(
-        lambda v2: [g.update(growth_list={"max_accounts": 2 if g["label"] == "MM" else 5}) for g in v2["segments"]]
+        lambda v2: [g.update(growth_list={"max_accounts": 2 if g["label"] == "SMB" else 5}) for g in v2["segments"]]
     )
     before = growth.growth_list(ev.load_v2_data(folder, default), default)
     after = growth.growth_list(ev.load_v2_data(folder, strict), strict)
-    assert [r["account_id"] for r in after.listed if r["segment"] == "MM"] == ["A-0105", "A-0102"]
+    assert [r["account_id"] for r in after.listed if r["segment"] == "SMB"] == ["A-0105", "A-0102"]
     assert after.past_limit == ["A-0103", "A-0107", "A-0101", "A-0106", "A-0104"]
-    smb = [r for r in before.listed if r["segment"] == "SMB"]
-    assert smb == [r for r in after.listed if r["segment"] == "SMB"]  # the other segment is unchanged
-    assert [(r["account_id"], r["rank"]) for r in smb] == [("A-0202", "1"), ("A-0201", "2"), ("A-0203", "3")]
+    mm = [r for r in before.listed if r["segment"] == "MM"]
+    assert mm == [r for r in after.listed if r["segment"] == "MM"]  # the other segment is unchanged
+    assert [(r["account_id"], r["rank"]) for r in mm] == [("A-0202", "1"), ("A-0201", "2"), ("A-0203", "3")]
 
 
 def test_flat_and_shrinking_accounts_are_counted_not_listed(tmp_path, settings):
@@ -230,7 +231,7 @@ def test_a_missing_employee_count_is_listed_with_a_blank_share(tmp_path, setting
 
 
 def test_a_mismatched_account_stays_on_its_current_aes_list_and_is_marked(tmp_path, settings):
-    b = Builder().account("A-0101", employees="400", owner="AE-2", active=10, history={91: 4})  # MM, AE covers SMB
+    b = Builder().account("A-0101", employees="600", owner="AE-2", active=10, history={91: 4})  # MM, AE covers SMB
     folder = b.write(tmp_path / "in")
     data = ev.load_v2_data(folder, settings)
     row = _row(growth.growth_list(data, settings), "A-0101")
@@ -245,7 +246,7 @@ def test_columns_and_one_full_row(tmp_path, settings):
     assert list(row) == GROWTH_COLUMNS
     assert row == {
         "owner_id": "AE-1",
-        "segment": "MM",
+        "segment": "SMB",
         "rank": "1",
         "account_id": "A-0101",
         "active_people_now": "10",
@@ -275,11 +276,11 @@ def test_each_left_off_reason(tmp_path, settings):
     assert result.listed == []
     assert result.left_off == [
         {"account_id": "A-0101", "owner_id": "AE-2", "segment": "", "reason": "invalid_employee_count"},
-        {"account_id": "A-0102", "owner_id": "", "segment": "MM", "reason": "no_clear_owner"},
-        {"account_id": "A-0103", "owner_id": "", "segment": "MM", "reason": "no_clear_owner"},
-        {"account_id": "A-0104", "owner_id": "AE-1", "segment": "MM", "reason": "duplicate_identity"},
-        {"account_id": "A-0105", "owner_id": "AE-1", "segment": "MM", "reason": "only_one_snapshot"},
-        {"account_id": "A-0106", "owner_id": "AE-1", "segment": "MM", "reason": "only_one_snapshot"},
+        {"account_id": "A-0102", "owner_id": "", "segment": "SMB", "reason": "no_clear_owner"},
+        {"account_id": "A-0103", "owner_id": "", "segment": "SMB", "reason": "no_clear_owner"},
+        {"account_id": "A-0104", "owner_id": "AE-1", "segment": "SMB", "reason": "duplicate_identity"},
+        {"account_id": "A-0105", "owner_id": "AE-1", "segment": "SMB", "reason": "only_one_snapshot"},
+        {"account_id": "A-0106", "owner_id": "AE-1", "segment": "SMB", "reason": "only_one_snapshot"},
     ]
 
 
@@ -393,19 +394,19 @@ def test_generated_snapshots_are_weekly_for_91_days_and_end_on_the_evaluators_co
     assert {aid: rows[-1][1] for aid, rows in snaps.items()} == active
 
 
-def test_hazel_is_a_42_day_old_enterprise_account_growing_on_ae8(fixture_run):
+def test_hazel_is_a_42_day_old_mm_account_growing_on_ae5(fixture_run):
     data, out, ev_out = fixture_run
     hazel = next(a for a in _read(data, "accounts.csv") if a["account_id"] == "A-0007")
     assert (hazel["account_name"], hazel["employee_count"]) == ("Hazel Systems", "2000")
     sales = [a for a in _read(data, "owner_assignments.csv") if a["account_id"] == "A-0007"]
     assert [(a["owner_id"], a["role"], a["start_date"], a["end_date"]) for a in sales] == [
-        ("AE-8", "sales", _day(42), "")
+        ("AE-5", "sales", _day(42), "")  # AE-8 (Enterprise) until the cutoffs changed, 2026-12-29
     ]
     contacts = [c for c in _read(data, "contacts.csv") if c["account_id"] == "A-0007"]
     assert contacts and {c["signup_date"] for c in contacts} == {_day(42)}
     assert _listed(out)["A-0007"] == {
-        "owner_id": "AE-8",
-        "segment": "Enterprise",
+        "owner_id": "AE-5",
+        "segment": "MM",
         "rank": "1",
         "account_id": "A-0007",
         "active_people_now": "6",
@@ -422,7 +423,7 @@ def test_fixture_rows_on_the_generated_data(fixture_run):
     _, out, _ = fixture_run
     listed = _listed(out)
     acme = listed["A-0001"]
-    assert (acme["owner_id"], acme["segment"], acme["rank"]) == ("AE-1", "MM", "1")
+    assert (acme["owner_id"], acme["segment"], acme["rank"]) == ("AE-1", "SMB", "1")
     assert (acme["active_people_now"], acme["change"], acme["days_compared"]) == ("81", "30", "91")
     assert (acme["share_of_employees"], acme["adoption_alert"]) == ("0.2025", "yes")  # 81 of 400
     birch, fir = listed["A-0002"], listed["A-0005"]

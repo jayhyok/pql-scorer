@@ -24,18 +24,18 @@ AS_OF = date(2026, 12, 15)
 # Hot (placeholder rule, 2026-12-28; per segment since 2026-12-29): daily users >= the segment's share of the
 # employee count (20% in every segment of config.yaml), never below its floor (50) nor above its cap (1,000).
 # A missing count takes the default segment's floor; an invalid count only invalid_count_rules' cap.
-# Acme and the builder's default account have 400 employees (MM): 80 is 20%.
+# Acme and the builder's default account have 400 employees (SMB since 2026-12-29, MM before): 80 is 20%.
 HOT = 80
 FLOOR = 50
 CAP = 1000
 WINDOW = "each active on 10+ distinct dates in the 14 days 2026-12-02 to 2026-12-15"
-ACME_REASON = f"80 distinct contacts {WINDOW}: 20.0% of 400 employees, at or above the MM threshold of 20%"
+ACME_REASON = f"80 distinct contacts {WINDOW}: 20.0% of 400 employees, at or above the SMB threshold of 20%"
 FLOOR_REASON = f"50 distinct contacts {WINDOW}: 50 or more, the SMB floor (60 employees)"
 MISSING_REASON = f"50 distinct contacts {WINDOW}: 50 or more, the SMB floor, used when the employee count is missing"
 # Prototype wording: names the 10-of-14 distinct-date proxy and says it is not same-day daily actives.
 ACME_LAST_SIGNAL = (
     "adoption: 80 contacts each active on 10+ distinct dates in 14 days, 20.0% of 400 employees "
-    "(MM threshold 20%; distinct-date proxy, not same-day daily actives)"
+    "(SMB threshold 20%; distinct-date proxy, not same-day daily actives)"
 )
 
 
@@ -101,7 +101,7 @@ def test_acme_gets_exactly_one_hot_alert_to_ae1_with_reason(fixture_run):
             "account_name": "Acme",
             "alert": "adoption",
             "owner_id": "AE-1",
-            "segment": "MM",
+            "segment": "SMB",
             "reason": ACME_REASON,
             "as_of": "2026-12-15",
         }
@@ -117,7 +117,7 @@ def test_acme_gets_exactly_one_hot_alert_to_ae1_with_reason(fixture_run):
     crm = next(r for r in _read(out, "mock_crm_updates.csv") if r["account_id"] == "A-0001")
     # Prototype choice (the brief doesn't specify Acme's last signal): the hot reason.
     assert (crm["size_tier"], crm["last_signal"], crm["last_signal_date"]) == (
-        "MM",
+        "SMB",
         ACME_LAST_SIGNAL,
         "2026-12-15",
     )
@@ -171,7 +171,10 @@ def test_sizes_and_penetration_on_the_fixtures(fixture_run):
     metrics = {r["account_id"]: r for r in _read(out, "account_metrics.csv")}
     assert (metrics["A-0001"]["active_contacts_window"], metrics["A-0001"]["penetration"]) == ("81", "0.2025")
     assert (metrics["A-0002"]["penetration"], metrics["A-0002"]["size_tier"]) == ("0.0833", "SMB")
-    assert (metrics["A-0003"]["size_tier"], metrics["A-0004"]["size_tier"]) == ("Enterprise", "Enterprise")
+    assert (metrics["A-0003"]["size_tier"], metrics["A-0004"]["size_tier"]) == (
+        "MM",
+        "Enterprise",
+    )  # Dunlin 1,200; Elm 3,000
     # A missing count takes the configured default segment; size stays "missing", penetration unknown.
     m5 = metrics["A-0005"]
     assert (m5["size_status"], m5["penetration"], m5["size_tier"], m5["employees"]) == ("missing", "", "SMB", "")
@@ -249,7 +252,7 @@ def test_same_input_gives_identical_outputs(fixture_run, tmp_path):
 
 
 # The repo config's bands, written out here (not looked up) so the builder can give owners a segment.
-TEST_BANDS = (("SMB", 1, 249), ("MM", 250, 999), ("Enterprise", 1000, 9999), ("Strategic", 10000, 10**9))
+TEST_BANDS = (("SMB", 1, 499), ("MM", 500, 2499), ("Enterprise", 2500, 9999), ("Strategic", 10000, 10**9))
 
 
 def _test_segment(employees: str) -> str:
@@ -397,9 +400,13 @@ def test_the_floor_applies_wherever_20_percent_is_lower(tmp_path, settings, empl
     ("employees", "below", "at", "segment"),
     [
         ("249", 49, 50, "SMB"),  # 49.8 rounds up to 50: a tie with the floor keeps the share wording
-        ("250", 49, 50, "MM"),
-        ("251", 50, 51, "MM"),  # 20% of 251 is 50.2 -> 51: the share is now above the floor
-        ("1000", 199, 200, "Enterprise"),
+        ("250", 49, 50, "SMB"),
+        ("251", 50, 51, "SMB"),  # 20% of 251 is 50.2 -> 51: the share is now above the floor
+        ("499", 99, 100, "SMB"),  # SMB's top (cutoffs since 2026-12-29): 99.8 rounds up to 100
+        ("500", 99, 100, "MM"),  # MM's bottom
+        ("1000", 199, 200, "MM"),
+        ("2499", 499, 500, "MM"),  # MM's top: 499.8 rounds up to 500
+        ("2500", 499, 500, "Enterprise"),  # Enterprise's bottom
         ("5000", 999, 1000, "Enterprise"),  # 20% of 5,000 is exactly the cap; a tie keeps the share
     ],
 )
@@ -410,10 +417,10 @@ def test_share_boundary_in_each_segment(tmp_path, settings, employees, below, at
 
 
 def test_segment_thresholds_come_from_config(tmp_path, settings):
-    s = _config(lambda v2: _seg(v2, "MM")["adoption"].update(share=0.3))
+    s = _config(lambda v2: _seg(v2, "SMB")["adoption"].update(share=0.3))
     assert _evaluate(Builder().account().contacts(HOT), tmp_path / "a", s).alerts == []  # 80 < 30% of 400
     alerts = _evaluate(Builder().account().contacts(120), tmp_path / "b", s).alerts
-    assert alerts[0]["reason"].endswith("30.0% of 400 employees, at or above the MM threshold of 30%")
+    assert alerts[0]["reason"].endswith("30.0% of 400 employees, at or above the SMB threshold of 30%")
 
 
 def test_missing_count_uses_the_floor(tmp_path, settings):
@@ -434,7 +441,8 @@ INVALID_CAP_REASON = f"1000 distinct contacts {WINDOW}: 1000 or more, the invali
 
 
 @pytest.mark.parametrize(
-    ("employees", "segment"), [("5001", "Enterprise"), ("10000", "Strategic"), ("250000", "Strategic")]
+    ("employees", "segment"),
+    [("5001", "Enterprise"), ("9999", "Enterprise"), ("10000", "Strategic"), ("250000", "Strategic")],
 )
 def test_1000_daily_users_is_hot_at_any_size(tmp_path, settings, employees, segment):
     # 20% of these would need more than 1,000; 1,000+ daily users is hot regardless (2026-12-28).
@@ -575,16 +583,16 @@ def test_missing_size_alone_does_not_hold_a_hot_alert(tmp_path, settings):
 
 
 def test_an_owner_from_another_segment_still_gets_the_alert_and_revops_reviews_it(tmp_path, settings):
-    b = Builder().account().contacts(HOT).owner_segment("AE-1", "SMB")  # A-0001 is MM (400 employees)
+    b = Builder().account().contacts(HOT).owner_segment("AE-1", "MM")  # A-0001 is SMB (400 employees)
     result = _evaluate(b, tmp_path, settings)
-    assert [(a["owner_id"], a["segment"]) for a in result.alerts] == [("AE-1", "MM")]  # never reassigned
+    assert [(a["owner_id"], a["segment"]) for a in result.alerts] == [("AE-1", "SMB")]  # never reassigned
     assert _codes(result) == ["owner_segment_mismatch"]  # not a holding reason
     item = next(r for r in result.review if r["reason_code"] == "owner_segment_mismatch")
     assert item == {
         "queue": "account_review",
         "subject": "A-0001",
         "reason_code": "owner_segment_mismatch",
-        "detail": "account is MM (400 employees) but its Sales owner AE-1 covers SMB; alerts still go to AE-1; "
+        "detail": "account is SMB (400 employees) but its Sales owner AE-1 covers MM; alerts still go to AE-1; "
         "never reassigned automatically: RevOps decides",
     }
     assert _metric(result)["sales_owner"] == "AE-1"
@@ -1095,7 +1103,7 @@ def test_cli_same_account_duplicate_crossing_the_hot_threshold(tmp_path):
     assert _read(out, "alerts.csv") == []
     _assert_held_and_untrusted(out, "A-0001", email)
     crm = _by_account(out, "mock_crm_updates.csv")["A-0001"]
-    assert (crm["size_tier"], crm["changed"]) == ("MM", "size_tier")  # size doesn't depend on identity
+    assert (crm["size_tier"], crm["changed"]) == ("SMB", "size_tier")  # size doesn't depend on identity
     identity = [r for r in _read(out, "review_queue.csv") if r["queue"] == "identity_review"]
     assert [(r["subject"], r["reason_code"]) for r in identity] == [(email, "duplicate_contact_identity")]
 
@@ -1154,7 +1162,7 @@ def test_cli_one_duplicate_well_above_the_threshold_is_still_held_with_honest_wo
 
 
 def test_cli_duplicate_keeps_an_existing_crm_signal_and_date(tmp_path):
-    b = Builder().account(tier="MM", last=("earlier manual note", _day(30))).contacts(HOT - 1)
+    b = Builder().account(tier="SMB", last=("earlier manual note", _day(30))).contacts(HOT - 1)
     email = b.rows["contacts.csv"][0][2]
     _add_contact(b, "dup-1", "A-0001", email)
     _rising(b, "A-0001")  # hot by raw count and +25%: neither may be parked
@@ -1163,7 +1171,7 @@ def test_cli_duplicate_keeps_an_existing_crm_signal_and_date(tmp_path):
     crm = _by_account(out, "mock_crm_updates.csv")["A-0001"]
     assert crm == {
         "account_id": "A-0001",
-        "size_tier": "MM",
+        "size_tier": "SMB",
         "last_signal": "earlier manual note",  # kept: not cleared, not replaced
         "last_signal_date": "2026-11-15",
         "signed_date": "",
@@ -1174,7 +1182,7 @@ def test_cli_duplicate_keeps_an_existing_crm_signal_and_date(tmp_path):
 
 
 def test_cli_valid_identity_still_parks_and_alerts(tmp_path):
-    b = Builder().account(tier="MM", last=("earlier manual note", _day(30))).contacts(HOT)
+    b = Builder().account(tier="SMB", last=("earlier manual note", _day(30))).contacts(HOT)
     _rising(b, "A-0001")
     out = _cli(b, tmp_path)
     assert [(a["account_id"], a["owner_id"], a["reason"]) for a in _read(out, "alerts.csv")] == [

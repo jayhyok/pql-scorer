@@ -23,7 +23,7 @@ nothing here talks to a CRM, an enrichment service or email.
   outcome, written to ``_expected.csv``. Those outcomes are expectations written before the engines,
   never results: the evaluator's tests compare them with what the engine actually produces.
 * *Filler* (``A-1001`` up) is seeded random data, built so it can never cross a threshold.
-* *Hazel* (``A-0007``, added 2026-12-29) is one more hand-built account: Enterprise, AE-8, live for 42
+* *Hazel* (``A-0007``, added 2026-12-29) is one more hand-built account: MM, AE-5, live for 42
   days and growing, for the weekly growth list. Its rows come after every other row, so no existing row
   or ID moves; its contact IDs follow the filler's.
 
@@ -83,14 +83,15 @@ FILES = {
     "_expected.csv": EXPECTED_COLUMNS,
 }
 
-# Synthetic owners. The AE split across segments is made up (2026-12-29), not a real territory plan: each
+# Synthetic owners. The AE split across segments is made up (2026-12-29; AE-1 and AE-4 swapped segments with
+# the new cutoffs the same day), not a real territory plan: each
 # AE covers exactly one segment, and a segment can have several AEs. These labels are data, matched against
 # the config's segment labels by the engines; an owner whose label the config doesn't have is a mismatch.
 OWNERS = (
-    ("AE-1", "sales", "MM"),
+    ("AE-1", "sales", "SMB"),
     ("AE-2", "sales", "SMB"),
     ("AE-3", "sales", "SMB"),
-    ("AE-4", "sales", "SMB"),
+    ("AE-4", "sales", "MM"),
     ("AE-5", "sales", "MM"),
     ("AE-6", "sales", "MM"),
     ("AE-7", "sales", "Enterprise"),
@@ -105,7 +106,7 @@ FILLER_OWNER_DRAW = 3  # filler draws one number below this for its AE, as it di
 # so every other random draw (sizes, contacts, usage) is unchanged by the AE split
 
 # The fixture numbers come from the Day 3 brief, adjusted on 2026-12-28 for the placeholder hot rule.
-ACME_EMPLOYEES = "400"  # MM: from 100 employees the hot rule is a share (20% -> 80 daily users)
+ACME_EMPLOYEES = "400"  # SMB (MM until 2026-12-29): 20% of 400 is 80 daily users, above the floor of 50
 ACME_EVERY_DAY_ENGINEERING = 14  # the original Day 3 core: 14 engineering users active every day...
 ACME_OTHER_TEAM_USERS = 4  # ...plus 4 daily users on sales, one engineering user on exactly the daily boundary
 ACME_BASE_DAILY = ACME_EVERY_DAY_ENGINEERING + 1 + ACME_OTHER_TEAM_USERS  # 19; more are added up to the threshold
@@ -118,8 +119,8 @@ PERSONAL_EMAIL = "synthetic.user.0001@gmail.com"
 
 FILLER_ACCOUNTS = 8
 HAZEL_ID = "A-0007"
-HAZEL_EMPLOYEES = "2000"  # Enterprise
-HAZEL_OWNER = "AE-8"  # an Enterprise AE
+HAZEL_EMPLOYEES = "2000"  # MM (Enterprise until the cutoffs changed, 2026-12-29)
+HAZEL_OWNER = "AE-5"  # an MM AE (AE-8 until 2026-12-29)
 HAZEL_DAYS_LIVE = 42  # contacts signed up, the AE assignment started and snapshots begin this long ago
 HAZEL_USERS = 6  # active every day with the same words: not hot (under any supported floor), no signal
 
@@ -134,6 +135,10 @@ FILLER_SECOND = ("Labs", "Group", "Partners", "Studios", "Works", "Advisors")
 FILLER_TEAMS = ("engineering", "sales", "marketing", "finance", "operations", "support")
 FILLER_MAX_CONTACTS = 6  # fewer than any supported hot threshold at any size, so filler is never hot
 FILLER_MAX_GROWTH = 0.10  # last interval at most 10% up, below any supported signal threshold
+# Synthetic draw ranges for filler employee counts, not segments: fixed on 2026-12-29 at the cutoffs used until
+# then, so changing the cutoffs in config never changes a filler count, contact or usage row. A range of None
+# draws from its low end up to 8x it. A filler's AE comes from its segment under the config's cutoffs.
+FILLER_SIZE_RANGES = ((1, 249), (250, 999), (1000, 9999), (10000, None))
 
 # Fixture dates, as days before as_of, so the fixtures hold for any supported as_of.
 SIGNUP_DAYS_BEFORE_HISTORY = 200  # fixture contacts signed up this long before the usage history starts
@@ -373,7 +378,7 @@ def _fixtures(out: _Out, s: V2Settings) -> None:
     window = s.active_window_days
     as_of = s.as_of.isoformat()
 
-    # A-0001 Acme: 400 employees (MM); exactly its hot threshold in daily users (80 = 20% of 400 under the
+    # A-0001 Acme: 400 employees (SMB); exactly its hot threshold in daily users (80 = 20% of 400 under the
     # repo's placeholder rule) -> one adoption alert to AE-1. The core 20 contacts come first, so their IDs
     # (C-0001 to C-0020) stay stable; the rest are added after the other fixtures (see the end).
     acme_need = acme_daily_users(s)
@@ -431,7 +436,7 @@ def _fixtures(out: _Out, s: V2Settings) -> None:
     # A-0003 Dunlin and A-0004 Elm both list northwind.example as an alias. Their own contacts are known;
     # the inbound northwind.example contacts are not associated with either (blank account_id).
     out.account("A-0003", "Dunlin Holdings", "1200", ["dunlin.example", SHARED_DOMAIN], signed=560)
-    out.assign("A-0003", "AE-7", "sales", start=650)  # Enterprise AE (AE-2 until the AE split, 2026-12-29)
+    out.assign("A-0003", "AE-4", "sales", start=650)  # MM AE (AE-2 before the AE split, then AE-7; 2026-12-29)
     out.assign("A-0003", "CSM-1", "cs", start=530, note="supports product value; not the commercial owner")
     out.account("A-0004", "Elm Partners", "3000", ["elm.example", SHARED_DOMAIN])
     out.assign("A-0004", "AE-8", "sales", start=310)  # Enterprise AE (AE-1 until the AE split, 2026-12-29)
@@ -520,10 +525,11 @@ def _filler(out: _Out, rng: random.Random, s: V2Settings) -> None:
     for i, (first, second) in enumerate(names[:FILLER_ACCOUNTS]):
         account_id = f"A-{1001 + i}"
         domain = f"{first}-{second}".lower() + ".example"
-        band = rng.choice(s.employee_bands)
-        high = band.max_employees if band.max_employees is not None else band.min_employees * 8
-        out.account(account_id, f"{first} {second}", str(rng.randint(band.min_employees, high)), [domain])
-        out.assign(account_id, _ae_for(band.label, rng.randrange(FILLER_OWNER_DRAW)), "sales", start=345)
+        low, high = rng.choice(FILLER_SIZE_RANGES)
+        employees = str(rng.randint(low, high if high is not None else low * 8))
+        out.account(account_id, f"{first} {second}", employees, [domain])
+        segment = segment_for(employees, s)[0].band or ""
+        out.assign(account_id, _ae_for(segment, rng.randrange(FILLER_OWNER_DRAW)), "sales", start=345)
         growth = rng.uniform(0.85, 1 + FILLER_MAX_GROWTH)
         for _ in range(rng.randint(1, FILLER_MAX_CONTACTS)):
             signup = out.history_days + rng.randint(60, 400)
@@ -535,7 +541,7 @@ def _filler(out: _Out, rng: random.Random, s: V2Settings) -> None:
 
 
 def _hazel(out: _Out, s: V2Settings) -> None:
-    """A-0007 Hazel: a newer Enterprise account, live for 42 days, growing, on AE-8. Never hot, no signal."""
+    """A-0007 Hazel: a newer MM account, live for 42 days, growing, on AE-5. Never hot, no signal."""
     out.account(HAZEL_ID, "Hazel Systems", HAZEL_EMPLOYEES, ["hazel.example"])
     out.assign(HAZEL_ID, HAZEL_OWNER, "sales", start=HAZEL_DAYS_LIVE)
     for _ in range(HAZEL_USERS):

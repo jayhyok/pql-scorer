@@ -241,11 +241,12 @@ def _check_ownership(folder: Path, as_of: date) -> None:
 
 
 # The made-up AE split (2026-12-29): each AE covers exactly one segment; a segment can have several AEs.
+# AE-1 and AE-4 swapped segments with the new cutoffs (2026-12-29), so no default account is mismatched.
 AE_SEGMENTS = {
-    "AE-1": "MM",
+    "AE-1": "SMB",
     "AE-2": "SMB",
     "AE-3": "SMB",
-    "AE-4": "SMB",
+    "AE-4": "MM",
     "AE-5": "MM",
     "AE-6": "MM",
     "AE-7": "Enterprise",
@@ -271,7 +272,8 @@ def test_every_account_has_an_ae_from_its_own_segment(default_dir, settings):
             continue  # an invalid count (Gorse) has no segment to match
         assert [AE_SEGMENTS[o] for o in current] == [rules.label], account_id
     current = {a: [o for s, e, o in p if e is None][-1] for a, p in _sales_periods(default_dir).items()}
-    assert (current["A-0001"], current["A-0003"], current["A-0004"]) == ("AE-1", "AE-7", "AE-8")
+    assert (current["A-0001"], current["A-0003"], current["A-0004"]) == ("AE-1", "AE-4", "AE-8")
+    assert current["A-0007"] == "AE-5"  # Hazel (2,000) is MM
 
 
 # Before the AE split, written down on 2026-12-29: only owners.csv and owner_assignments.csv may change.
@@ -332,7 +334,7 @@ def test_acme_has_exactly_twenty_percent_of_400_as_daily_users(default_dir, sett
     engineering = sorted(n for cid, n in days.items() if contacts[cid]["team"] == "engineering")
     assert engineering[:2] == [9, 10]  # one user a day short, one exactly on the 10-of-14 boundary
     assert set(engineering[2:]) == {14}
-    assert classify_employee_count("400", settings.employee_bands).band == "MM"
+    assert classify_employee_count("400", settings.employee_bands).band == "SMB"
 
 
 def test_birch_is_up_exactly_twenty_percent_from_a_nonzero_baseline(default_dir, settings):
@@ -384,7 +386,7 @@ def test_expected_outcomes_are_labelled_as_expectations(default_dir, settings):
         "AE-1",
         "adoption (exactly one)",
     )
-    assert acme["expected_reason"].startswith("80 distinct daily users: 20.0% of 400 employees (MM threshold 20%)")
+    assert acme["expected_reason"].startswith("80 distinct daily users: 20.0% of 400 employees (SMB threshold 20%)")
     assert "10+ distinct dates in the 14 days to 2026-12-15" in acme["expected_reason"]
     birch = rows["birch_wow_signal"]
     assert (birch["expected_route"], birch["expected_owner"], birch["expected_alerts"]) == (
@@ -493,11 +495,71 @@ SUPPORTED = {
         _every_segment(adoption={"share": 0.1, "floor": 11}, growth={"min_wow_growth": 0.15}),
         {},
     ),
-    "segment_specific_shares": (_shares(SMB=0.2, MM=0.35, Enterprise=0.15, Strategic=0.1), {}),
+    "segment_specific_shares": (_shares(SMB=0.35, MM=0.2, Enterprise=0.15, Strategic=0.1), {}),
     "higher_floor": (_every_segment(adoption={"floor": 100}), {}),  # Acme (400, 20% = 80) then needs 100
     "wider_window": (None, {"active_window_days": 21, "daily_active_min_days": 12}),
     "other_bands": (_other_bands, {}),
 }
+
+
+def _old_cutoffs(v2):  # the cutoffs used until 2026-12-29
+    for g, (low, high) in zip(v2["segments"], ((1, 249), (250, 999), (1000, 9999), (10000, None)), strict=True):
+        g["min"], g["max"] = low, high
+
+
+def _merged(v2):
+    v2["segments"][1]["max"] = 9999
+    del v2["segments"][2]
+
+
+def _filler_rows(folder: Path) -> dict[str, list[dict]]:
+    """Filler accounts (A-1001 up) with their domains, contacts and usage, as written."""
+    accounts = [a for a in _read(folder, "accounts.csv") if a["account_id"].startswith("A-1")]
+    ids = {a["account_id"] for a in accounts}
+    contacts = [c for c in _read(folder, "contacts.csv") if c["account_id"] in ids]
+    cids = {c["contact_id"] for c in contacts}
+    return {
+        "accounts": accounts,
+        "domains": [d for d in _read(folder, "account_domains.csv") if d["account_id"] in ids],
+        "contacts": contacts,
+        "usage": [u for u in _read(folder, "usage.csv") if u["contact_id"] in cids],
+    }
+
+
+@pytest.mark.parametrize("change", [_old_cutoffs, _other_bands, _merged], ids=["old", "three_bands", "merged"])
+def test_changing_the_cutoffs_changes_no_filler_count_contact_or_usage(tmp_path, settings, default_dir, change):
+    # Filler sizes come from fixed synthetic draw ranges (2026-12-29), not from the config's cutoffs.
+    v2.generate(tmp_path / "out", _variant(settings, change))
+    before, after = _filler_rows(default_dir), _filler_rows(tmp_path / "out")
+    assert before["accounts"] and before["contacts"] and before["usage"]
+    assert after == before
+    # The filler's AE still comes from its segment under the config's cutoffs.
+    s = _variant(settings, change)
+    _check_ownership(tmp_path / "out", s.as_of)
+    owners = {o["owner_id"]: o["segment"] for o in _read(tmp_path / "out", "owners.csv")}
+    for a in after["accounts"]:
+        current = [
+            x["owner_id"]
+            for x in _read(tmp_path / "out", "owner_assignments.csv")
+            if x["account_id"] == a["account_id"] and x["role"] == "sales"
+        ]
+        segment = classify_employee_count(a["employee_count"], s.employee_bands).band
+        if segment in set(owners.values()):
+            assert [owners[o] for o in current] == [segment], a["account_id"]
+
+
+def test_filler_counts_on_the_default_data(default_dir):
+    counts = {a["account_id"]: a["employee_count"] for a in _filler_rows(default_dir)["accounts"]}
+    assert counts == {
+        "A-1001": "18",
+        "A-1002": "948",
+        "A-1003": "154",
+        "A-1004": "4906",
+        "A-1005": "68419",
+        "A-1006": "56854",
+        "A-1007": "116",
+        "A-1008": "13967",
+    }
 
 
 @pytest.mark.parametrize("name", SUPPORTED)
