@@ -82,6 +82,13 @@ def test_repo_config_holds_the_placeholders(settings):
         assert r.min_wow_growth == pytest.approx(0.20)
         assert r.stated_need_alerts == tuple(ALERT_NEEDS)
         assert r.growth_list_max == 20  # growth list: at most 20 accounts per AE (placeholder; was 5 until 2026-12-29)
+    # Warm outbound list size filter (placeholder, 2026-12-29): half the segment's max, rounded up; none for Strategic.
+    assert {g.label: g.rules.growth_list_min_employees for g in settings.segments} == {
+        "SMB": 250,
+        "MM": 1250,
+        "Enterprise": 5000,
+        "Strategic": None,
+    }
     inv = settings.invalid_count_rules  # no segment: the cap, today's growth and every listed need
     assert (inv.label, inv.share, inv.floor, inv.cap) == (None, None, None, 1000)
     assert inv.min_wow_growth == pytest.approx(0.20)
@@ -290,6 +297,13 @@ def _set(path, value, label="MM"):
         (_set(["growth_list", "max_accounts"], 0), "MM.*max_accounts"),
         (_set(["growth_list", "max_accounts"], 2.5), "MM.*max_accounts"),
         (_set(["growth_list", "extra"], 1), "MM.*growth_list"),
+        (_drop(["growth_list", "min_share_of_segment_max"]), "MM.*min_share_of_segment_max"),  # size filter
+        (_set(["growth_list", "min_share_of_segment_max"], 0), "MM.*min_share_of_segment_max"),
+        (_set(["growth_list", "min_share_of_segment_max"], -0.5), "MM.*min_share_of_segment_max"),
+        (_set(["growth_list", "min_share_of_segment_max"], 1.5), "MM.*min_share_of_segment_max"),
+        (_set(["growth_list", "min_share_of_segment_max"], True), "MM.*min_share_of_segment_max"),
+        (_set(["growth_list", "min_share_of_segment_max"], "0.5"), "MM.*min_share_of_segment_max"),
+        (_set(["growth_list", "min_share_of_segment_max"], 0.5, label="Strategic"), "Strategic.*no max"),
         (_set(["growth_list"], {"max_accounts": 5}, label=None), "invalid_count_rules"),  # left off, no list
         (_set(["adoption", "cap"], 0, label=None), "invalid_count_rules.*cap"),
         (_set(["adoption", "share"], 0.2, label=None), "invalid_count_rules.*adoption"),  # no share: no size
@@ -407,3 +421,33 @@ def test_a_fifth_segment_and_a_merge_both_work():
     assert [g.label for g in s.segments] == ["SMB", "MM-Ent", "Strategic"]
     assert segment_for("1200", s)[0].band == "MM-Ent"
     assert (segment_for("499", s)[0].band, segment_for("3000", s)[0].band) == ("SMB", "MM-Ent")
+
+
+# --- warm outbound list size filter (2026-12-29): a share of the segment's max, a placeholder -----------------
+
+
+def test_the_size_minimum_follows_a_moved_cutoff():
+    def change(v2):
+        _seg(v2, "SMB")["max"] = 999
+        _seg(v2, "MM")["min"] = 1000
+
+    s = parse_v2_settings(_edit(change))
+    assert s.rules_for("SMB").growth_list_min_employees == 500  # half of 999 is 499.5, rounded up
+    assert s.rules_for("MM").growth_list_min_employees == 1250  # MM's max didn't move
+
+
+def test_a_null_share_means_no_minimum_and_one_rounds_to_the_max():
+    def change(v2):
+        _seg(v2, "MM")["growth_list"]["min_share_of_segment_max"] = None
+        _seg(v2, "SMB")["growth_list"]["min_share_of_segment_max"] = 1
+
+    s = parse_v2_settings(_edit(change))
+    assert (s.rules_for("MM").growth_list_min_employees, s.rules_for("SMB").growth_list_min_employees) == (None, 499)
+    assert s.invalid_count_rules.growth_list_min_employees is None  # never listed anyway
+
+
+def test_the_share_is_exact_not_a_float():
+    def change(v2):
+        _seg(v2, "Enterprise")["growth_list"]["min_share_of_segment_max"] = 0.3  # 0.3 x 9,999 = 2,999.7
+
+    assert parse_v2_settings(_edit(change)).rules_for("Enterprise").growth_list_min_employees == 3000

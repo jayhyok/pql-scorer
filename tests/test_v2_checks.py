@@ -209,15 +209,16 @@ def test_growth_history_changes_no_alert(tmp_path, generated, capsys):
     _edit(
         grown / "account_snapshots.csv",
         lambda rows: [
-            {**r, "active_people": "0"} if r["account_id"] == "A-0002" and r["snapshot_date"] == "2026-09-15" else r
+            {**r, "active_people": "0"} if r["account_id"] == "A-0007" and r["snapshot_date"] == "2026-11-03" else r
             for r in rows
         ],
     )
     _edit(flat / "account_snapshots.csv", lambda rows: [])
     a = _run_all(tmp_path / "a", grown, DEMO_REQUESTS)
     b = _run_all(tmp_path / "b", flat, DEMO_REQUESTS)
-    birch = next(r for r in _read(a["growth"] / "growth_list.csv") if r["account_id"] == "A-0002")
-    assert (birch["change"], birch["adoption_alert"]) == ("5", "no")
+    # Hazel (2,000, MM): Birch was used until the size filter (2026-12-29) took it off the list.
+    hazel = next(r for r in _read(a["growth"] / "growth_list.csv") if r["account_id"] == "A-0007")
+    assert (hazel["change"], hazel["adoption_alert"]) == ("6", "no")
     assert _read(b["growth"] / "growth_list.csv") == []  # no history: nobody can be ranked
     for name in ("alerts.csv", "review_queue.csv", "mock_crm_updates.csv"):
         assert (a["evaluate"] / name).read_bytes() == (b["evaluate"] / name).read_bytes(), name
@@ -280,7 +281,18 @@ BREAKS = {
                 + [{**rows[0], "account_id": "A-0002", "account_name": "Birch", "owner_id": "AE-2", "segment": "SMB"}]
             ),
         ),
-        {5: ["A-0002", "5 daily users", "threshold 50"], 6: ["A-0002"]},
+        # Check 6 also flagged Birch while it was on the growth list; the size filter (2026-12-29) took it off.
+        {5: ["A-0002", "5 daily users", "threshold 50"]},
+    ),
+    "listed_account_alert_below_threshold": (  # Hazel: listed, 6 daily users, MM threshold 400
+        lambda p: _edit(
+            p["evaluate"] / "alerts.csv",
+            lambda rows: (
+                rows
+                + [{**rows[0], "account_id": "A-0007", "account_name": "Hazel", "owner_id": "AE-5", "segment": "MM"}]
+            ),
+        ),
+        {5: ["A-0007", "threshold 400"], 6: ["A-0007", "below its threshold"]},
     ),
     "alerts_in_growth_folder": (
         lambda p: shutil.copy(p["evaluate"] / "alerts.csv", p["growth"] / "alerts.csv"),
@@ -289,9 +301,9 @@ BREAKS = {
     "growth_row_claims_alert": (
         lambda p: _edit(
             p["growth"] / "growth_list.csv",
-            lambda rows: [{**r, "adoption_alert": "yes"} if r["account_id"] == "A-0002" else r for r in rows],
+            lambda rows: [{**r, "adoption_alert": "yes"} if r["account_id"] == "A-0007" else r for r in rows],
         ),
-        {6: ["A-0002"]},
+        {6: ["A-0007"]},
     ),
     "growth_alert_type": (
         lambda p: _edit(
@@ -302,21 +314,35 @@ BREAKS = {
         ),
         {6: ["A-0007", "growth"]},
     ),
-    "over_the_limit": (  # AE-3 has 3 SMB rows; 3 more makes 6, over a limit of 5 set in this test's own config
+    "over_the_limit": (  # two real Strategic accounts (no size minimum) on AE-10's list, over a limit of 1 set here
         lambda p: (
-            _limit_config(p, 5)
+            _limit_config(p, 1)
             or _edit(
                 p["growth"] / "growth_list.csv",
                 lambda rows: (
                     rows
                     + [
-                        {**_first(rows, owner_id="AE-3"), "account_id": f"A-90{i}", "rank": str(4 + i)}
-                        for i in range(3)
+                        {**rows[0], "owner_id": "AE-10", "segment": "Strategic", "account_id": aid, "rank": rank}
+                        for aid, rank in (("A-1005", "1"), ("A-1006", "2"))
                     ]
                 ),
             )
         ),
-        {7: ["AE-3", "SMB", "6", "5"]},
+        {7: ["AE-10", "Strategic", "2", "limit 1"]},
+    ),
+    "listed_under_minimum": (  # size filter (2026-12-29): Birch (60) is under SMB's minimum of 250
+        lambda p: _edit(
+            p["growth"] / "growth_list.csv",
+            lambda rows: rows + [{**rows[0], "owner_id": "AE-2", "account_id": "A-0002", "adoption_alert": "no"}],
+        ),
+        {7: ["A-0002", "60 employees", "minimum of 250"]},
+    ),
+    "listed_without_count": (  # Fir has no employee count, so its size can't be told
+        lambda p: _edit(
+            p["growth"] / "growth_list.csv",
+            lambda rows: rows + [{**rows[0], "owner_id": "AE-3", "account_id": "A-0005", "adoption_alert": "no"}],
+        ),
+        {7: ["A-0005", "no employee count"]},
     ),
     "expected_adoption_alert_removed": (
         lambda p: _edit(p["evaluate"] / "alerts.csv", lambda rows: []),
@@ -447,6 +473,15 @@ def test_a_missing_config_key_fails_closed(tmp_path, run, capsys):
     assert code == 1 and "growth_list" in out, out
 
 
+def test_a_missing_size_filter_key_fails_closed(tmp_path, run, capsys):
+    raw = yaml.safe_load(REPO_CONFIG.read_text())
+    del raw["v2"]["segments"][1]["growth_list"]["min_share_of_segment_max"]
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    code, out = _check(dict(run, config=config), capsys)
+    assert code == 1 and "min_share_of_segment_max" in out, out
+
+
 def _limit_config(paths: dict[str, Path], n: int) -> None:
     """Point the checks at a copy of config.yaml with every segment's growth_list.max_accounts set to ``n``."""
     raw = yaml.safe_load(REPO_CONFIG.read_text())
@@ -483,7 +518,7 @@ def test_the_demo_runs_end_to_end(tmp_path):
         "1. Synthetic data",
         "2. Adoption alert",
         "3. Inbound requests",
-        "4. Warm outbound list",
+        "4. Warm outbound list: larger growing accounts",
         "5. Re-segmentation",
         "6. Quality checks",
     ):

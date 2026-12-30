@@ -41,7 +41,8 @@ CHECKS = {
     4: "no alert comes from an unknown sender",
     5: "no adoption alert is below its segment's threshold",
     6: "growth alone made no alert",
-    7: "no AE has more accounts on a growth list than the segment's limit",
+    7: "no AE has more accounts on a growth list than the segment's limit, and every listed account is at or above "
+    "its segment's minimum size",
     8: "every account whose AE covers another segment is in review",
     9: "every expected alert is present",
 }
@@ -98,6 +99,7 @@ class Config:
                         "cap": int(a["cap"]),
                         "needs": set(g["stated_need_alerts"]),
                         "max_accounts": int(g["growth_list"]["max_accounts"]),
+                        "min_employees": _min_employees(g),
                     }
                 )
             self.default = v2["missing_employee_segment"]
@@ -133,6 +135,16 @@ class Config:
     def alert_needs(self, employee_count: str) -> set[str]:
         g = self.segment(employee_count)
         return self.invalid_needs if g is None else g["needs"]
+
+
+def _min_employees(g: dict) -> int | None:
+    """The warm outbound list's size minimum, worked out here from the YAML: ceil(share x the segment's max)."""
+    share = g["growth_list"]["min_share_of_segment_max"]  # the key must be there; null means no minimum
+    if share is None:
+        return None
+    if g["max"] is None or isinstance(share, bool):
+        raise ValueError(f"segment {g['label']}: min_share_of_segment_max {share!r} needs a max and a number")
+    return math.ceil(Fraction(str(share)) * int(g["max"]))
 
 
 def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int]]:
@@ -280,6 +292,19 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
             fails[7].append(f"{owner} {label}: not a segment in the config")
         elif n > g["max_accounts"]:
             fails[7].append(f"{owner} {label}: {n} accounts, limit {g['max_accounts']}")
+    for r in growth_rows:  # the size filter (2026-12-29): each listed account's own count and segment
+        aid, where = r["account_id"], f"{r['account_id']} ({r['owner_id']} {r['segment']})"
+        if aid not in accounts:
+            fails[7].append(f"{where}: not an account in accounts.csv")
+            continue
+        text = accounts[aid]["employee_count"].strip()
+        g = cfg.segment(text)
+        if not text:
+            fails[7].append(f"{where}: no employee count, so its size can't be told")
+        elif g is None:
+            fails[7].append(f"{where}: invalid employee count {text!r}")
+        elif g["min_employees"] is not None and int(text) < g["min_employees"]:
+            fails[7].append(f"{where}: {int(text)} employees, under the {g['label']} minimum of {g['min_employees']}")
 
     # 8. every account whose one current AE covers another segment is in review (and, for routed requests,
     # in inbound review)

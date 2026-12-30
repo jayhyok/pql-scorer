@@ -1,4 +1,5 @@
-"""Weekly growth list for product signals v2 (2026-12-29). Synthetic data and local files only.
+"""Weekly growth list for product signals v2 (2026-12-29), called the warm outbound list. Synthetic data and
+local files only.
 
 Growth alone never makes an alert: it puts an account on its current AE's weekly list. Every rule here is a
 prototype assumption, not verified Wispr policy; the values are placeholders in ``config.yaml``.
@@ -10,14 +11,19 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   ``days_compared`` always says how far back that snapshot is.
 * **Listed:** only accounts that grew (change above 0), for the current Sales owner. Ranked by people
   gained, then by account_id, within one AE and one segment (each AE covers one segment), up to that
-  segment's ``growth_list.max_accounts`` (20, a placeholder; 5 until 2026-12-29). A missing employee
-  count takes the default segment, with a blank share of employees.
+  segment's ``growth_list.max_accounts`` (20, a placeholder; 5 until 2026-12-29).
+* **Size filter (2026-12-29, an untested placeholder):** a grown account is listed only if its employee count
+  is at least its own segment's ``growth_list.min_share_of_segment_max`` of the segment's max, rounded up
+  (0.5: SMB 250, MM 1,250, Enterprise 5,000; Strategic has no minimum), so sales time goes to the larger
+  accounts. Under it: left off as ``below_segment_minimum_size``. A missing count can't show its size: left
+  off as ``missing_employee_count`` (it is still the default segment everywhere else). Both are applied
+  before ranking, and they change nothing outside this list.
 * **Owner from another segment:** the account stays on its current AE's list, under its own segment, and
   ``owner_segment_mismatch`` says which segment the AE covers. Nothing is ever reassigned.
 * **Left off** (``left_off.csv``, one row per account naming every reason): an invalid employee count, no
   clear Sales owner (none, or more than one), a duplicate contact identity (counts may be inflated), or no
-  snapshot before as-of (only one data point). Accounts that didn't grow, or are past the limit, are only
-  counted in the printed summary.
+  snapshot before as-of (only one data point); and, for accounts that grew, the size filter above. Accounts
+  that didn't grow, or are past the limit, are only counted in the printed summary.
 * **Adoption alert:** "yes" when the evaluator routes an adoption alert for the account in the same run.
 """
 
@@ -28,7 +34,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from pql_scorer.v2 import evaluate as ev
-from pql_scorer.v2.settings import SIZE_INVALID, SIZE_OK, V2Settings, segment_for
+from pql_scorer.v2.settings import SIZE_INVALID, SIZE_MISSING, SIZE_OK, V2Settings, segment_for
 
 GROWTH_COLUMNS = [
     "owner_id",
@@ -49,6 +55,8 @@ INVALID_COUNT = "invalid_employee_count"
 NO_CLEAR_OWNER = "no_clear_owner"
 DUPLICATE_IDENTITY = "duplicate_identity"
 ONLY_ONE_SNAPSHOT = "only_one_snapshot"
+MISSING_COUNT = "missing_employee_count"  # size filter (2026-12-29): can't tell the account's size
+BELOW_MINIMUM = "below_segment_minimum_size"  # size filter: under the segment's minimum
 
 
 @dataclass
@@ -101,6 +109,15 @@ def growth_list(data: ev.V2Data, s: V2Settings) -> GrowthResult:
         change = now - before
         if change <= 0:
             result.not_grown.append(aid)
+            continue
+        minimum = rules.growth_list_min_employees
+        too_small = MISSING_COUNT if size.status == SIZE_MISSING else None
+        if too_small is None and minimum is not None and size.employees is not None and size.employees < minimum:
+            too_small = BELOW_MINIMUM
+        if too_small:
+            result.left_off.append(
+                {"account_id": aid, "owner_id": owner, "segment": size.band or "", "reason": too_small}
+            )
             continue
         mismatch = ev.owner_mismatch(owner, owner_status, size, data.owner_segments)
         covers = data.owner_segments.get(owner, "") or "no segment"

@@ -7,10 +7,11 @@ particular the segment cutoffs are not verified Wispr territories.
 
 **Segments (2026-12-29).** Every v2 alert rule belongs to a segment in ``v2.segments``: a label, an
 employee range, an adoption rule (share, floor, cap), a week-over-week growth signal, and the listed
-needs that make a stated_need alert, plus ``growth_list.max_accounts`` for the weekly growth list (never an
-alert; ``growth_lookback_days`` is shared). No segment name is written in the rule code: ``segment_for`` looks
-up an account's segment and returns that segment's rules, and the evaluator and the inbound matcher both
-use it. So rules, and the segments themselves, change by editing config only.
+needs that make a stated_need alert, plus ``growth_list.max_accounts`` and ``min_share_of_segment_max``
+for the weekly growth list, the warm outbound list (never an alert; ``growth_lookback_days`` is shared). No
+segment name is written in the rule code: ``segment_for`` looks up an account's segment and returns that
+segment's rules, and the evaluator and the inbound matcher both use it. So rules, and the segments
+themselves, change by editing config only.
 
 Employee counts come in as raw text, so they can be missing or invalid. ``classify_employee_count``
 says which. A missing count takes the configured default segment (``missing_employee_segment``) and
@@ -71,6 +72,9 @@ class SegmentRules:
     min_wow_growth: float  # growth signal: words up at least this much week over week (never an alert)
     stated_need_alerts: tuple[str, ...]  # listed needs that make a stated_need alert in this segment
     growth_list_max: int | None = None  # accounts per AE on the weekly growth list; None: invalid_count_rules
+    # The warm outbound list's size filter (2026-12-29, a placeholder): listed only at or above this many employees,
+    # ceil(min_share_of_segment_max x the segment's max). None: no minimum (or invalid_count_rules).
+    growth_list_min_employees: int | None = None
 
 
 @dataclass(frozen=True)
@@ -235,13 +239,19 @@ def _segments(raw: object, needs: tuple[str, ...], other: str, errors: list[str]
         return ()
     segments = []
     for band, item in zip(bands, raw, strict=True):
-        rules = _rule_block(item, f"{where}[{band.label}]", band.label, needs, other, errors)
+        rules = _rule_block(item, f"{where}[{band.label}]", band.label, needs, other, errors, band.max_employees)
         segments.append(Segment(band, rules))
     return tuple(segments)
 
 
 def _rule_block(
-    raw: object, where: str, label: str | None, needs: tuple[str, ...], other: str, errors: list[str]
+    raw: object,
+    where: str,
+    label: str | None,
+    needs: tuple[str, ...],
+    other: str,
+    errors: list[str],
+    segment_max: int | None = None,
 ) -> SegmentRules:
     """A segment's rules (``label`` set: adoption share, floor and cap) or invalid_count_rules (``label`` None:
     adoption cap only, since an invalid count has no size to take a share of)."""
@@ -297,14 +307,32 @@ def _rule_block(
         if len(set(folded)) != len(folded):
             errors.append(f"{where}.stated_need_alerts: needs must be unique; got {alert_needs!r}.")
         chosen = tuple(n for n in alert_needs if isinstance(n, str))
-    growth_list_max = None
+    growth_list_max = min_employees = None
     if label is not None:  # invalid_count_rules has none: an invalid count is left off the growth list
         listing = raw.get("growth_list")
-        if not isinstance(listing, dict) or set(listing) != {"max_accounts"}:
-            errors.append(f"{where}.growth_list: expected exactly max_accounts, got {listing!r}.")
+        want = {"max_accounts", "min_share_of_segment_max"}
+        if not isinstance(listing, dict) or set(listing) != want:
+            errors.append(f"{where}.growth_list: expected exactly {sorted(want)}, got {listing!r}.")
         else:
             growth_list_max = _int(listing, "max_accounts", errors, 1, 10_000, f"{where}.growth_list")
-    return SegmentRules(label, share, floor, cap, min_growth, chosen, growth_list_max)
+            min_employees = _min_employees(listing["min_share_of_segment_max"], segment_max, where, errors)
+    return SegmentRules(label, share, floor, cap, min_growth, chosen, growth_list_max, min_employees)
+
+
+def _min_employees(value: object, segment_max: int | None, where: str, errors: list[str]) -> int | None:
+    """The warm outbound list's size minimum: ceil(share x the segment's max), worked out exactly (0.5 of 499 is
+    250). None (null) means no minimum; a segment with no max can only have none."""
+    key = f"{where}.growth_list.min_share_of_segment_max"
+    if value is None:
+        return None
+    ok = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    if not ok or not 0 < value <= 1:
+        errors.append(f"{key}: expected null or a number above 0 and at most 1, got {value!r}.")
+        return None
+    if segment_max is None:
+        errors.append(f"{key}: this segment has no max to take a share of; use null (no minimum).")
+        return None
+    return math.ceil(Fraction(str(value)) * segment_max)
 
 
 def segment_for(value: object, s: V2Settings) -> tuple[SizeCheck, SegmentRules]:

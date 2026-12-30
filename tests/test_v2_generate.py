@@ -485,6 +485,7 @@ def _other_bands(v2):
         {"label": "mid", "min": 50, "max": 999, **copy.deepcopy(template)},
         {"label": "large", "min": 1000, "max": None, **copy.deepcopy(template)},
     ]
+    v2["segments"][-1]["growth_list"]["min_share_of_segment_max"] = None  # an open-ended segment has no minimum
     v2["missing_employee_segment"] = "small"
 
 

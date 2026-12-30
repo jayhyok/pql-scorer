@@ -173,7 +173,7 @@ GAINS = {"A-0101": 3, "A-0102": 5, "A-0103": 5, "A-0104": 1, "A-0105": 7, "A-010
 def _limit(n: int):
     """The repo config with every segment's growth_list.max_accounts set to ``n``: tests of the cutoff set their
     own limit, so they don't depend on the repo's placeholder (20)."""
-    return _config(lambda v2: [g.update(growth_list={"max_accounts": n}) for g in v2["segments"]])
+    return _config(lambda v2: [g["growth_list"].update(max_accounts=n) for g in v2["segments"]])
 
 
 def _seven_growing(b: Builder) -> Builder:
@@ -197,12 +197,12 @@ def test_an_ae_with_seven_growing_accounts_gets_five_ranked_by_gain_then_account
 
 def test_a_different_max_accounts_for_one_segment_by_config_only(tmp_path):
     b = _seven_growing(Builder())
-    for aid, gain in (("A-0201", 2), ("A-0202", 4), ("A-0203", 1)):  # MM, AE-4
-        b.account(aid, employees="600", owner="AE-4", active=6, history={91: 6 - gain})
+    for aid, gain in (("A-0201", 2), ("A-0202", 4), ("A-0203", 1)):  # MM, AE-4 (at or above MM's 1,250 minimum)
+        b.account(aid, employees="1500", owner="AE-4", active=6, history={91: 6 - gain})
     folder = b.write(tmp_path / "in")
     default = _limit(5)  # every segment at 5, set here
     strict = _config(
-        lambda v2: [g.update(growth_list={"max_accounts": 2 if g["label"] == "SMB" else 5}) for g in v2["segments"]]
+        lambda v2: [g["growth_list"].update(max_accounts=2 if g["label"] == "SMB" else 5) for g in v2["segments"]]
     )
     before = growth.growth_list(ev.load_v2_data(folder, default), default)
     after = growth.growth_list(ev.load_v2_data(folder, strict), strict)
@@ -221,17 +221,22 @@ def test_flat_and_shrinking_accounts_are_counted_not_listed(tmp_path, settings):
     assert result.not_grown == ["A-0101", "A-0102"]
 
 
-def test_a_missing_employee_count_is_listed_with_a_blank_share(tmp_path, settings):
+def test_a_missing_employee_count_is_left_off_with_its_own_reason_and_stays_smb_elsewhere(tmp_path, settings):
+    # Size filter (2026-12-29): a missing count can't show the account is near the top of its segment.
     b = Builder().account("A-0101", employees="", owner="AE-2", active=6, history={91: 2})
-    b.account("A-0102", employees="60", owner="AE-2", active=6, history={91: 2})
+    b.account("A-0102", employees="300", owner="AE-2", active=6, history={91: 2})
     result = _growth(b, tmp_path, settings)
-    missing, counted = _row(result, "A-0101"), _row(result, "A-0102")
-    assert (missing["segment"], missing["share_of_employees"], missing["owner_segment_mismatch"]) == ("SMB", "", "")
-    assert counted["share_of_employees"] == "0.1000"  # 6 of 60
+    assert result.left_off == [
+        {"account_id": "A-0101", "owner_id": "AE-2", "segment": "SMB", "reason": "missing_employee_count"}
+    ]
+    assert _row(result, "A-0102")["share_of_employees"] == "0.0200"  # 6 of 300
+    metrics = ev.evaluate_v2(ev.load_v2_data(tmp_path / "in", settings), settings).metrics
+    m = next(m for m in metrics if m["account_id"] == "A-0101")
+    assert (m["size_status"], m["size_tier"]) == ("missing", "SMB")  # still SMB everywhere else
 
 
 def test_a_mismatched_account_stays_on_its_current_aes_list_and_is_marked(tmp_path, settings):
-    b = Builder().account("A-0101", employees="600", owner="AE-2", active=10, history={91: 4})  # MM, AE covers SMB
+    b = Builder().account("A-0101", employees="1500", owner="AE-2", active=10, history={91: 4})  # MM, AE covers SMB
     folder = b.write(tmp_path / "in")
     data = ev.load_v2_data(folder, settings)
     row = _row(growth.growth_list(data, settings), "A-0101")
@@ -295,6 +300,102 @@ def test_an_account_with_several_reasons_gets_one_row_naming_them_all(tmp_path, 
             "reason": "invalid_employee_count;no_clear_owner;only_one_snapshot",
         }
     ]
+
+
+# --- size filter (2026-12-29): only accounts near the top of their segment (a placeholder share) -------------
+
+
+@pytest.mark.parametrize(
+    ("employees", "owner", "segment", "listed"),
+    [
+        ("249", "AE-1", "SMB", False),  # SMB minimum: half of 499, rounded up = 250
+        ("250", "AE-1", "SMB", True),
+        ("1249", "AE-4", "MM", False),  # MM minimum: half of 2,499 = 1,250
+        ("1250", "AE-4", "MM", True),
+        ("4999", "AE-8", "Enterprise", False),  # Enterprise minimum: half of 9,999 = 5,000
+        ("5000", "AE-8", "Enterprise", True),
+        ("10000", "AE-10", "Strategic", True),  # Strategic has no max, so no minimum
+    ],
+)
+def test_just_under_and_exactly_at_each_minimum(tmp_path, settings, employees, owner, segment, listed):
+    result = _growth(Builder().account("A-0101", employees=employees, owner=owner, history={91: 4}), tmp_path, settings)
+    if listed:
+        assert [(r["account_id"], r["segment"]) for r in result.listed] == [("A-0101", segment)]
+        assert result.left_off == []
+    else:
+        assert result.listed == []
+        assert result.left_off == [
+            {"account_id": "A-0101", "owner_id": owner, "segment": segment, "reason": "below_segment_minimum_size"}
+        ]
+
+
+def test_the_minimum_follows_a_moved_cutoff(tmp_path, settings):
+    def move(v2):
+        _seg(v2, "SMB")["max"] = 999
+        _seg(v2, "MM")["min"] = 1000
+
+    b = Builder().account("A-0101", employees="400", history={91: 4})  # Acme's size
+    assert [r["account_id"] for r in _growth(b, tmp_path / "a", settings).listed] == ["A-0101"]
+    moved = _growth(b, tmp_path / "b", _config(move))  # SMB minimum is now 500
+    assert moved.listed == [] and [r["reason"] for r in moved.left_off] == ["below_segment_minimum_size"]
+
+
+def test_small_accounts_that_didnt_grow_are_counted_not_left_off(tmp_path, settings):
+    b = Builder().account("A-0101", employees="60", history={91: 10}).account("A-0102", employees="", history={91: 12})
+    result = _growth(b, tmp_path, settings)
+    assert (result.listed, result.left_off, result.not_grown) == ([], [], ["A-0101", "A-0102"])
+
+
+def test_the_size_minimum_is_applied_before_the_limit(tmp_path):
+    s = _limit(1)
+    b = (
+        Builder()
+        .account("A-0101", employees="100", history={91: 1})
+        .account("A-0102", employees="300", history={91: 9})
+    )
+    result = _growth(b, tmp_path, s)  # A-0101 gained more but is under the minimum, so A-0102 takes the one place
+    assert [r["account_id"] for r in result.listed] == ["A-0102"] and result.past_limit == []
+
+
+def test_a_mismatched_account_is_measured_against_its_own_segment(tmp_path, settings):
+    b = Builder().account("A-0101", employees="1200", owner="AE-1", history={91: 4})  # MM by size, AE-1 covers SMB
+    result = _growth(b, tmp_path, settings)
+    assert result.left_off == [
+        {"account_id": "A-0101", "owner_id": "AE-1", "segment": "MM", "reason": "below_segment_minimum_size"}
+    ]
+
+
+def test_the_size_filter_changes_no_alert_routing_or_review(tmp_path, settings):
+    def no_filter(v2):
+        for g in v2["segments"]:
+            g["growth_list"]["min_share_of_segment_max"] = None
+
+    data = tmp_path / "data"
+    assert main(["generate-v2-data", "--out", str(data), "--config", str(REPO_CONFIG)]) == 0
+    raw = copy.deepcopy(RAW)
+    no_filter(raw["v2"])
+    other = tmp_path / "cfg" / "config.yaml"
+    other.parent.mkdir()
+    other.write_text(yaml.safe_dump(raw, sort_keys=False))
+    requests = tmp_path / "req" / "requests.csv"
+    requests.parent.mkdir()
+    requests.write_text(
+        "request_id,received_date,email,company_name,stated_need\n"
+        "R1,2026-12-14,user0001@acme.example,,SCIM\nR2,2026-12-14,user0021@birch.example,,\n"
+        "R3,2026-12-14,user0028@elm.example,,Audit logs\nR4,2026-12-14,new@nowhere.example,,\n"
+    )
+    outputs = {}
+    for name, config in (("filter", REPO_CONFIG), ("none", other)):
+        ev_out, in_out, gr_out = (tmp_path / name / k for k in ("ev", "in", "gr"))
+        assert main(["evaluate-v2", "--data", str(data), "--out", str(ev_out), "--config", str(config)]) == 0
+        args = ["route-inbound-v2", "--data", str(data), "--requests", str(requests), "--as-of", "2026-12-15"]
+        assert main([*args, "--out", str(in_out), "--config", str(config)]) == 0
+        assert main(["growth-list-v2", "--data", str(data), "--out", str(gr_out), "--config", str(config)]) == 0
+        outputs[name] = {f"{d.name}/{f.name}": f.read_bytes() for d in (ev_out, in_out) for f in sorted(d.iterdir())}
+        outputs[name + "_listed"] = len(_read(gr_out, "growth_list.csv"))
+    assert outputs["filter"] == outputs["none"]  # every alert, routing, review, CRM and metrics file, byte for byte
+    # Only the list changes: 2 listed with the filter, 6 without (Fir's missing count is left off either way).
+    assert (outputs["filter_listed"], outputs["none_listed"]) == (2, 6)
 
 
 # --- growth alone never makes an alert -----------------------------------------------------------------
@@ -426,17 +527,16 @@ def test_fixture_rows_on_the_generated_data(fixture_run):
     assert (acme["owner_id"], acme["segment"], acme["rank"]) == ("AE-1", "SMB", "1")
     assert (acme["active_people_now"], acme["change"], acme["days_compared"]) == ("81", "30", "91")
     assert (acme["share_of_employees"], acme["adoption_alert"]) == ("0.2025", "yes")  # 81 of 400
-    birch, fir = listed["A-0002"], listed["A-0005"]
-    assert (birch["owner_id"], birch["segment"], birch["change"], birch["share_of_employees"]) == (
-        "AE-2",
-        "SMB",
-        "2",
-        "0.0833",
-    )
-    assert (fir["owner_id"], fir["segment"], fir["change"], fir["share_of_employees"]) == ("AE-3", "SMB", "1", "")
-    assert not {"A-0003", "A-0004", "A-0006"} & set(listed)  # Dunlin flat, Elm shrank, Gorse left off
+    # Size filter (2026-12-29): only Acme (400, SMB minimum 250) and Hazel (2,000, MM minimum 1,250) stay listed.
+    assert sorted(listed) == ["A-0001", "A-0007"]
+    below = "below_segment_minimum_size"
     assert _read(out, "left_off.csv") == [
-        {"account_id": "A-0006", "owner_id": "AE-2", "segment": "", "reason": "invalid_employee_count"}
+        {"account_id": "A-0002", "owner_id": "AE-2", "segment": "SMB", "reason": below},  # Birch, 60
+        {"account_id": "A-0005", "owner_id": "AE-3", "segment": "SMB", "reason": "missing_employee_count"},  # Fir
+        {"account_id": "A-0006", "owner_id": "AE-2", "segment": "", "reason": "invalid_employee_count"},  # Gorse
+        {"account_id": "A-1001", "owner_id": "AE-3", "segment": "SMB", "reason": below},  # 18
+        {"account_id": "A-1004", "owner_id": "AE-9", "segment": "Enterprise", "reason": below},  # 4,906 < 5,000
+        {"account_id": "A-1007", "owner_id": "AE-3", "segment": "SMB", "reason": below},  # 116
     ]
 
 
