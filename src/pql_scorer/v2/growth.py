@@ -10,8 +10,8 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   ``days_compared`` always says how far back that snapshot is.
 * **Listed:** only accounts that grew (change above 0), for the current Sales owner. Ranked by people
   gained, then by account_id, within one AE and one segment (each AE covers one segment), up to that
-  segment's ``growth_list.max_accounts`` (5). A missing employee count takes the default segment, with a
-  blank share of employees.
+  segment's ``growth_list.max_accounts`` (20, a placeholder; 5 until 2026-12-29). A missing employee
+  count takes the default segment, with a blank share of employees.
 * **Owner from another segment:** the account stays on its current AE's list, under its own segment, and
   ``owner_segment_mismatch`` says which segment the AE covers. Nothing is ever reassigned.
 * **Left off** (``left_off.csv``, one row per account naming every reason): an invalid employee count, no

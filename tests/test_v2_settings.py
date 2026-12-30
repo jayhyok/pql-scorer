@@ -81,7 +81,7 @@ def test_repo_config_holds_the_placeholders(settings):
         assert (r.label, r.share, r.floor, r.cap) == (g.label, Fraction(1, 5), 50, 1000)
         assert r.min_wow_growth == pytest.approx(0.20)
         assert r.stated_need_alerts == tuple(ALERT_NEEDS)
-        assert r.growth_list_max == 5  # growth list: at most 5 accounts per AE (placeholder)
+        assert r.growth_list_max == 20  # growth list: at most 20 accounts per AE (placeholder; was 5 until 2026-12-29)
     inv = settings.invalid_count_rules  # no segment: the cap, today's growth and every listed need
     assert (inv.label, inv.share, inv.floor, inv.cap) == (None, None, None, 1000)
     assert inv.min_wow_growth == pytest.approx(0.20)

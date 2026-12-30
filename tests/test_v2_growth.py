@@ -3,7 +3,8 @@
 Change = active people now (the evaluator's active contacts: active at least once in the 14-day window) minus
 active people in the newest snapshot at least ``growth_lookback_days`` (90, a placeholder) old, or the first
 snapshot when there is less history. Ranked by people gained, then account_id, per AE and segment, up to the
-segment's ``growth_list.max_accounts`` (5, a placeholder). Expected values are written out here by hand.
+segment's ``growth_list.max_accounts`` (20 in the repo config, a placeholder;
+tests of the cutoff set their own). Expected values are written out here by hand.
 """
 
 from __future__ import annotations
@@ -168,14 +169,20 @@ def test_active_people_now_is_the_evaluators_active_contacts(tmp_path, settings)
 GAINS = {"A-0101": 3, "A-0102": 5, "A-0103": 5, "A-0104": 1, "A-0105": 7, "A-0106": 2, "A-0107": 4}
 
 
+def _limit(n: int):
+    """The repo config with every segment's growth_list.max_accounts set to ``n``: tests of the cutoff set their
+    own limit, so they don't depend on the repo's placeholder (20)."""
+    return _config(lambda v2: [g.update(growth_list={"max_accounts": n}) for g in v2["segments"]])
+
+
 def _seven_growing(b: Builder) -> Builder:
     for aid, gain in GAINS.items():
         b.account(aid, active=10, history={91: 10 - gain})
     return b
 
 
-def test_an_ae_with_seven_growing_accounts_gets_five_ranked_by_gain_then_account(tmp_path, settings):
-    result = _growth(_seven_growing(Builder()), tmp_path, settings)
+def test_an_ae_with_seven_growing_accounts_gets_five_ranked_by_gain_then_account(tmp_path):
+    result = _growth(_seven_growing(Builder()), tmp_path, _limit(5))  # a limit of 5, set here
     assert [(r["owner_id"], r["segment"], r["rank"], r["account_id"], r["change"]) for r in result.listed] == [
         ("AE-1", "MM", "1", "A-0105", "7"),
         ("AE-1", "MM", "2", "A-0102", "5"),  # a tie on gain: account_id decides
@@ -192,8 +199,10 @@ def test_a_different_max_accounts_for_one_segment_by_config_only(tmp_path):
     for aid, gain in (("A-0201", 2), ("A-0202", 4), ("A-0203", 1)):  # SMB, AE-2
         b.account(aid, employees="60", owner="AE-2", active=6, history={91: 6 - gain})
     folder = b.write(tmp_path / "in")
-    default = load_v2_settings(REPO_CONFIG)
-    strict = _config(lambda v2: _seg(v2, "MM").update(growth_list={"max_accounts": 2}))
+    default = _limit(5)  # every segment at 5, set here
+    strict = _config(
+        lambda v2: [g.update(growth_list={"max_accounts": 2 if g["label"] == "MM" else 5}) for g in v2["segments"]]
+    )
     before = growth.growth_list(ev.load_v2_data(folder, default), default)
     after = growth.growth_list(ev.load_v2_data(folder, strict), strict)
     assert [r["account_id"] for r in after.listed if r["segment"] == "MM"] == ["A-0105", "A-0102"]
@@ -439,7 +448,7 @@ def test_every_listed_account_grew_and_is_ranked_within_its_ae_and_segment(fixtu
         lists.setdefault((r["owner_id"], r["segment"]), []).append(r)
     for key, group in lists.items():
         assert [r["rank"] for r in group] == [str(i) for i in range(1, len(group) + 1)], key
-        assert len(group) <= 5
+        assert len(group) <= 20  # the repo config's placeholder limit
         order = [(-int(r["change"]), r["account_id"]) for r in group]
         assert order == sorted(order), key
         assert all(AE_SEGMENT[r["owner_id"]] == r["segment"] or r["owner_segment_mismatch"] for r in group)

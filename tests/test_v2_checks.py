@@ -303,13 +303,19 @@ BREAKS = {
         ),
         {6: ["A-0007", "growth"]},
     ),
-    "over_the_limit": (  # AE-4 has 2 SMB rows; 4 more makes 6, over the limit of 5
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: (
-                rows
-                + [{**_first(rows, owner_id="AE-4"), "account_id": f"A-90{i}", "rank": str(3 + i)} for i in range(4)]
-            ),
+    "over_the_limit": (  # AE-4 has 2 SMB rows; 4 more makes 6, over a limit of 5 set in this test's own config
+        lambda p: (
+            _limit_config(p, 5)
+            or _edit(
+                p["growth"] / "growth_list.csv",
+                lambda rows: (
+                    rows
+                    + [
+                        {**_first(rows, owner_id="AE-4"), "account_id": f"A-90{i}", "rank": str(3 + i)}
+                        for i in range(4)
+                    ]
+                ),
+            )
         ),
         {7: ["AE-4", "SMB", "6", "5"]},
     ),
@@ -440,6 +446,15 @@ def test_a_missing_config_key_fails_closed(tmp_path, run, capsys):
     config.write_text(yaml.safe_dump(raw))
     code, out = _check(dict(run, config=config), capsys)
     assert code == 1 and "growth_list" in out, out
+
+
+def _limit_config(paths: dict[str, Path], n: int) -> None:
+    """Point the checks at a copy of config.yaml with every segment's growth_list.max_accounts set to ``n``."""
+    raw = yaml.safe_load(REPO_CONFIG.read_text())
+    for g in raw["v2"]["segments"]:
+        g["growth_list"]["max_accounts"] = n
+    paths["config"] = paths["growth"].parent / "limit-config.yaml"
+    paths["config"].write_text(yaml.safe_dump(raw, sort_keys=False))
 
 
 def _drop_column(path: Path, column: str) -> None:

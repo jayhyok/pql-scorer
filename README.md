@@ -10,6 +10,44 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .   # lint, as CI does
 ```
 
+## Product signals v2: segments, two alerts, one owner
+
+```bash
+./demo_v2.sh                 # the whole flow on synthetic data, about two minutes
+DEMO_PAUSE=3 ./demo_v2.sh    # same, with a pause before each step
+```
+
+v2 is a simpler design, built after feedback on v1. It answers one question for each account: does a rep need to act now, and which rep?
+
+This is a prototype on synthetic data. It has no live CRM, enrichment or email. Every threshold, segment cutoff and AE assignment is a placeholder, not Wispr policy.
+
+| What happens | Where it goes |
+|---|---|
+| **Stated need** (the clearest signal): a known contact asks for something on the need list, such as SCIM or audit logs | Alert to the account's Sales owner, listing every need with its date |
+| **Adoption:** daily users reach 20% of employees (never below 50 people, never above 1,000) | Alert to the account's Sales owner |
+| **Growth:** more active people than about 90 days ago, or since the first snapshot for newer accounts | Weekly list for each AE, up to 20 accounts. Never an alert |
+| **Unclear:** an unknown sender, a request whose only need is "Other" or isn't on the list, or an invalid employee count | A review file for a person |
+
+A "daily user" is someone active on 10 or more different dates in a 14-day window. The window ends on a fixed date, 2026-12-15, so every run gives the same result.
+
+Two cases need care. An account with an invalid employee count can still send an alert while a person checks its size. The case goes to review instead of a rep if the account has no single current owner. The same happens if two contact records share an email: for adoption, any two on the account; for a stated need, the sender's own.
+
+**What changed from v1**
+- **Segments own the rules.** SMB, MM, Enterprise and Strategic each have their own block in `config.yaml`. All four start with the same values. You can change a rule, move a size cutoff, add a segment or merge two without touching the Python.
+- **One Sales owner per account.** Each AE covers one segment. If an account's size puts it in another segment, the alert still goes to its current AE, and RevOps gets a review item. Nothing is reassigned automatically.
+- **Simpler data.** Accounts and contacts link by a stable `account_id`. Team is a field on the contact, and there is no department object. An email domain is a clue for a reviewer, never proof of a match.
+- **Fewer alerts.** Growth alone doesn't interrupt a rep.
+
+**How it's checked.** The demo ends with 9 quality checks on the output files, such as "every alert has one current Sales owner" and "no alert comes from an unknown sender". They work out segments, thresholds and owners again without using the rule code. They still read the daily-user counts from the rule code's output, so they would miss a mistake in that count.
+
+**Known limits**
+- **It keeps no history between runs.** Each new run can alert again on the same request or the same adoption. The next step is a record of alerts already sent.
+- **It assumes complete usage data.** A missing day counts as no activity, which is not safe for a real export.
+- **The thresholds are untested.** They need to be checked against accounts that actually upgraded.
+- **Segments don't have different rules yet.** Job titles by segment are the likely first difference.
+
+`PLAN.md` has the full rules, the decisions behind them and the open questions.
+
 ## Product signals v1: four alerts (`pql-scorer alerts`)
 
 ```bash

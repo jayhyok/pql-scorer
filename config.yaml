@@ -118,7 +118,8 @@ v2:
   #             250 to 5,000, 1,000 above that)
   #   growth: words up min_wow_growth week over week, from a nonzero baseline, is a signal (never an alert)
   #   stated_need_alerts: listed needs (from stated_need_list, never Other) that make a stated_need alert
-  #   growth_list: max_accounts on each AE's weekly growth list for this segment (2026-12-29; never an alert)
+  #   growth_list: max_accounts on each AE's weekly growth list for this segment (2026-12-29; never an alert).
+  #               20 since 2026-12-29 (was 5): a placeholder that fits a full-size CRM better
   # Segments run upward from 1 with no gap or overlap; the last has max: null. Labels are unique.
   segments:
     - label: SMB
@@ -127,28 +128,28 @@ v2:
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
-      growth_list: {max_accounts: 5}
+      growth_list: {max_accounts: 20}
     - label: MM
       min: 250
       max: 999
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
-      growth_list: {max_accounts: 5}
+      growth_list: {max_accounts: 20}
     - label: Enterprise
       min: 1000
       max: 9999
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
-      growth_list: {max_accounts: 5}
+      growth_list: {max_accounts: 20}
     - label: Strategic
       min: 10000
       max: null
       adoption: {share: 0.20, floor: 50, cap: 1000}
       growth: {min_wow_growth: 0.20}
       stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
-      growth_list: {max_accounts: 5}
+      growth_list: {max_accounts: 20}
   missing_employee_segment: SMB      # placeholder default for a blank employee count: it takes all of this
                                      # segment's rules (size_status stays "missing", penetration blank)
   # An invalid count (0, -20, "1,200", words) has no segment. Its own small rule block keeps today's behavior:
