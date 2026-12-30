@@ -1,0 +1,615 @@
+"""Synthetic accounts, contacts and fixtures for product signals v2 (Day 3).
+
+Everything here is made up. Company domains use the reserved ``.example`` TLD, and the one
+personal-email contact has an obviously fake name. The "Salesforce" file is a local mock CSV:
+nothing here talks to a CRM, an enrichment service or email.
+
+**The v2 schema is deliberately simpler than v1's alert data:**
+
+* ``account_id`` (``A-0001``) is the stable key. It never depends on a name or a domain.
+* ``contacts.account_id`` is a foreign key set from what the fixture *knows* (the contact belongs
+  to that account), never inferred from the email. It is blank for inbound contacts nobody has
+  associated yet: a personal email, or a domain claimed by two accounts. Those go to human review.
+* Domains and aliases live in ``account_domains.csv`` and are only *clues* for matching a
+  blank-account contact. A shared domain or a personal domain is not a match.
+* ``team`` is a plain text field on each contact. There is no department object.
+* Ownership is a dated list of assignments: one Sales owner at a time (reassignment is a new row,
+  never an automatic swap at contract signature), plus an optional CS owner who supports product value.
+
+**Two kinds of accounts:**
+
+* *Fixtures* (``A-0001`` to ``A-0006``) are built by hand with no randomness, so they are identical
+  for every seed. All their dates are relative to ``as_of``. Each demonstrates one expected Day 4/5
+  outcome, written to ``_expected.csv``. Those outcomes are expectations written before the engines,
+  never results: the evaluator's tests compare them with what the engine actually produces.
+* *Filler* (``A-1001`` up) is seeded random data, built so it can never cross a threshold.
+* *Hazel* (``A-0007``, added 2026-12-29) is one more hand-built account: Enterprise, AE-8, live for 42
+  days and growing, for the weekly growth list. Its rows come after every other row, so no existing row
+  or ID moves; its contact IDs follow the filler's.
+
+``account_snapshots.csv`` (2026-12-29) has each account's active people once a week, ending on as_of and
+going back 91 days (Hazel: 42). The as-of value is the evaluator's active contacts; older values follow a
+fixed made-up pattern (no random draws): see ``SNAPSHOT_CHANGE``.
+
+Before writing, the generator checks the settings are ones the fixtures support, then measures the
+rows it built and confirms every expectation holds. If not, it writes nothing rather than emit a
+false expectation. It never writes over an existing file (see ``generate``).
+
+The scorer must never read ``_expected.csv``; it is for tests and for checking by eye.
+"""
+
+from __future__ import annotations
+
+import csv
+import random
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+
+from pql_scorer.v2.settings import HOT_SHARE, V2Settings, hot_threshold, segment_for
+
+DEFAULT_SEED = 11
+EXPECTED_STATUS = "expected (written before the Day 4/5 engines); not a result: tests/test_v2_evaluate.py compares it"
+
+ACCOUNTS_COLUMNS = ["account_id", "account_name", "employee_count"]  # employee_count is raw text
+ACCOUNT_DOMAINS_COLUMNS = ["account_id", "domain", "kind"]  # kind: primary or alias; both only clues
+CONTACTS_COLUMNS = ["contact_id", "account_id", "email", "team", "title", "signup_date"]  # account_id may be blank
+USAGE_COLUMNS = ["contact_id", "date", "words_dictated"]
+OWNERS_COLUMNS = ["owner_id", "role", "segment"]  # role: sales or cs; a Sales owner covers one segment
+ASSIGNMENTS_COLUMNS = ["account_id", "owner_id", "role", "start_date", "end_date", "note"]  # end blank = current
+CRM_COLUMNS = ["account_id", "size_tier", "last_signal", "last_signal_date", "signed_date"]
+SNAPSHOTS_COLUMNS = ["account_id", "snapshot_date", "active_people"]  # weekly; as-of = evaluator's active contacts
+EXPECTED_COLUMNS = [
+    "scenario",
+    "subject",
+    "expected_match",
+    "expected_route",
+    "expected_owner",
+    "expected_alerts",
+    "expected_crm_update",
+    "expected_reason",
+    "status",
+]
+FILES = {
+    "accounts.csv": ACCOUNTS_COLUMNS,
+    "account_domains.csv": ACCOUNT_DOMAINS_COLUMNS,
+    "contacts.csv": CONTACTS_COLUMNS,
+    "usage.csv": USAGE_COLUMNS,
+    "owners.csv": OWNERS_COLUMNS,
+    "owner_assignments.csv": ASSIGNMENTS_COLUMNS,
+    "mock_salesforce_accounts.csv": CRM_COLUMNS,
+    "account_snapshots.csv": SNAPSHOTS_COLUMNS,
+    "_expected.csv": EXPECTED_COLUMNS,
+}
+
+# Synthetic owners. The AE split across segments is made up (2026-12-29), not a real territory plan: each
+# AE covers exactly one segment, and a segment can have several AEs. These labels are data, matched against
+# the config's segment labels by the engines; an owner whose label the config doesn't have is a mismatch.
+OWNERS = (
+    ("AE-1", "sales", "MM"),
+    ("AE-2", "sales", "SMB"),
+    ("AE-3", "sales", "SMB"),
+    ("AE-4", "sales", "SMB"),
+    ("AE-5", "sales", "MM"),
+    ("AE-6", "sales", "MM"),
+    ("AE-7", "sales", "Enterprise"),
+    ("AE-8", "sales", "Enterprise"),
+    ("AE-9", "sales", "Enterprise"),
+    ("AE-10", "sales", "Strategic"),
+    ("AE-11", "sales", "Strategic"),
+    ("CSM-1", "cs", ""),
+)
+SALES_OWNERS = tuple(o for o, role, _ in OWNERS if role == "sales")
+FILLER_OWNER_DRAW = 3  # filler draws one number below this for its AE, as it did when there were three AEs,
+# so every other random draw (sizes, contacts, usage) is unchanged by the AE split
+
+# The fixture numbers come from the Day 3 brief, adjusted on 2026-12-28 for the placeholder hot rule.
+ACME_EMPLOYEES = "400"  # MM: from 100 employees the hot rule is a share (20% -> 80 daily users)
+ACME_EVERY_DAY_ENGINEERING = 14  # the original Day 3 core: 14 engineering users active every day...
+ACME_OTHER_TEAM_USERS = 4  # ...plus 4 daily users on sales, one engineering user on exactly the daily boundary
+ACME_BASE_DAILY = ACME_EVERY_DAY_ENGINEERING + 1 + ACME_OTHER_TEAM_USERS  # 19; more are added up to the threshold
+BIRCH_EMPLOYEES = "60"
+BIRCH_USERS = 5
+BIRCH_PRIOR_WORDS = 10_000  # words in the earlier 7-day interval
+BIRCH_LAST_WORDS = 12_000  # words in the trailing 7-day interval: up 20%
+SHARED_DOMAIN = "northwind.example"  # claimed as an alias by two accounts
+PERSONAL_EMAIL = "synthetic.user.0001@gmail.com"
+
+FILLER_ACCOUNTS = 8
+HAZEL_ID = "A-0007"
+HAZEL_EMPLOYEES = "2000"  # Enterprise
+HAZEL_OWNER = "AE-8"  # an Enterprise AE
+HAZEL_DAYS_LIVE = 42  # contacts signed up, the AE assignment started and snapshots begin this long ago
+HAZEL_USERS = 6  # active every day with the same words: not hot (under any supported floor), no signal
+
+# Snapshots (synthetic, made up): weekly for 91 days. Each account's change over that span, ending on the
+# evaluator's active contacts; filler cycles through grew, flat and shrank. Not real history.
+SNAPSHOT_EVERY_DAYS = 7
+SNAPSHOT_HISTORY_DAYS = 91
+SNAPSHOT_CHANGE = {"A-0001": 30, "A-0002": 2, "A-0003": 0, "A-0004": -2, "A-0005": 1, "A-0006": 1, HAZEL_ID: 4}
+FILLER_SNAPSHOT_CHANGE = (1, 0, -1)
+FILLER_FIRST = ("Alder", "Beacon", "Bramble", "Cinder", "Copper", "Granite", "Harbor", "Lantern", "Quarry", "Willow")
+FILLER_SECOND = ("Labs", "Group", "Partners", "Studios", "Works", "Advisors")
+FILLER_TEAMS = ("engineering", "sales", "marketing", "finance", "operations", "support")
+FILLER_MAX_CONTACTS = 6  # fewer than any supported hot threshold at any size, so filler is never hot
+FILLER_MAX_GROWTH = 0.10  # last interval at most 10% up, below any supported signal threshold
+
+# Fixture dates, as days before as_of, so the fixtures hold for any supported as_of.
+SIGNUP_DAYS_BEFORE_HISTORY = 200  # fixture contacts signed up this long before the usage history starts
+EARLIEST_DAYS_BEFORE = 700  # the oldest fixture date (Dunlin's owner start) is less than this before as_of
+
+TITLES = {
+    "engineering": "Software Engineer",
+    "sales": "Account Executive",
+    "marketing": "Marketing Manager",
+    "finance": "Financial Analyst",
+    "operations": "Operations Manager",
+    "support": "Support Specialist",
+    "legal": "Associate",
+    "design": "Designer",
+}
+
+
+class OutputCollisionError(FileExistsError):
+    """The output folder already holds files this run would write."""
+
+
+class OutputWriteError(OSError):
+    """Writing failed partway; the message lists the files this run created."""
+
+
+class UnsupportedSettingsError(ValueError):
+    """The fixtures can't honestly show their expected outcomes under these settings."""
+
+
+@dataclass
+class _Out:
+    as_of: date
+    history_days: int
+    rows: dict[str, list[list]] = field(default_factory=lambda: {name: [] for name in FILES})
+    next_contact: int = 1
+
+    def day(self, days_before: int) -> str:
+        return (self.as_of - timedelta(days=days_before)).isoformat()
+
+    def account(self, account_id: str, name: str, employees: str, domains: list[str], signed: int | None = None):
+        self.rows["accounts.csv"].append([account_id, name, employees])
+        for i, d in enumerate(domains):
+            self.rows["account_domains.csv"].append([account_id, d, "primary" if i == 0 else "alias"])
+        signed_date = "" if signed is None else self.day(signed)
+        self.rows["mock_salesforce_accounts.csv"].append([account_id, "", "", "", signed_date])
+
+    def assign(self, account_id: str, owner: str, role: str, start: int, end: int | None = None, note: str = ""):
+        """Assign an owner from ``start`` to ``end`` days before as_of (``end`` None: still current)."""
+        end_date = "" if end is None else self.day(end)
+        self.rows["owner_assignments.csv"].append([account_id, owner, role, self.day(start), end_date, note])
+
+    def contact(self, account_id: str, email_domain: str, team: str, signup: int = 0, email: str = "") -> str:
+        """Add a contact. ``account_id`` is the known owner account, or "" for an unassociated inbound contact."""
+        cid = f"C-{self.next_contact:04d}"
+        self.next_contact += 1
+        email = email or f"user{cid[2:]}@{email_domain}"
+        signup_days = signup or self.history_days + SIGNUP_DAYS_BEFORE_HISTORY
+        self.rows["contacts.csv"].append([cid, account_id, email, team, TITLES.get(team, ""), self.day(signup_days)])
+        return cid
+
+    def usage(self, cid: str, offsets: list[int], words: int | list[int]) -> None:
+        """One usage row per offset (days before as_of); ``words`` is one number or one per offset."""
+        per_day = words if isinstance(words, list) else [words] * len(offsets)
+        for offset, w in zip(offsets, per_day, strict=True):
+            self.rows["usage.csv"].append([cid, self.day(offset), w])
+
+    def expect(self, *values: str) -> None:
+        self.rows["_expected.csv"].append([*values, EXPECTED_STATUS])
+
+
+@dataclass(frozen=True)
+class Summary:
+    out_dir: Path
+    accounts: int
+    contacts: int
+    usage_rows: int
+
+
+def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED) -> Summary:
+    """Write the v2 inputs to ``out_dir``. The same seed and settings always give identical files.
+
+    Nothing is written if the settings are unsupported, or if ``out_dir`` already has any file this
+    run would write (even an earlier v2 output): existing files, such as v1's ``data/alerts``, are
+    never opened for writing. Use a new folder for each run.
+    """
+    check_supported(settings)
+    out = _Out(settings.as_of, settings.history_days)
+    out.rows["owners.csv"] = [list(o) for o in OWNERS]
+    _fixtures(out, settings)
+    _filler(out, random.Random(seed), settings)  # the only random part; fixtures above never see the seed
+    _hazel(out, settings)  # after the filler, so no existing row or ID moves
+    _verify_expectations(out, settings)
+    _snapshots(out, settings)
+    out.rows["usage.csv"].sort(key=lambda r: (r[1], r[0]))
+
+    path = Path(out_dir)
+    _check_output(path)
+    path.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+    for name, columns in FILES.items():
+        target = path / name
+        try:
+            # "x" = exclusive create: fails, without truncating anything, if the name exists by now
+            # (a file, folder or link) even if it appeared after the check above.
+            with _open_new(target) as f:
+                created.append(target)
+                writer = csv.writer(f, lineterminator="\n")
+                writer.writerow(columns)
+                writer.writerows(out.rows[name])
+        except FileExistsError as exc:
+            raise OutputCollisionError(_stopped(path, f"{name} appeared while writing", created)) from exc
+        except OSError as exc:
+            raise OutputWriteError(_stopped(path, f"can't write {name}: {exc.strerror or exc}", created)) from exc
+    return Summary(
+        path,
+        accounts=len(out.rows["accounts.csv"]),
+        contacts=len(out.rows["contacts.csv"]),
+        usage_rows=len(out.rows["usage.csv"]),
+    )
+
+
+def check_supported(s: V2Settings) -> None:
+    """Reject settings the hand-built fixtures can't honestly demonstrate."""
+    problems = []
+    acme_need = acme_daily_users(s)
+    if acme_need < ACME_BASE_DAILY:
+        problems.append(
+            f"Acme needs only {acme_need} daily users: its fixture already has {ACME_BASE_DAILY}, so it can't sit "
+            "exactly on the threshold"
+        )
+    lowest = _lowest_hot_threshold(s)
+    if lowest <= max(FILLER_MAX_CONTACTS, HAZEL_USERS):
+        problems.append(
+            f"a hot threshold of {lowest} daily users (at or under {FILLER_MAX_CONTACTS}): other fixture and filler "
+            "accounts could be hot too"
+        )
+    growth = (BIRCH_LAST_WORDS - BIRCH_PRIOR_WORDS) / BIRCH_PRIOR_WORDS
+    birch_growth = segment_for(BIRCH_EMPLOYEES, s)[1].min_wow_growth
+    if birch_growth > growth:
+        problems.append(f"Birch's segment signal threshold is above {growth:.0%}: Birch's rise wouldn't be a signal")
+    loosest = min(r.min_wow_growth for r in _all_rules(s))
+    if loosest <= FILLER_MAX_GROWTH:
+        problems.append(
+            f"a signal threshold of {FILLER_MAX_GROWTH:.0%} or less in some segment: filler growth could look like "
+            "a signal"
+        )
+    last_half = (s.daily_active_min_days + 1) // 2
+    if (
+        last_half > s.wow_interval_days
+        or s.wow_interval_days + s.daily_active_min_days - last_half > s.active_window_days
+    ):
+        problems.append(
+            f"daily_active_min_days {s.daily_active_min_days} can't be split across two {s.wow_interval_days}-day "
+            f"intervals inside the {s.active_window_days}-day window (Acme's boundary users need that)"
+        )
+    if s.history_days > HAZEL_DAYS_LIVE:
+        problems.append(f"{s.history_days} days of usage history: Hazel has been live for only {HAZEL_DAYS_LIVE}")
+    if s.daily_active_min_days < 2:
+        problems.append("daily_active_min_days below 2: Acme's one-day-short user would have no usage at all")
+    if (s.as_of - date.min).days < s.history_days + SIGNUP_DAYS_BEFORE_HISTORY + EARLIEST_DAYS_BEFORE:
+        problems.append(f"as_of {s.as_of} is too early for the fixture dates")
+    if problems:
+        raise UnsupportedSettingsError(
+            "These v2 settings aren't supported by the Day 3 fixtures (nothing written):\n"
+            + "\n".join(f"  - {p}" for p in problems)
+        )
+
+
+def acme_daily_users(s: V2Settings) -> int:
+    """Daily users Acme gets: exactly its hot threshold under these settings (80 = 20% of 400)."""
+    return hot_threshold(*segment_for(ACME_EMPLOYEES, s)).min_daily
+
+
+def _all_rules(s: V2Settings):
+    return [g.rules for g in s.segments] + [s.invalid_count_rules]
+
+
+def _lowest_hot_threshold(s: V2Settings) -> int:
+    """The smallest hot threshold any account could have: no threshold is below its segment's floor or (for
+    an invalid count) the invalid-count cap; a segment's cap is never below its floor."""
+    return min(r.floor if r.floor is not None else r.cap for r in _all_rules(s))
+
+
+def _ae_for(segment: str, pick: int) -> str:
+    """One of the AEs who cover ``segment`` (``pick`` chooses which); any AE if none covers it."""
+    covering = [o for o, role, seg in OWNERS if role == "sales" and seg == segment] or list(SALES_OWNERS)
+    return covering[pick % len(covering)]
+
+
+def _check_output(path: Path) -> None:
+    """Refuse any collision. Only looks at folder entries; never opens or changes an existing file."""
+    if path.exists() and not path.is_dir():
+        raise OutputCollisionError(f"{path} exists and is not a folder; nothing written.")
+    present = [name for name in FILES if (path / name).exists() or (path / name).is_symlink()]
+    if present:
+        raise OutputCollisionError(
+            f"{path} already has {', '.join(present)}; nothing written. "
+            "v2 never replaces existing files: choose a new folder, or move the old one aside yourself."
+        )
+
+
+def _open_new(path: Path):
+    return path.open("x", newline="")
+
+
+def _stopped(path: Path, why: str, created: list[Path]) -> str:
+    """Explain a partial write. Nothing is deleted: removing by name could remove someone else's file."""
+    if not created:
+        return f"{path}: {why}; nothing written."
+    names = ", ".join(p.name for p in created)
+    return (
+        f"{path}: {why}. This run had already created {names} (the last may be incomplete). "
+        "No other file was changed and nothing was deleted: remove those files yourself before rerunning."
+    )
+
+
+def _spread_days(n: int, s: V2Settings) -> list[int]:
+    """``n`` distinct active days inside the active window, split as evenly as possible across the two
+    week-over-week intervals so they don't look like growth. Offsets count back from as_of.
+    ``check_supported`` guarantees they fit."""
+    last = (n + 1) // 2
+    return list(range(last)) + list(range(s.wow_interval_days, s.wow_interval_days + n - last))
+
+
+def _spread_words(total: int, rows: int) -> list[int]:
+    """Whole-number words per row that add up to exactly ``total``."""
+    base, extra = divmod(total, rows)
+    return [base + (1 if i < extra else 0) for i in range(rows)]
+
+
+def _band(employees: str, s: V2Settings) -> str:
+    return segment_for(employees, s)[0].band or ""
+
+
+def _fixtures(out: _Out, s: V2Settings) -> None:
+    every_day = list(range(out.history_days))
+    window = s.active_window_days
+    as_of = s.as_of.isoformat()
+
+    # A-0001 Acme: 400 employees (MM); exactly its hot threshold in daily users (80 = 20% of 400 under the
+    # repo's placeholder rule) -> one adoption alert to AE-1. The core 20 contacts come first, so their IDs
+    # (C-0001 to C-0020) stay stable; the rest are added after the other fixtures (see the end).
+    acme_need = acme_daily_users(s)
+    out.account("A-0001", "Acme", ACME_EMPLOYEES, ["acme.example"])
+    out.assign("A-0001", "AE-1", "sales", start=280)
+    for _ in range(ACME_EVERY_DAY_ENGINEERING):  # 14 users active every day
+        out.usage(out.contact("A-0001", "acme.example", "engineering"), every_day, 1500)
+    # One is a daily user by the smallest margin; the next misses by one day (active, but not daily).
+    out.usage(out.contact("A-0001", "acme.example", "engineering"), _spread_days(s.daily_active_min_days, s), 1500)
+    out.usage(out.contact("A-0001", "acme.example", "engineering"), _spread_days(s.daily_active_min_days - 1, s), 1500)
+    for _ in range(ACME_OTHER_TEAM_USERS):  # daily users on another team: teams no longer matter for hot
+        out.usage(out.contact("A-0001", "acme.example", "sales"), every_day, 800)
+    out.expect(
+        "acme_adoption",
+        "A-0001",
+        "known: contacts carry account_id A-0001",
+        "sales_owner",
+        "AE-1",
+        "adoption (exactly one)",
+        f"size_tier={_band(ACME_EMPLOYEES, s)}; last_signal and date not specified by the brief",
+        f"{acme_need} distinct daily users: {_acme_basis(acme_need, s)} "
+        f"(each active on {s.daily_active_min_days}+ distinct dates in the {window} days to {as_of})",
+    )
+
+    # A-0002 Birch: 60 employees; words up exactly 20% week over week from a nonzero baseline -> CRM update, no alert.
+    # The Sales owner was reassigned by a person before signature; signature changes no owner; CS supports.
+    out.account("A-0002", "Birch", BIRCH_EMPLOYEES, ["birch.example"], signed=43)
+    out.assign("A-0002", "AE-3", "sales", start=340, end=76, note="reassigned by a person (placeholder reason)")
+    out.assign("A-0002", "AE-2", "sales", start=75)
+    out.assign("A-0002", "CSM-1", "cs", start=36, note="supports product value; not the commercial owner")
+    birch = [out.contact("A-0002", "birch.example", "operations") for _ in range(BIRCH_USERS)]
+    interval = s.wow_interval_days
+    last_offsets = list(range(interval))
+    prior_offsets = list(range(interval, out.history_days))  # the earlier interval, plus any older history
+    last_words = _spread_words(BIRCH_LAST_WORDS, BIRCH_USERS * interval)
+    prior_words = _spread_words(BIRCH_PRIOR_WORDS, BIRCH_USERS * interval)
+    for i, cid in enumerate(birch):
+        out.usage(cid, last_offsets, last_words[i * interval : (i + 1) * interval])
+        older = prior_words[i * interval : (i + 1) * interval]
+        out.usage(cid, prior_offsets, (older * (len(prior_offsets) // interval + 1))[: len(prior_offsets)])
+    growth = (BIRCH_LAST_WORDS - BIRCH_PRIOR_WORDS) / BIRCH_PRIOR_WORDS
+    out.expect(
+        "birch_wow_signal",
+        "A-0002",
+        "known: contacts carry account_id A-0002",
+        "crm_update_only",
+        "",
+        "none",
+        f"size_tier={_band('60', s)}; last_signal=words dictated up {growth:.0%} week over week; "
+        f"last_signal_date={as_of}",
+        f"words dictated {BIRCH_PRIOR_WORDS:,} -> {BIRCH_LAST_WORDS:,} over two trailing {interval}-day intervals; "
+        "a signal, below every alert threshold",
+    )
+
+    # A-0003 Dunlin and A-0004 Elm both list northwind.example as an alias. Their own contacts are known;
+    # the inbound northwind.example contacts are not associated with either (blank account_id).
+    out.account("A-0003", "Dunlin Holdings", "1200", ["dunlin.example", SHARED_DOMAIN], signed=560)
+    out.assign("A-0003", "AE-7", "sales", start=650)  # Enterprise AE (AE-2 until the AE split, 2026-12-29)
+    out.assign("A-0003", "CSM-1", "cs", start=530, note="supports product value; not the commercial owner")
+    out.account("A-0004", "Elm Partners", "3000", ["elm.example", SHARED_DOMAIN])
+    out.assign("A-0004", "AE-8", "sales", start=310)  # Enterprise AE (AE-1 until the AE split, 2026-12-29)
+    for account_id, domain, team in (("A-0003", "dunlin.example", "legal"), ("A-0004", "elm.example", "finance")):
+        for _ in range(2):
+            out.usage(out.contact(account_id, domain, team), every_day, 600)
+    for _ in range(3):
+        out.usage(out.contact("", SHARED_DOMAIN, "finance"), every_day, 700)
+    out.expect(
+        "shared_domain",
+        SHARED_DOMAIN,
+        "uncertain: blank account_id; northwind.example matches A-0003 and A-0004",
+        "human_review",
+        "",
+        "none routed to an owner",
+        "none",
+        "domain is a clue claimed by two accounts; a person decides the match",
+    )
+
+    # A personal-email inbound contact: blank account_id and no account match at all.
+    out.usage(out.contact("", "", "", email=PERSONAL_EMAIL), every_day, 900)
+    out.expect(
+        "personal_domain",
+        "gmail.com",
+        "uncertain: blank account_id; personal email domain",
+        "human_review",
+        "",
+        "none routed to an owner",
+        "none",
+        "personal domains never identify a company; a person decides",
+    )
+
+    # A-0005 Fir (size missing): takes the configured default segment, no review.
+    # A-0006 Gorse (size invalid): no segment is guessed; data review.
+    out.account("A-0005", "Fir Studio", "", ["fir.example"])
+    out.assign("A-0005", "AE-3", "sales", start=250)
+    out.account("A-0006", "Gorse Labs", "-20", ["gorse.example"])
+    out.assign("A-0006", "AE-2", "sales", start=250)
+    for account_id, domain in (("A-0005", "fir.example"), ("A-0006", "gorse.example")):
+        for _ in range(2):
+            out.usage(out.contact(account_id, domain, "design"), every_day, 500)
+    out.expect(
+        "size_missing",
+        "A-0005",
+        "known: contacts carry account_id A-0005",
+        "no_review",
+        "",
+        "none",
+        f"size_tier={s.missing_employee_segment}; size_status stays missing; penetration blank",
+        f"employee_count is blank; the configured default segment {s.missing_employee_segment} "
+        "(placeholder) applies, with no review",
+    )
+    out.expect(
+        "size_invalid",
+        "A-0006",
+        "known: contacts carry account_id A-0006",
+        "data_review",
+        "",
+        "none",
+        "size_tier left blank; flagged for data review",
+        "employee_count -20 is not a valid size; no segment guessed",
+    )
+
+    # Acme's remaining daily users, up to exactly its threshold (61 more under the repo config), all on
+    # engineering and active every day. Added last so the other fixtures' contact IDs don't move.
+    for _ in range(acme_need - ACME_BASE_DAILY):
+        out.usage(out.contact("A-0001", "acme.example", "engineering"), every_day, 1500)
+
+
+def _acme_basis(need: int, s: V2Settings) -> str:
+    size, rules = segment_for(ACME_EMPLOYEES, s)
+    rule = hot_threshold(size, rules)
+    if rule.rule == HOT_SHARE:
+        return (
+            f"{need / size.employees:.1%} of {size.employees} employees "
+            f"({size.band} threshold {float(rule.share * 100):g}%)"
+        )
+    return f"{need} or more, the {size.band} {'floor' if need == rules.floor else 'cap'}"
+
+
+def _filler(out: _Out, rng: random.Random, s: V2Settings) -> None:
+    """Quiet accounts: at most 6 contacts each and words at most 10% up, so nothing fires."""
+    names = [(a, b) for a in FILLER_FIRST for b in FILLER_SECOND]
+    rng.shuffle(names)
+    interval = s.wow_interval_days
+    for i, (first, second) in enumerate(names[:FILLER_ACCOUNTS]):
+        account_id = f"A-{1001 + i}"
+        domain = f"{first}-{second}".lower() + ".example"
+        band = rng.choice(s.employee_bands)
+        high = band.max_employees if band.max_employees is not None else band.min_employees * 8
+        out.account(account_id, f"{first} {second}", str(rng.randint(band.min_employees, high)), [domain])
+        out.assign(account_id, _ae_for(band.label, rng.randrange(FILLER_OWNER_DRAW)), "sales", start=345)
+        growth = rng.uniform(0.85, 1 + FILLER_MAX_GROWTH)
+        for _ in range(rng.randint(1, FILLER_MAX_CONTACTS)):
+            signup = out.history_days + rng.randint(60, 400)
+            cid = out.contact(account_id, domain, rng.choice(FILLER_TEAMS), signup=signup)
+            weekdays = set(rng.sample(range(interval), rng.randint(1, interval)))  # same pattern every interval
+            baseline = rng.randint(200, 2500)
+            offsets = [o for o in range(out.history_days) if o % interval in weekdays]
+            out.usage(cid, offsets, [int(baseline * growth) if o < interval else baseline for o in offsets])
+
+
+def _hazel(out: _Out, s: V2Settings) -> None:
+    """A-0007 Hazel: a newer Enterprise account, live for 42 days, growing, on AE-8. Never hot, no signal."""
+    out.account(HAZEL_ID, "Hazel Systems", HAZEL_EMPLOYEES, ["hazel.example"])
+    out.assign(HAZEL_ID, HAZEL_OWNER, "sales", start=HAZEL_DAYS_LIVE)
+    for _ in range(HAZEL_USERS):
+        cid = out.contact(HAZEL_ID, "hazel.example", "engineering", signup=HAZEL_DAYS_LIVE)
+        out.usage(cid, list(range(out.history_days)), 700)
+
+
+def _snapshots(out: _Out, s: V2Settings) -> None:
+    """Weekly active people per account, oldest first, ending on as_of with the evaluator's active contacts
+    (known contacts active at least once in the window). Older values move in a straight line, rounded down,
+    from ``now - change`` to now; a gain is never more than ``now``, so no value is below zero."""
+    window_start = (s.as_of - timedelta(days=s.active_window_days - 1)).isoformat()
+    account_of = {cid: aid for cid, aid, *_ in out.rows["contacts.csv"]}
+    active: dict[str, set[str]] = defaultdict(set)
+    for cid, day, _ in out.rows["usage.csv"]:
+        if account_of[cid] and window_start <= day <= s.as_of.isoformat():
+            active[account_of[cid]].add(cid)
+    for account_id, *_ in out.rows["accounts.csv"]:
+        now = len(active[account_id])
+        change = SNAPSHOT_CHANGE.get(account_id)
+        if change is None:  # filler: A-1001 up
+            change = FILLER_SNAPSHOT_CHANGE[(int(account_id[2:]) - 1001) % len(FILLER_SNAPSHOT_CHANGE)]
+        change = min(change, now)
+        weeks = (HAZEL_DAYS_LIVE if account_id == HAZEL_ID else SNAPSHOT_HISTORY_DAYS) // SNAPSHOT_EVERY_DAYS
+        for k in range(weeks, -1, -1):
+            value = now - change + change * (weeks - k) // weeks
+            out.rows["account_snapshots.csv"].append([account_id, out.day(k * SNAPSHOT_EVERY_DAYS), value])
+
+
+def _verify_expectations(out: _Out, s: V2Settings) -> None:
+    """Measure the rows just built and confirm the expectations: only Acme is hot, with exactly its
+    threshold in daily users, and only Birch shows the week-over-week signal. A safety net under
+    ``check_supported``, not the Day 4 engine: it reads the fixture's own rows, not the written files."""
+    group_of = {}
+    for cid, account_id, email, team, *_ in out.rows["contacts.csv"]:
+        group_of[cid] = (account_id or "inbound:" + email.rpartition("@")[2], team)
+    window_start = s.as_of - timedelta(days=s.active_window_days - 1)
+    last_start = s.as_of - timedelta(days=s.wow_interval_days - 1)
+    prior_start = s.as_of - timedelta(days=2 * s.wow_interval_days - 1)
+    days: dict[str, set[date]] = defaultdict(set)
+    last: Counter[str] = Counter()
+    prior: Counter[str] = Counter()
+    for cid, day_text, words in out.rows["usage.csv"]:
+        day, group = date.fromisoformat(day_text), group_of[cid][0]
+        if window_start <= day <= s.as_of:
+            days[cid].add(day)
+        if last_start <= day <= s.as_of:
+            last[group] += words
+        elif prior_start <= day < last_start:
+            prior[group] += words
+    daily: dict[str, Counter[str]] = defaultdict(Counter)
+    for cid, active in days.items():
+        if len(active) >= s.daily_active_min_days:
+            group, team = group_of[cid]
+            daily[group][team] += 1
+
+    problems = []
+    employees = {account_id: count for account_id, _, count in out.rows["accounts.csv"]}
+    for group in sorted({g for g, _ in group_of.values()}):
+        if group in employees:
+            size, rules = segment_for(employees[group], s)
+            hot = hot_threshold(size, rules).met(sum(daily[group].values()))
+            bar = rules.min_wow_growth
+        else:
+            hot = False  # unassociated contacts belong to no account, so they're never hot
+            bar = min(r.min_wow_growth for r in _all_rules(s))  # nor a signal, under any segment's rule
+        signal = prior[group] > 0 and (last[group] - prior[group]) / prior[group] >= bar
+        if hot != (group == "A-0001") or signal != (group == "A-0002"):
+            problems.append(f"{group}: hot {hot}, signal {signal}")
+    acme = sum(daily["A-0001"].values())
+    if acme != acme_daily_users(s):
+        problems.append(f"A-0001: {acme} daily users, not exactly its threshold of {acme_daily_users(s)}")
+    if problems:
+        raise UnsupportedSettingsError(
+            "The generated fixtures don't match their expected outcomes under these settings (nothing written):\n"
+            + "\n".join(f"  - {p}" for p in problems)
+        )

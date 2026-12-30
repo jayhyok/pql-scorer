@@ -10,6 +10,7 @@ Follow-ups:
 - **Done (local branch, not yet a PR):** this status update, CI concurrency and a job timeout, and multi-seed generator tests. See the PR 1 and PR 5 notes.
 - **Done (2026-12-17, straight to `main`):** product signals v1, `pql-scorer alerts`: the case study's four alerts, six ranking factors, self-serve routing under 50 employees, and a one-line reason per account, on its own scripted synthetic data. See the README.
 - **Open:** the active-user definition. It's a product decision; see the PR 3 open question.
+- **In progress (2026-12-19, local, not committed): product signals v2.** Day 3 (schema, synthetic data, fixtures, expected outcomes) was reviewed. Day 4 (the evaluator) was reviewed. Day 5 (the inbound matcher: mock owner routing for known contacts, human review for everything else) is built for review. See "Product signals v2" below. v1 (scoring, diff, `alerts`, `demo.sh`) is unchanged.
 
 ## Step 0: Bootstrap (one initial commit straight to `main`)
 `main` has no commits, so PRs have nothing to target yet. Make one initial commit containing:
@@ -146,3 +147,345 @@ Signals, each scaled to 0–1 against **fixed caps in config** rather than min/m
 - End-to-end after PR3: `uv run pql-scorer generate --seed 42 --out data/ && uv run pql-scorer score --data data/`. Check that the planted growing teams rank near the top, open-opportunity and gmail accounts are absent, the two-domain company shows up once with both domains, and each row has a sensible why-now line.
 - After PR4: run `score` twice with different `--as-of` dates and confirm only the new accounts are flagged.
 - After PR5: CI is green on the PR.
+
+---
+
+# Product signals v2
+
+v1 history above is kept as it was built. v2 is a separate, simpler model in `src/pql_scorer/v2/`. It doesn't change v1's code, data, CLI commands, `demo.sh`, CI steps or the `evidence/` folder. The files in `evidence/` are kept locally; they are not in git.
+
+## Goals
+- **One account, one stable ID.** Each account has an `account_id` (`A-0001`). Names and domains can change or collide; the ID doesn't.
+- **Domains are clues, not keys.** Known contacts link to accounts only through `account_id`, never through a domain. For an *unassociated* inbound contact (an unknown sender), a domain can suggest candidate accounts for a person; it never routes automatically.
+- **Unknown senders default to human review until an explicit rule exists.** This covers a domain that matches exactly one account, a domain that matches two or more, a personal domain, no match at all, and too little information to tell. A single matching domain is still only a suggestion.
+- **Simple contacts.** `team` is a text field on the contact. There is no department object.
+- **Clear ownership.** One Sales commercial owner at a time. Signing a contract doesn't swap the owner automatically, but a person can reassign it (a new dated row). CS supports product value alongside Sales and isn't the commercial owner.
+- **Fixtures first.** The data, and the outcomes we expect from it, are written before the engine, so the engine can be checked against answers it couldn't influence.
+
+## Steps
+- **Day 3 (reviewed):** v2 settings, the account/contact schema, a deterministic generator with hand-built fixtures and seeded filler, a recorded `_expected.csv`, and tests for fixture shapes, boundaries, ownership, determinism and safe output. CLI: `pql-scorer generate-v2-data --out data/v2`.
+- **Day 4 (built locally, for review):** the evaluator in `src/pql_scorer/v2/evaluate.py`. CLI: `pql-scorer evaluate-v2 --data data/v2 --out <new folder>` (default `runs/v2/<as-of>`). It reads only the synthetic v2 files and writes four new local files. See "Day 4: evaluator" below.
+- **Day 5 (built locally, for review):** the inbound matcher in `src/pql_scorer/v2/inbound.py`. CLI: `pql-scorer route-inbound-v2 --data data/v2 --requests <folder>/requests.csv --as-of YYYY-MM-DD --out <new folder>`. Known contacts route to one unambiguous owner. Everything else goes to human review with candidate accounts at most. See "Day 5: inbound matcher" below.
+- **Segments (2026-12-26, built locally, for review):** SMB / MM / Enterprise / Strategic cutoffs and the SMB default for a missing count, all in `config.yaml` (see "Prototype assumptions"). The alert rule is unchanged.
+- **CI smoke for v2 (2026-12-26, local edit, not yet run in CI):** `generate-v2-data` then `evaluate-v2`, checking one alert (A-0001) and five review items; then `route-inbound-v2` on the five synthetic requests from `test_on_the_day3_fixtures`, checking two routed (R1 to AE-1, R2 to AE-2) and three for review. The scripts were run as written, locally, outside the repo.
+
+## Prototype assumptions (placeholders, not facts)
+All are in the `v2` block of `config.yaml`, labelled as placeholders.
+- **As-of date: 2026-12-15.** Fixed so every run is repeatable. Not "today".
+- **Active window: 14 days, inclusive, ending on the as-of date** (2026-12-02 to 2026-12-15).
+- **Daily user: active on at least 10 distinct dates in that window.** This matches v1's placeholder (5 days a week over 14 days). A test checks that the two stay equal.
+- **Hot (changed 2026-12-28; replaced "15+ daily users on one team"): daily users across the whole account, with a threshold by size.** Daily users must reach the segment's share of the employee count, rounded up (each segment's `adoption.share` in `v2.segments`: 20% for SMB, MM, Enterprise and Strategic), but the threshold is never below the segment's floor of 50 (`adoption.floor`, to cut noise) and never above its cap of 1,000 (`adoption.cap`). Since 2026-12-29 every one of these is set per segment (see "Segments"). With the repo values: 50 up to 250 employees, 20% from 250 to 5,000, and 1,000 above that. All placeholders, not Wispr policy. "Daily" is the 10-of-14 distinct-date proxy below.
+  - *History (all 2026-12-28):* first 20% from 100 employees and "more than 20" below (**replaced by the 50 floor**); then "20 or more" below 100; a 200 any-size cap, raised to 500; then the current floor of 50 at every size and cap of 1,000. The floor applies everywhere, not only under 100 employees (decided with you): otherwise a 150-employee org would need 30 while a 99-employee org needed 50.
+  - *Ties:* when the rounded-up share equals the floor or the cap (249, 250 or 5,000 employees), the share wording is kept.
+  - *Missing count:* the floor (50), since no share can be worked out.
+  - *Invalid count:* only the 1,000 cap (`v2.invalid_count_rules.adoption.cap`, since 2026-12-29). Below 1,000 it gets just its `size_invalid` review item. At 1,000+ the alert **is routed** to the Sales owner, not held for the size. The size still gets its `size_invalid` item, which then says the alert was routed anyway. Owner and identity problems still hold the alert.
+- **Employee segments: SMB 1–249, MM 250–999, Enterprise 1,000–9,999, Strategic 10,000+** (each segment's `min` and `max` in `v2.segments` since 2026-12-29, previously `v2.employee_bands`; these replaced the earlier 1–99 / 100–499 / 500–2499 / 2500+ bands on 2026-12-26). The cutoffs are a prototype assumption, *not* verified Wispr territories. Invalid counts (0, negatives, decimals, signs, "1,200", words) get no segment and are never guessed.
+- **A missing (blank) employee count takes a default segment: SMB** (`v2.missing_employee_segment`, a placeholder in config, not in Python), and all of that segment's rules. `size_status` stays `missing`, `employees` and penetration stay blank, and a missing count alone sends nothing to review and holds no alert.
+- **"Tier" in the mock Salesforce file is the employee segment.** A prototype choice, adopted for Day 4. For a missing count, the default segment fills only a blank mock CRM tier; an existing tier is kept.
+- **Acme's mock CRM last signal: "adoption: 80 contacts each active on 10+ distinct dates in 14 days, 20.0% of 400 employees (MM threshold 20%; distinct-date proxy, not same-day daily actives)", dated as-of.** The brief doesn't specify it. This is a prototype choice, not a confirmed requirement. When an account is hot and also shows the week-over-week rise, the last signal records the hot count.
+- **"Daily" is a proxy.** A qualifying contact is active on 10+ distinct dates in the 14-day window. That is not a literal same-day daily-active count, so outputs say "distinct dates", not "daily".
+- **Complete usage coverage (synthetic only).** `usage.csv` has no coverage metadata, so a missing contact-date row is read as "no activity that day". That holds for the synthetic generator. It is **not** safe for real exports that may be partial (missed days, sampled users, late rows): there, absence can't prove zero activity, so counts and growth could be understated and a zero baseline could be an export gap. Real exports need coverage metadata or another check before this evaluator is used on them.
+- **Owners are placeholders: 11 AEs and `CSM-1`, with a made-up segment split (2026-12-29).** SMB: AE-2, AE-3, AE-4. MM: AE-1, AE-5, AE-6. Enterprise: AE-7, AE-8, AE-9. Strategic: AE-10, AE-11. Each AE covers exactly one segment (`owners.csv` has a `segment` column); a segment can have several. This is not a real territory plan. The "Salesforce" file is a local mock CSV. No live CRM, enrichment or email.
+
+## Data (`data/v2/`, gitignored)
+| File | Contents |
+|---|---|
+| `accounts.csv` | account_id, account_name, employee_count (raw text, so it can be missing or invalid) |
+| `account_domains.csv` | account_id, domain, kind (primary or alias): matching clues only |
+| `contacts.csv` | contact_id, **account_id** (known association; blank for unassociated inbound), email, team, title, signup_date |
+| `usage.csv` | contact_id, date, words_dictated |
+| `owners.csv` | owner_id, role (sales or cs) |
+| `owner_assignments.csv` | account_id, owner_id, role, start_date, end_date (blank = current), note |
+| `mock_salesforce_accounts.csv` | account_id, size_tier, last_signal, last_signal_date, signed_date (all fields start blank except signed_date) |
+| `_expected.csv` | expected Day 4/5 outcome per scenario, each with status "expected (written before the Day 4/5 engines); not a result: tests/test_v2_evaluate.py compares it" (relabelled 2026-12-26 from "not implemented or tested yet", which had become false) |
+
+## Fixtures and expected outcomes (written before the engines; the Day 4 tests now compare actual output with them)
+| Fixture | Built as | Expected outcome |
+|---|---|---|
+| Acme `A-0001`, 400 employees | exactly its hot threshold in daily users: 80 (20% of 400). The core is 14 every day on engineering, one on exactly 10 dates, a 20th contact on 9 dates (active, not daily) and 4 daily on sales. Then 61 more every day on engineering, added after the other fixtures so the other contact IDs don't move | exactly one hot alert to AE-1, with the reason "80 distinct daily users: 20.0% of 400 employees (MM threshold 20%) …"; segment MM |
+| Birch `A-0002`, 60 employees | words 10,000 → 12,000 (exactly +20%) across the two 7-day intervals; 5 users | mock Salesforce updated: size_tier SMB, last signal "words dictated up 20% week over week", date 2026-12-15; **no alert** |
+| `northwind.example` | an alias of both Dunlin `A-0003` and Elm `A-0004`; 3 contacts with blank account_id | human review, uncertain match, no owner routing |
+| `synthetic.user.0001@gmail.com` | personal domain; blank account_id | human review, uncertain match, no owner routing |
+| Fir `A-0005` | employee_count blank | default segment SMB (placeholder); size_status missing; penetration blank; no review; no alert |
+| Gorse `A-0006` | employee_count `-20` | no segment guessed; data review; no alert |
+| Filler `A-1001`+ | seeded; ≤ 6 contacts, words at most 10% up | nothing fires |
+
+Ownership in the fixtures: Birch was reassigned AE-3 → AE-2 by a person before it signed. The signature date changes no owner. CSM-1 supports Birch and Dunlin.
+
+## Test expectations (Day 3: tested now)
+- Settings: the placeholder values, v2's daily rule equals v1's, band validation (start at 1, no gaps or overlaps, one open last band, unique labels), and rejection of bad values.
+- Segment boundaries: 1, 249 (SMB) | 250, 999 (MM) | 1,000, 9,999 (Enterprise) | 10,000 and up (Strategic). Missing inputs take the configured default (SMB) with status `missing`; invalid inputs get no segment. A `missing_employee_segment` that isn't a band label is rejected.
+- Schema: exact columns, no department column, stable unique IDs, and foreign keys (contacts → accounts, usage → contacts, assignments → owners and accounts, one mock CRM row per account). Only the four unassociated inbound contacts have a blank account_id.
+- Ownership: exactly one current Sales owner per account, no overlapping Sales periods, no owner change on a signature date, and owner roles match.
+- Fixture numbers, measured independently from the written CSVs: Acme exactly on its hot threshold (80 daily users, 76 on engineering and 4 on sales, with the 10-date and 9-date boundary users), Birch exactly 10,000 → 12,000, and only Acme is hot and only Birch signals, across five seeds.
+- Determinism: the same seed gives identical bytes; fixture rows are identical for every seed; different seeds change only filler.
+- Other settings: supported variants (later or leap-day as-of, lower thresholds, a 21-day window, other bands) keep every expectation true. Unsupported ones are refused before anything is written.
+- Output safety: never writes over an existing file, including v1's `data/alerts`, a mixed folder or a link. Exclusive creation means a file appearing mid-run isn't truncated. A partial write is reported, and nothing is deleted.
+
+## Why it's built this way (for learning)
+- **Expected outcomes before the engine.** If the engine came first, it would be tempting to write down whatever it produced as "expected". Writing `_expected.csv` first, and labelling it as untested, keeps the expectation independent.
+- **Fixtures by hand, filler by seed.** Hand-built fixtures make each rule visible (exactly 15 users, exactly +20%) and identical under every seed. Seeded filler adds realistic noise, but is bounded so it can never cross a threshold and blur the fixtures.
+- **Boundary fixtures.** Acme includes a user on exactly 10 dates and one on 9. If an engine uses `>` where it should use `>=`, or counts rows instead of distinct dates, the count moves off 15 and a test catches it.
+- **Known identity beats inference.** `contacts.account_id` records what we know. Domain clues are only for contacts nobody has associated, and an ambiguous clue goes to a person rather than to a guessed owner.
+- **Refuse rather than mislead.** If the settings change so that a fixture can no longer show its expected outcome (say, a hot threshold of 16), the generator refuses and writes nothing, instead of writing an `_expected.csv` that is now false. It also measures its own rows before writing, as a safety net.
+- **Never destroy data.** v1 and v2 both write `accounts.csv` and `usage.csv`, so pointing v2 at v1's folder would have overwritten it. v2 opens every output with exclusive creation (`"x"`). A collision fails without touching anything, even one that appears mid-run. It never deletes, because deleting by name can race with someone else's file. It reports what it created instead.
+
+## Day 4: evaluator (built locally; tested on synthetic data only)
+All rules are the prototype assumptions above, not verified Wispr policy.
+
+**Inputs are checked strictly.** The run stops, naming the file and line, on: a wrong header, a ragged row, a duplicate ID, a broken foreign key, a malformed date or word count, usage dated after as-of, usage before the contact's signup, a signup after as-of, two usage rows for the same contact and date, or a mock CRM `last_signal_date` or `signed_date` after as-of (a record can't describe the future). Owner assignments that start after as-of are valid input: they are scheduled and simply don't apply yet. A duplicate or future row could otherwise inflate a metric, so it is rejected rather than quietly skipped. `_expected.csv` is never read.
+
+**Metrics (known contacts only, linked by `account_id`).**
+- *Qualifying ("daily") contact:* active on 10+ distinct dates in the inclusive 14 days ending on as-of (2026-12-02 to 2026-12-15). A distinct-date proxy, not same-day daily actives.
+- *Hot:* distinct daily contacts across the account (any team, blank included) reach the size threshold. The segment's share (20%) of the employee count, rounded up, never below the floor of 50 or above the cap of 1,000. A missing count takes the floor; an invalid count only the cap. See "Prototype assumptions". `account_metrics.csv` adds `daily_contacts_window`, `adoption_rule` (`share`, `floor`, `count_only` or `any_size`) and `adoption_threshold` (`hot_rule` and `hot_threshold` until 2026-12-29).
+- *Week over week:* the trailing 7 days (12-09 to 12-15) against the 7 before (12-02 to 12-08). With a zero earlier interval, growth is blank, never "up". The 20% comparison uses exact fractions, so +20% counts and +19.99% doesn't.
+- *Penetration (a metric only):* distinct known contacts active at least once in the window, divided by a positive employee count. A missing or invalid size makes it unknown (blank), not 0; a missing count's default segment is not an employee number.
+
+**Outcomes.**
+- **Hot:** at most one alert per account, to its one current Sales owner, with a concrete reason that gives the count and the threshold it met ("… : 20.0% of 400 employees, at or above the MM threshold of 20%", or "… : 50 or more, the floor at every org size (60 employees)").
+- **Hot and signal together:** still one alert. The reason adds "words dictated up N% week over week", and the mock CRM's last signal records the hot count.
+- **Signal only (Birch):** no alert. Size tier, last signal and date are parked in `mock_crm_updates.csv`.
+- **Review instead of guessing:** no current Sales owner, two or more current Sales owners, or an invalid employee count each add an `account_review` item. A hot alert on such an account is held in review (`adoption_alert_held`; `hot_alert_held` until 2026-12-29), not routed. One exception, decided 2026-12-28: a 1,000+ any-size alert (the cap) on an account whose only problem is an invalid count is routed, and its `size_invalid` item says so. A CS assignment alone is not a Sales owner. With an invalid size, an existing mock CRM tier is kept, not cleared or recomputed, and the review item says so.
+- **Missing employee count (changed 2026-12-26):** takes the configured default segment (SMB, a placeholder). It adds no review item and holds no alert. `size_status` stays `missing` and penetration stays blank. The default fills the mock CRM tier only when it is blank; an existing tier is kept.
+- **One person, one contact:** two or more contact IDs whose emails match after trimming and lowercasing may be one person counted twice. Each such email gets an `identity_review` item. Every account involved (on the same account, across accounts, or with an unassociated contact) is held: no alert is routed and no CRM signal is parked. In `account_metrics.csv`, every value that depends on counting people or their usage is written as `untrusted`, never as a number, yes/no or blank, so it can't be mistaken for a confirmed value: known, active and daily contacts, penetration, top team and its count, both weeks' words, growth, hot and signal. Size, owner and `identity_status` stay as they are. If the raw counts reach the hot threshold, the review item is `possible_hot_held`. Its text quotes no counts and says that hot is unverified until the identities are resolved. This fails closed even when the account would be hot without the duplicate.
+- **Ownership is dated:** the Sales owner on as-of comes from `owner_assignments.csv` (start and end inclusive). A signature date never changes it; a dated reassignment row does. A reassignment starting after as-of doesn't apply yet.
+- **Unassociated contacts:** left out of every account metric and listed as `inbound_review` items. The Day 5 inbound matcher keeps them in human review too: it never invents a link for them, and lists domain candidates at most.
+- **Deferred, not applied:** v1's 10%-of-employees and one-team rules, and v1's other alert types (named account, consolidation, security interest, self-serve routing, Talk to Sales). For example, 12 daily contacts at a 100-employee company make no alert in v2, which needs 20.
+
+**Outputs:** `alerts.csv`, `review_queue.csv`, `mock_crm_updates.csv` (the input mock CRM values plus the changes, with a `changed` column) and `account_metrics.csv` (including `top_team_qualifying_contacts` and `identity_status`). They go into a new folder that the run creates exclusively: it must not exist yet and must be outside the input folder and all its subfolders. Each file is created exclusively. **The four files are not written atomically as a set.** If a write fails partway, the error names every file already created (the last may be incomplete), and nothing is deleted. The partial folder is left for a person to remove.
+
+**On the fixtures (actual output, tested):** one alert, A-0001 Acme to AE-1, "80 distinct contacts each active on 10+ distinct dates in the 14 days 2026-12-02 to 2026-12-15: 20.0% of 400 employees, at or above the MM threshold of 20%", with the proxy-worded last signal above. Birch gets no alert and is parked as tier SMB with "words dictated up 20% week over week" on 2026-12-15. Fir takes the default segment SMB with no review; Gorse goes to size review. The four unassociated contacts go to inbound review.
+
+**Tests (`tests/test_v2_evaluate.py`):** the actual CLI output on the fixtures, checked against concrete values and against `_expected.csv`. Hand-built cases cover: 79 vs 80 daily contacts at 400 employees, 9 vs 10 dates, the window's first and last day, teams combining and blank teams counting, one alert across many teams, the hot thresholds by size (49 vs 50 at 1 to 245 employees, on the floor; the share boundary in each segment, including 249 and 250, where the share meets the floor, and 251, just above it; a per-segment share from config; a missing count on the floor; 999 vs 1,000 above 5,000 employees and for invalid counts, which route at 1,000 unless an owner problem holds them; 999 vs 1,000 at 5,000 employees, where the share and the cap meet), the growth boundaries (+20%, +19.99%, decline, zero baseline), the interval edges, hot together with a signal, penetration as a metric (including unknown sizes), missing, conflicting and CS-only owners, dated and future reassignment, no swap at signature, 17 kinds of bad input, and CLI exit codes. After the Day 4 review they also cover:
+- a kept tier with a missing or invalid size (through the CLI's actual output), a blank tier filled with the default for a missing count, and a hot alert that routes when the count is only missing;
+- the proxy wording of the last signal;
+- duplicate emails on one account, across two accounts and with an unassociated contact, including 79 distinct contacts plus a duplicate (not hot, held). CLI regressions check the actual CSVs: no alert, no parked signal, every identity-dependent metric `untrusted`, `possible_hot_held` text with no digits, and a clean account in the same run still alerting normally;
+- absent-row semantics under the coverage assumption;
+- future CRM dates rejected while a scheduled owner assignment is accepted;
+- outputs refused inside the input tree (the folder itself and its subfolders) and in an existing folder;
+- a collision with a file that appears mid-write;
+- a separate injected disk failure mid-file. That error names all three created files, the partial file stays, and the inputs and an unrelated file are untouched.
+
+**Why it's built this way (for learning).**
+- *Reject rather than skip bad rows.* Skipping a duplicate hides it, and keeping it double-counts it. Stopping with the file and line makes the data problem visible before anyone acts on a metric.
+- *Exact fractions at the boundary.* With floats, `(12000 - 10000) / 10000 >= 0.2` happens to work, but other values can land a hair either side. `Fraction` makes "exactly +20%" exact.
+- *Hold, don't guess.* When the owner is unclear or the size is invalid, the alert waits in review with its full reason, so a person can act on it once the data is fixed.
+- *One metric, one meaning.* Penetration is reported but drives nothing, so a later rule can use it deliberately rather than inheriting v1's 10% threshold by accident.
+
+## Day 5: inbound matcher (built locally; tested on synthetic data only)
+A synthetic, local prototype, not live routing. Every rule is a prototype assumption, not verified Wispr policy.
+
+**Inputs.** The v2 data folder, loaded by the strict Day 4 loader against the routing date. A requests CSV: `request_id, received_date, email, company_name, stated_need` (`stated_need` added 2026-12-28; see "Day 5b"). `company_name` is carried through and never used to match.
+
+**Routing as-of.** `--as-of` is required (no default). Sales-owner intervals are inclusive at both ends. On the routing date:
+- no Sales assignment at all is `sales_owner_missing`;
+- assignments exist but none covers the date: `sales_owner_gap`;
+- two or more *distinct* owners cover it: `sales_owner_conflict` (the same owner twice is fine);
+- a CS-only account is missing a Sales owner;
+- a signature date never changes the owner.
+
+**Limitation: not a historical snapshot tool.** The full loader is reused with the routing date. Any usage, signup or mock CRM date after it rejects the whole dataset (exit 2, nothing written). A past as-of works only if no row in the data is later than it.
+
+**Requests file (stops before any output):**
+- a wrong header or a ragged row;
+- a non-blank `request_id` that repeats with a different payload. The payload is the five field strings as the CSV reader decodes them, compared exactly, whitespace included. It is not whole-record byte identity: two rows that are quoted differently or end lines differently but decode to the same five strings count as identical. Identical repeats are collapsed into one request with `duplicate_count` and all `lines`.
+- Blank request IDs are never merged: each blank-ID row is its own `incomplete_request` review item.
+
+**Outcome per request (exactly one: routed or review):**
+1. **Incomplete or malformed:** a blank field, a bad or future `received_date`, or an email outside the conservative prototype address subset. That subset, after trimming and lowercasing, is:
+   - local part `a-z 0-9 . _ % + -`, with no leading, trailing or doubled dot;
+   - two or more domain labels of `a-z 0-9 -`, none starting or ending with `-`;
+   - a final label of two or more letters.
+
+   This is **not full RFC validation**: quoted local parts, IP-literal domains and international names go to review on purpose. A malformed address never matches, even a contact that stored the same malformed text. Plus-addresses are valid but not folded (`alice+news@` is not `alice@`).
+2. **Two or more contact rows with that email:** `duplicate_identity`, even on one account or with an unassociated row. No row or owner is chosen; the associated accounts are listed as candidates.
+3. **Exactly one contact row with an account link:** routed to that account's one current Sales owner, or the owner review reason above.
+   - **Synthetic precedence (prototype assumption, not confirmed live policy):** this holds even on a personal domain or a domain claimed by several accounts, because the whole known address matches. Unknown or unassociated senders on those domains still go to review.
+4. **Exactly one contact row with a blank link:** `unassociated_contact`. A blank link is not a known match; domain candidates are listed. A link to an account that doesn't exist is a dangling key, and the loader rejects the dataset before any output.
+5. **No contact row:**
+   - a personal or shared mail domain (the `personal_domains` list) is `personal_domain`;
+   - a domain claimed by two or more accounts is `ambiguous_domain`;
+   - by exactly one: `unique_domain_only`;
+   - by none: `no_match`.
+
+   All four go to human review. A domain is at most a candidate. No new-account or segment routing is invented.
+
+**Outputs:** `routed.csv`, `inbound_review.csv` and `summary.csv` (counts by reason). They go in a new folder the run creates, outside the data folder, the requests file's folder and their subfolders, so keep the requests file in its own folder. Each file is created exclusively, and the outputs are sorted by request ID, so they're deterministic. `alerts.csv` (Day 5b) is written too. **The files are not written atomically as a set.** On a failure partway, the error names every file already created, and nothing is deleted.
+
+**Expected vs tested.**
+- **Tested (actual CLI CSVs, `tests/test_v2_inbound.py`, 86 tests):**
+  - normalization (request and stored emails);
+  - known routing;
+  - duplicate identities (same account, two accounts, associated plus unassociated, two unassociated);
+  - a single unassociated contact, and a dangling link rejected with no output;
+  - missing, gap, conflict, CS-only and same-owner-twice;
+  - inclusive handover boundaries (12-09, 12-10, 12-11, 12-15), an overlap on the handover day, a gap between assignments, and no swap at signature;
+  - 15 incomplete and malformed request cases, plus 12 malformed-punctuation cases, including a contact that stored the same malformed address;
+  - plus-addresses that route, and one that isn't folded;
+  - personal, shared, ambiguous, unique-domain and no-match senders, and `company_name` ignored;
+  - the synthetic precedence on personal and shared domains;
+  - historical as-of rejections (later usage, later signature) and a historical date that works;
+  - identical and conflicting repeats with exact raw payloads, and independent blank IDs;
+  - a bad header, a ragged row, and the required `--as-of`;
+  - request order not changing the outputs, and identical bytes on rerun;
+  - the Day 3 fixtures end to end;
+  - outputs refused inside either input tree, an existing output folder, a file appearing mid-write, and an injected disk failure that names all created files and deletes nothing;
+  - inputs unchanged on every run.
+- **Expected but not tested:** real exports, real address books, live CRM ownership, and concurrent processes (the race tests inject failures in-process).
+
+**Why it's built this way (for learning).**
+- *Exact address, not domain.* An address identifies a person we already know. A domain only says where they might work, so it can suggest candidates but never route.
+- *Two rows, no pick.* Choosing one of two matching contacts would be a guess dressed up as a match.
+- *Gap vs missing vs conflict.* They have different fixes: add an owner, extend or close a date range, or resolve two claims. So they get different review reasons.
+- *Exact raw payloads.* Comparing normalized values would let two different submissions silently merge. Stopping on any raw difference makes the conflict visible before anything is written.
+
+## Day 5b: stated-need alert in the inbound matcher (built locally 2026-12-28; tested on synthetic data only)
+A second v2 alert, separate from the Day 4 adoption (hot) alert, which is unchanged. Every rule here is a prototype assumption, not verified Wispr policy.
+
+**Plan field.** The data has no plan field, so the prototype treats every account as being on the Growth plan.
+
+**Input.** A `stated_need` column on the requests CSV: blank, or one or more needs separated by ";" ("SCIM; Audit logs"). The allowed values are placeholders in `v2.stated_need_list` (`v2.stated_needs` until 2026-12-29): SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage, Other. `v2.stated_need_other` (Other) is on the list but never alerts. Each part is trimmed and matched ignoring case; empty parts are ignored. A file in the Day 5 four-column format is rejected.
+
+**Rules.**
+- A request that would route today (a known, linked contact with one current Sales owner):
+  - blank need: routes as before, no alert;
+  - at least one listed need: routes, and the needs count toward the account's alert. Any unclear parts (Other or unlisted) are named in the alert's reason ("also stated, unclear: Other (R1)"), never dropped, and add no review row;
+  - only unclear parts: `need_unclear` review instead of routing; the detail names the need text and the Sales owner.
+- A request that goes to review today keeps its reason code; a stated need is added to the detail ("; stated need: SCIM"). No alert.
+- Employee count and size never block the alert.
+
+**`alerts.csv`** (`alert_type, account_id, owner_id, segment, stated_needs, received_date, request_ids, reason`; `segment` added 2026-12-29): at most one `stated_need` row per account per run, to its Sales owner. Since 2026-12-29 only the needs in the account's segment's `stated_need_alerts` make the alert; a listed need the segment doesn't alert on still routes, and the reason says so. Every alerting need from every routed request on the account appears once, in config order, with its latest received date; the reason also names the requests that stated it on that date. `received_date` is the latest date of all; `request_ids` lists every contributing request. Example: `stated_needs` "SCIM (2026-12-14); MDM (2026-12-12)". `summary.csv` adds `alerts` and `review:need_unclear`.
+
+**Tested (`tests/test_v2_inbound.py`, actual CLI CSVs):** on the Day 3 fixtures, Elm's known contact (A-0004, 3,000 employees) asking for SCIM makes exactly one alert to its AE (AE-1 then; AE-8 since the 2026-12-29 AE split) while the evaluator gives Elm no adoption alert; the same contact with a blank need makes none; unknown senders asking for SCIM go to review with the need in the detail. Also: an owner problem keeping its review; two needs in one request; needs in separate requests on different dates; a repeated need keeping its latest date; requests sharing that date all named; one alert per account across accounts; a listed need plus Other; only unclear needs (five forms); trimming, case and empty parts; blank needs; employee counts that are blank, invalid or tiny; the need as part of the repeat payload; the Day 5 header rejected; and config validation of the list.
+
+## Segments: every v2 alert rule belongs to a segment (built locally 2026-12-29; tested on synthetic data only)
+Goal: test rules, or change the segments themselves, by editing config only. The rule values are unchanged (all four segments start with the 2026-12-28 values), and no new segment-specific rule was invented. All placeholders, not Wispr policy.
+
+**Config (`v2` block).**
+- `segments`: a list, each with `label`, `min`, `max`, `adoption: {share, floor, cap}`, `growth: {min_wow_growth}` and `stated_need_alerts` (the listed needs that make a stated_need alert in that segment).
+- `stated_need_list`: the one master list of allowed needs (Other included, and `stated_need_other: Other` never alerts).
+- `missing_employee_segment` (SMB): a blank count takes that segment and all its rules.
+- `invalid_count_rules`: an invalid count has no segment; this small block keeps today's behavior: the 1,000 cap for adoption, today's +20% growth signal (never an alert), and every listed need.
+- Rejected: gaps, overlaps, a first segment not at 1, a bounded last segment, duplicate labels (ignoring case), a missing or unknown rule, a cap below its floor, an alert need not on the master list or equal to Other, and every replaced key (`employee_bands`, `hot_min_daily_share_by_segment`, `hot_min_daily_users_floor`, `hot_any_size_min_daily_users`, `signal_min_wow_growth`, `stated_needs`, and the older ones), each with a "replaced" message.
+- Kept global, since they define how things are measured: `as_of`, `active_window_days`, `daily_active_min_days`, `wow_interval_days`.
+
+**One lookup.** `settings.segment_for(employee_count, settings)` returns the size check and the rules. `evaluate.py` (adoption and growth), `inbound.py` (stated needs) and the generator all use it. A test checks that no segment label is written in `settings.py`, `evaluate.py` or `inbound.py`.
+
+**Owners.** `owners.csv` has a `segment` column (blank for CS; a Sales owner with none stops the run). The AE split is made up (see "Prototype assumptions"). Acme stays with AE-1, Dunlin moved to AE-7 and Elm to AE-8; Birch (AE-2), Fir (AE-3, missing count: SMB) already matched. Filler accounts draw an AE from their own segment with the same random draw as before, so accounts, domains, contacts, usage and mock CRM files are byte-identical to before (a test pins their SHA-256).
+
+**Owner from another segment.** If an account's one current Sales owner covers another segment, including a label the config no longer has, the alert still goes to that AE and the account gets an `owner_segment_mismatch` review row for RevOps: in `review_queue.csv` for every such account, and in `inbound_review.csv` once per account that requests routed to, naming them. Nothing is held and nothing is ever reassigned automatically. An invalid count has no segment to compare; with no single owner there is nothing to compare either.
+
+**Segment shown.** Both `alerts.csv` files have a `segment` column (blank for an invalid count) and the reasons name it ("the MM threshold of 20%", "the SMB floor", "the Strategic cap", "the invalid-count cap (no segment)", "stated need from known contacts on A-0004 (Enterprise): …").
+
+**How to test a segment rule.**
+1. Generate the synthetic data once with the repo config: `.venv/bin/pql-scorer generate-v2-data --out <new folder>/data`.
+2. Copy `config.yaml` to a new folder and edit only the `v2.segments` entry (or entries) you want to test: a share, floor or cap, the growth threshold, the alerting needs, or the bands themselves (move a `min`/`max`, add a segment, or merge two).
+3. Run both commands on the same data, once with each config, each into a new output folder: `evaluate-v2 --data … --config <copy> --out …` and `route-inbound-v2 --data … --requests … --as-of 2026-12-15 --config <copy> --out …`.
+4. Compare the outputs: `alerts.csv` (and its `segment` column), `account_metrics.csv` (`size_tier`, `adoption_rule`, `adoption_threshold`), and the review files, where `owner_segment_mismatch` lists accounts whose AE no longer matches.
+
+`tests/test_v2_segments.py` does exactly this, on one dataset: (a) a stricter MM share changes only MM accounts (every other account's metrics are identical); (b) moving the SMB/MM cutoff to 499/500 makes Acme SMB, applies SMB's rules (the floor of 50) and flags AE-1; (c) a fifth segment, "Large" (2,500 to 9,999, a made-up label, no SCIM alert), takes Elm: its SCIM request still routes to AE-8 with no alert, and Elm is flagged; (d) merging MM and Enterprise into "MM-Ent" flags Acme, Dunlin and Elm. In (b), (c) and (d) every account whose AE no longer matches shows up in review. The default config gives the same alerts as before, apart from Elm's alert now going to AE-8 (Dunlin's new AE-7 has no alert).
+
+**Not built: job titles.** The next segment rule to add is job titles (for example, which titles count toward a segment's rule). Contacts already carry a `title` column, but no rule reads it. It is not built.
+
+## Rename: "hot" is "adoption" in v2 outputs (2026-12-29)
+Output text only; internal code names (`hot_threshold`, `HotThreshold`, `hot` variables) still say "hot", and no rule changed.
+- `alerts.csv` alert value: `hot` → `adoption`. The mock CRM last signal starts "adoption: …".
+- Review codes: `hot_alert_held` → `adoption_alert_held`, `possible_hot_held` → `possible_adoption_held`; their details say "adoption alert held".
+- `account_metrics.csv`: `hot`, `hot_rule`, `hot_threshold` → `adoption`, `adoption_rule`, `adoption_threshold`.
+- `_expected.csv`: scenario `acme_hot` → `acme_adoption`, expected alert "adoption (exactly one)". The printed summary says "adoption alert(s)".
+
+Elsewhere in this file, "hot" in the older sections means this adoption alert.
+
+## Weekly growth list (built locally 2026-12-29; tested on synthetic data only)
+Growth alone never makes an alert: it puts an account on its AE's weekly list. Every rule is a prototype assumption, not verified Wispr policy.
+
+**Data.** A new input, `account_snapshots.csv` (`account_id, snapshot_date, active_people`). Every v2 command reads it; a header-only file is valid. The run stops on an unknown account, a date after as-of, two snapshots for one account and date, a value that isn't a whole number, or an as-of snapshot that differs from the evaluator's active contacts. The generator writes weekly snapshots ending on as-of and going back 91 days (14 dates). Older values follow a fixed, made-up pattern with no random draws: Acme +30, Birch +2, Dunlin flat, Elm −2, Fir +1, Gorse +1 (left off anyway), filler cycling +1, flat, −1.
+
+**Hazel (A-0007), added 2026-12-29.** Hazel Systems: 2,000 employees (Enterprise), AE-8, live for 42 days (its 6 contacts signed up, and AE-8's assignment started, 42 days before as-of). Snapshots start 42 days back and grow from 2 to 6. Steady usage: no growth signal, and 6 daily users is far below its adoption threshold, so no alert. Its rows come after every other row, so no existing row or ID moves (a test pins the old files' SHA-256 with Hazel's rows set aside). `check_supported` now also refuses settings needing more than 42 days of usage history.
+
+**Rule (`growth-list-v2 --data … --out <new folder>`).**
+- *Active people now:* the evaluator's active contacts (known contacts active at least once in the 14-day window).
+- *Change:* active people now minus active people in the newest snapshot at least `v2.growth_lookback_days` (90, placeholder, shared) old. With less history, the first snapshot. `days_compared` always shows how far back (91 for a full weekly history, 42 for Hazel).
+- *Listed:* only accounts that grew, for the current Sales owner, ranked by people gained, then by account_id, within one AE and one segment, up to the segment's `growth_list.max_accounts` (5, placeholder, per segment in `v2.segments`). A missing count takes the default segment, with a blank share.
+- *Owner from another segment:* the account stays on its current AE's list under its own segment, and `owner_segment_mismatch` says "AE-2 covers SMB". Never reassigned.
+- *Left off* (`left_off.csv`, one row per account, every reason joined by ";"): `invalid_employee_count`, `no_clear_owner` (none or several), `duplicate_identity`, `only_one_snapshot` (no snapshot before as-of). `invalid_count_rules` has no `growth_list`.
+- *Counted only* in the printed summary: accounts that didn't grow (change 0 or less) and those past the limit.
+
+**`growth_list.csv`:** `owner_id, segment, rank, account_id, active_people_now, change, days_compared, share_of_employees, adoption_alert, owner_segment_mismatch`. `share_of_employees` is the evaluator's penetration (blank for a missing count). `adoption_alert` is "yes" when the evaluator routes an adoption alert for the account in the same run.
+
+**Tested (`tests/test_v2_growth.py`):** a 90-day change (older snapshots ignored), less history (89 and 42 days), the lookback from config, an AE with 7 growing accounts (5 listed, a tie broken by account_id, 2 past the limit), a different `max_accounts` for one segment by config only (the other segment unchanged), flat and shrinking accounts, a missing count, a mismatch, each left-off reason and one row naming several, growth adding no alert (alerts, review, CRM updates and metrics identical with and without the history), the command writing only the two files and never replacing a folder, every loader check, and the generated data through the CLI (weekly snapshots ending on the evaluator's count, Hazel, Acme, Birch, Fir, Gorse).
+
+**How to test a growth rule:** as for segments (above), copy `config.yaml`, change `growth_lookback_days` or a segment's `growth_list.max_accounts`, and run `growth-list-v2` on the same data into a new folder.
+
+## v2 demo and quality checks (built locally 2026-12-29; synthetic data only)
+**`demo_v2.sh`** (about two minutes). It uses the same runner as `demo.sh` (`uv run`), overridable with `PQL` and `PY`. Each run goes to a new `runs/demo-v2-<date-time>/` folder; `DEMO_RUNS` changes the parent folder and `DEMO_PAUSE` waits between steps. Each step prints a heading and small tables (`pql_scorer/v2/show.py`):
+1. the synthetic data (15 accounts, 11 AEs, 4 segments);
+2. the adoption alert (Acme to AE-1);
+3. four requests from the committed synthetic `demo/v2_requests/requests.csv`:
+   - D1, Elm "SCIM; Audit logs": one alert to AE-8 with both needs;
+   - D2, Acme "Other": review naming AE-1;
+   - D3, Birch, no need: routes to AE-2;
+   - D4, an unknown sender asking for SCIM: review;
+4. the growth list (Hazel at 42 days);
+5. re-segmentation: a config copy in the run folder with SMB 1–499 and MM 500–999. On the same data Acme becomes SMB, still alerts to AE-1, and gets a RevOps mismatch row;
+6. the quality checks on both configs.
+
+The repo config is never changed.
+
+**`python -m pql_scorer.v2.checks`** prints PASS or FAIL per check, naming what failed, and exits 1 on any FAIL. It imports none of the rule code: segments, thresholds (share × employees rounded up, held between floor and cap), current owners and mismatches are worked out from the YAML and the input CSVs; daily users come from `account_metrics.csv`. It fails closed: a missing file, header, column, config key or a number it can't read is a FAIL. The checks:
+1. every alert has its one current owner, the right non-blank segment and a reason;
+2. no account has two alerts of a type in one run;
+3. every request has exactly one outcome (mismatch rows aren't outcomes);
+4. no alert comes from an unknown sender;
+5. no adoption alert is below its threshold;
+6. growth alone made no alert (no alerts file from the growth list, only the two alert types, growth rows agree with alerts.csv);
+7. no growth list is over its segment's limit;
+8. every owner mismatch is in review;
+9. completeness: every account at or above its threshold has an alert or a hold, and every routed request naming an alerting need is in an alert, so empty files can't pass.
+
+`tests/test_v2_checks.py` breaks each check on purpose in a copy of real outputs, including removing Acme's or Elm's alert, a missing file or column, and an unreadable number. It also runs the demo end to end.
+
+**Repeat requests (checked 2026-12-29, not changed).** Two separate SCIM requests from one contact on two dates in one run make one alert naming both, with the latest date (the Day 5b "one alert per account per run" rule). An exactly replayed row is processed once. Separate runs, say one a day, each alert, since the matcher keeps no history.
+- **Flagged, not built:** one run giving two alerts for requests a month apart would change that rule.
+- **Flagged, not built:** telling a replay in a later run from a new request would need a record of past runs.
+- The synthetic data can't show a later as-of, since it ends on 12-15.
+
+**Flagged:** check 1 requires a segment on every alert, but the current rules can route an alert with no segment for an invalid count (the 1,000+ cap, or a stated need). Such an alert would FAIL check 1. Neither the default data nor the demo data has one. Which one should give way is open.
+
+## Remaining (for review)
+- **Known limit: no history between runs.** The prototype keeps no record of what it has already sent, so each new run can alert again on the same request (a stated-need alert) or the same adoption (an adoption alert). Within one run there is at most one alert per account and type. Next step: a record of alerts already sent, checked before alerting.
+- The evaluator is for complete-coverage synthetic data only (see the coverage assumption). Using it on real exports needs coverage metadata or another check first.
+- The placeholders (as-of, 14-day window, 10 dates, the hot rule's 20% shares, the floor of 50, the 1,000 any-size cap, +20%, segment cutoffs, the SMB default for a missing count) and the tier and last-signal choices are prototype assumptions, still to be confirmed or replaced with real definitions.
+- `_expected.csv` relabelled (2026-12-26): still "expected … not a result", and `test_every_expected_scenario_is_checked_against_actual_output` now checks every scenario's expected route against the evaluator's actual output. Only the status text in the generated file changed; to revert, restore `EXPECTED_STATUS` in `generate.py`.
+- **Growth list: built locally on 2026-12-29, for review.** Open: whether 90 days and 5 accounts per AE are right, whether "active people" should be daily users instead, and real snapshot history (the synthetic pattern is made up).
+- **Segments: built locally on 2026-12-29, for review** (see "Segments" above). Open: the made-up AE split, and the next segment rule (job titles), not built.
+- **Alert-rule change: built locally on 2026-12-28, for review** (see "Alert-rule change" below). Open question: whether the 20% shares should differ by segment once real data exists (the config allows it). Whether the floor of 50 and the cap of 1,000 (raised from 200, then 500) are right, and whether routing past an invalid count (decided 2026-12-28) should stay once real data exists.
+- **Day 6 draft email: cut from v2 (2026-12-28).** `src/pql_scorer/v2/drafts.py` was moved outside the repo, not deleted (same SHA-256). It was never wired into the CLI or tested. `v2.draft_max_age_days` stays in `config.yaml` and `settings.py`, now unused. With the file gone, ruff passes, so CI's lint step no longer fails on it.
+- **Day 5b open points:** whether the need list, the Other rule and "one alert per account per run" match real Sales practice, and whether a plan field should come into it (the data has none; every account is treated as Growth).
+- **Segment questions for review:** whether the SMB default for a missing count is right for real accounts (it hides missing data from the segment, though `size_status` still says `missing`), and the cutoffs themselves.
+- Day 5 open points: confirm the synthetic precedence (a unique linked contact routes even on a personal or shared domain), the conservative address subset, and whether historical as-of snapshots are needed (today they're rejected when later rows exist). CI smoke steps for the three v2 commands are added locally (not yet run in CI).
+
+## Alert-rule change (built locally 2026-12-28, for review; placeholder values)
+**Requirement (given 2026-12-28):** alert thresholds by segment. An account is hot when 20% or more of the org is using Wispr, or, to cut noise, when 20 or more people use it and the org has under 100 employees (first given as "more than 20", corrected to "20 or more" on 2026-12-28).
+
+**Decisions taken with you, 2026-12-28:**
+- *Under 100 employees:* only the more-than-20 rule applies, not whichever of the two fires first. **Replaced by the 50 floor** (later 2026-12-28).
+- *"Using":* daily, meaning 10+ distinct dates in the 14-day window.
+- *The old rule:* the new rule replaces the 15-on-one-team rule.
+- *Missing count:* the more-than-20 rule applies. **Replaced by the 50 floor** (a missing count takes its default segment's floor).
+
+**Prototype choices made while building it:**
+- An invalid count: first the count rule with the alert held, then never hot, and finally (decided with you, 2026-12-28) only the any-size rule (now the 1,000 cap), with that alert routed.
+- A fixed number of daily users is hot at any size: 200 when first requested on 2026-12-28, raised to 500, then to 1,000, the same day. It's built as a cap on every threshold, so one function still gives one threshold per account.
+- The floor (2026-12-28, later the same day): "raise the floor from 20 to 50, and raise the upper threshold from 500 to 1000; same 20% rule for other cases". You chose a floor at every size, not only under 100, so no larger org ever needs fewer daily users than a smaller one. It replaced `hot_small_org_under_employees` and `hot_small_org_min_daily_users`; both old keys are now rejected with a "replaced" message.
+- The share is per segment in config, all four at 20%. Since 2026-12-29 the floor, cap, growth signal and alerting needs are per segment too (see "Segments").
+- Teams no longer matter for hot, and a blank team counts.
+- Acme stays at 400 employees and is rebuilt to exactly 80 daily users.
+- The hot count and its threshold replace "hot team" as the mock last signal.
+
+**Why it's built this way (for learning).**
+- *Exact fractions, rounded up.* 20% of 249 is 49.8. Rounding up means "20% or more" is never met by 49 people, and a config value of 0.2 is read as exactly 1/5, not as a binary float.
+- *One function for the threshold.* `settings.hot_threshold` (given a segment's rules by `settings.segment_for`) is used by both the evaluator and the generator's safety net. The generator tests work the threshold out independently, by hand, so a mistake in that one function still fails a test.
+- *Fixture IDs kept stable.* Acme's extra contacts are numbered after the other fixtures, so the inbound tests and the CI smoke requests (C-0001, C-0021, C-0030 to C-0033) didn't have to change.
+
+**Superseded.** The 2026-12-26 provisional proposal (options A to E) is replaced by this section. The data point it recorded still holds: neither of v1's deferred branches fires on the synthetic data.

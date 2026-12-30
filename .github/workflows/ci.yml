@@ -53,3 +53,53 @@ jobs:
           uv run --locked pql-scorer generate-alerts-data --out data/alerts
           uv run --locked pql-scorer alerts --data data/alerts
           test "$(wc -l < runs/alerts_2026-12-15.csv)" -eq 11  # header + 10 alerting accounts
+
+      # v2 (synthetic, local mock outputs only). Counts are the tested fixture outcomes under the
+      # placeholder settings in config.yaml, not Wispr policy.
+      - name: Smoke test (product signals v2 evaluator on synthetic data)
+        run: |
+          uv run --locked pql-scorer generate-v2-data --out data/v2
+          uv run --locked pql-scorer evaluate-v2 --data data/v2 --out runs/v2-smoke
+          test "$(wc -l < runs/v2-smoke/alerts.csv)" -eq 2  # header + Acme's one adoption alert
+          grep -q '^A-0001,Acme,adoption,AE-1,MM,' runs/v2-smoke/alerts.csv
+          test "$(wc -l < runs/v2-smoke/review_queue.csv)" -eq 6  # header + Gorse size_invalid + 4 unassociated
+
+      # The five synthetic requests from tests/test_v2_inbound.py::test_on_the_day3_fixtures, in their own
+      # folder (outside data/v2). Three known contacts route; the three others wait for a person. Elm's known
+      # contact (R6) asks for SCIM: one stated_need alert to Elm's Enterprise AE, AE-8 (no adoption alert).
+      - name: Smoke test (product signals v2 inbound matcher on synthetic requests)
+        run: |
+          mkdir -p runs/v2-inbound-requests
+          printf '%s\n' \
+            'request_id,received_date,email,company_name,stated_need' \
+            'R1,2026-12-14,USER0001@acme.example,,' \
+            'R2,2026-12-14,user0021@birch.example,,' \
+            'R3,2026-12-14,user0030@northwind.example,,' \
+            'R4,2026-12-14,synthetic.user.0001@gmail.com,,' \
+            'R5,2026-12-14,new.person@birch.example,,' \
+            'R6,2026-12-14,user0028@elm.example,,SCIM' \
+            > runs/v2-inbound-requests/requests.csv
+          uv run --locked pql-scorer route-inbound-v2 --data data/v2 \
+            --requests runs/v2-inbound-requests/requests.csv --as-of 2026-12-15 --out runs/v2-inbound
+          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 4  # header + R1 to AE-1 + R2 to AE-2 + R6 to AE-8
+          grep -q '^R1,.*,AE-1,' runs/v2-inbound/routed.csv
+          grep -q '^R2,.*,AE-2,' runs/v2-inbound/routed.csv
+          test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 4  # header + R3, R4, R5
+          test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 2  # header + Elm's one stated_need alert
+          grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
+
+      # Weekly growth list (2026-12-29): growth alone never makes an alert. Acme tops AE-1's MM list (+30 over
+      # 91 days, with its adoption alert); Hazel, live 42 days, tops AE-8's Enterprise list; Gorse (invalid
+      # count) is the one account left off.
+      - name: Smoke test (product signals v2 growth list on synthetic data)
+        run: |
+          uv run --locked pql-scorer growth-list-v2 --data data/v2 --out runs/v2-growth
+          grep -q '^AE-1,MM,1,A-0001,81,30,91,0.2025,yes,$' runs/v2-growth/growth_list.csv
+          grep -q '^AE-8,Enterprise,1,A-0007,6,4,42,0.0030,no,$' runs/v2-growth/growth_list.csv
+          test "$(wc -l < runs/v2-growth/left_off.csv)" -eq 2  # header + Gorse
+          grep -q '^A-0006,AE-2,,invalid_employee_count$' runs/v2-growth/left_off.csv
+          test ! -e runs/v2-growth/alerts.csv  # no alerts file: growth is never an alert
+
+      # The recorded v2 demo, end to end, then its quality checks (it fails if any check fails).
+      - name: Demo (product signals v2, with quality checks)
+        run: PQL="uv run --locked pql-scorer" PY="uv run --locked python" ./demo_v2.sh

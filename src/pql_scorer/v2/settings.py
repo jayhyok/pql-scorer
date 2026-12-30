@@ -1,0 +1,454 @@
+"""Settings for product signals v2, read from the ``v2`` block of ``config.yaml``.
+
+Every value here is a prototype placeholder, not a verified fact. The as-of date, the 14-day
+active window, the 10-day daily-user rule, the segments and their rules, and the default segment for a
+missing count were chosen so the fixtures are deterministic and their boundaries are easy to test. In
+particular the segment cutoffs are not verified Wispr territories.
+
+**Segments (2026-12-29).** Every v2 alert rule belongs to a segment in ``v2.segments``: a label, an
+employee range, an adoption rule (share, floor, cap), a week-over-week growth signal, and the listed
+needs that make a stated_need alert, plus ``growth_list.max_accounts`` for the weekly growth list (never an
+alert; ``growth_lookback_days`` is shared). No segment name is written in the rule code: ``segment_for`` looks
+up an account's segment and returns that segment's rules, and the evaluator and the inbound matcher both
+use it. So rules, and the segments themselves, change by editing config only.
+
+Employee counts come in as raw text, so they can be missing or invalid. ``classify_employee_count``
+says which. A missing count takes the configured default segment (``missing_employee_segment``) and
+all its rules, but keeps the status "missing" and no employee number. An invalid count never gets a
+segment; it gets ``invalid_count_rules`` (an adoption cap, a growth signal and its alert needs).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date, datetime
+from fractions import Fraction
+from pathlib import Path
+
+from pql_scorer.config import ConfigError, normalize_domain
+
+SIZE_OK = "ok"
+SIZE_MISSING = "missing"
+SIZE_INVALID = "invalid"
+
+HOT_SHARE = "share"  # daily users >= the segment's share of employees
+HOT_FLOOR = "floor"  # the share would need fewer than the segment's floor: the floor applies
+HOT_COUNT_ONLY = "count_only"  # a missing count: the default segment's floor, the only rule that needs no count
+HOT_ANY_SIZE = "any_size"  # a cap: the segment's (the share would need more), or invalid_count_rules' only rule
+
+REPLACED_KEYS = {  # v2 keys from before the segments list; a config that still has one is rejected
+    "employee_bands": "segments (each segment's label, min and max)",
+    "hot_min_daily_share_by_segment": "each segment's adoption.share",
+    "hot_min_daily_users_floor": "each segment's adoption.floor",
+    "hot_any_size_min_daily_users": "each segment's adoption.cap and invalid_count_rules.adoption.cap",
+    "signal_min_wow_growth": "each segment's growth.min_wow_growth and invalid_count_rules.growth",
+    "stated_needs": "stated_need_list (the master list) and each segment's stated_need_alerts",
+    "hot_small_org_under_employees": "the 50 floor (each segment's adoption.floor)",
+    "hot_small_org_min_daily_users": "the 50 floor (each segment's adoption.floor)",
+    "hot_min_daily_active_one_team": "the adoption rule (each segment's adoption block)",
+}
+
+
+@dataclass(frozen=True)
+class EmployeeBand:
+    label: str
+    min_employees: int
+    max_employees: int | None  # None: no upper bound (the last band)
+
+    def contains(self, n: int) -> bool:
+        return n >= self.min_employees and (self.max_employees is None or n <= self.max_employees)
+
+
+@dataclass(frozen=True)
+class SegmentRules:
+    """One segment's alert rules, or ``invalid_count_rules`` (label None: no segment, no share or floor)."""
+
+    label: str | None
+    share: Fraction | None  # adoption: daily users >= share x employees, rounded up
+    floor: int | None  # adoption: never fewer than this
+    cap: int  # adoption: never more than this; this many daily users is hot whatever the size
+    min_wow_growth: float  # growth signal: words up at least this much week over week (never an alert)
+    stated_need_alerts: tuple[str, ...]  # listed needs that make a stated_need alert in this segment
+    growth_list_max: int | None = None  # accounts per AE on the weekly growth list; None: invalid_count_rules
+
+
+@dataclass(frozen=True)
+class Segment:
+    band: EmployeeBand
+    rules: SegmentRules
+
+    @property
+    def label(self) -> str:
+        return self.band.label
+
+    @property
+    def min_employees(self) -> int:
+        return self.band.min_employees
+
+    @property
+    def max_employees(self) -> int | None:
+        return self.band.max_employees
+
+
+@dataclass(frozen=True)
+class SizeCheck:
+    status: str  # SIZE_OK, SIZE_MISSING or SIZE_INVALID
+    band: str | None  # the band label when SIZE_OK, the configured default when SIZE_MISSING, else None
+    employees: int | None
+    note: str
+
+
+@dataclass(frozen=True)
+class V2Settings:
+    as_of: date
+    active_window_days: int
+    daily_active_min_days: int
+    wow_interval_days: int
+    growth_lookback_days: int  # growth list: compare with the newest snapshot at least this old (placeholder)
+    segments: tuple[Segment, ...]  # placeholders; upward from 1, no gaps or overlaps, the last open-ended
+    invalid_count_rules: SegmentRules  # for an invalid count, which has no segment
+    missing_employee_segment: str  # placeholder default segment for a blank count; one of the labels
+    personal_domains: frozenset[str]
+    stated_need_list: tuple[str, ...]  # the one master list of allowed needs (placeholders, 2026-12-28)
+    stated_need_other: str  # on the list, but never alerts
+    draft_max_age_days: int = 3  # Day 6 (cut from v2); read from config, unused
+
+    @property
+    def employee_bands(self) -> tuple[EmployeeBand, ...]:
+        return tuple(g.band for g in self.segments)
+
+    def rules_for(self, label: str) -> SegmentRules:
+        return next(g.rules for g in self.segments if g.label == label)
+
+    @property
+    def history_days(self) -> int:
+        """Days of usage a run needs: the active window, or two week-over-week intervals if longer."""
+        return max(self.active_window_days, 2 * self.wow_interval_days)
+
+
+def load_v2_settings(path: Path | str = "config.yaml") -> V2Settings:
+    import yaml
+
+    path = Path(path)
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except FileNotFoundError as exc:
+        raise ConfigError(f"Config file not found: {path}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path} is not valid YAML: {exc}") from exc
+    return parse_v2_settings(raw, source=str(path))
+
+
+def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
+    """Read and check the ``v2`` block (plus the shared ``personal_domains`` list)."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{source}: expected a mapping at the top level.")
+    block = raw.get("v2")
+    if not isinstance(block, dict):
+        raise ConfigError(f"{source}: missing the v2 block.")
+    errors: list[str] = []
+
+    as_of = _as_of(block.get("as_of"), errors)
+    window = _int(block, "active_window_days", errors, 1, 365)
+    min_days = _int(block, "daily_active_min_days", errors, 1, 365)
+    if window and min_days and min_days > window:
+        errors.append(f"v2.daily_active_min_days ({min_days}) can't exceed v2.active_window_days ({window}).")
+    for old, now in REPLACED_KEYS.items():
+        if old in block:
+            errors.append(f"v2.{old} was replaced by {now}; remove it.")
+    wow = _int(block, "wow_interval_days", errors, 1, 365)
+    lookback = _int(block, "growth_lookback_days", errors, 1, 3650)
+    needs, other = _stated_need_list(block.get("stated_need_list"), block.get("stated_need_other"), errors)
+    segments = _segments(block.get("segments"), needs, other, errors)
+    labels = [g.label for g in segments]
+    missing_segment = block.get("missing_employee_segment")
+    if not isinstance(missing_segment, str) or missing_segment not in labels:
+        errors.append(
+            f"v2.missing_employee_segment: expected one of the segment labels {labels}, got {missing_segment!r}."
+        )
+    invalid_rules = _rule_block(block.get("invalid_count_rules"), "v2.invalid_count_rules", None, needs, other, errors)
+    # Day 6 key: absent in a Day 3-5 config, so default to the documented placeholder 3; validate if present.
+    draft_age = _int(block, "draft_max_age_days", errors, 0, 365) if "draft_max_age_days" in block else 3
+
+    personal = raw.get("personal_domains")
+    if not isinstance(personal, list) or not all(isinstance(d, str) for d in personal):
+        errors.append("personal_domains: expected a list of domains.")
+        personal = []
+
+    if errors:
+        raise ConfigError(f"{source} is invalid:\n" + "\n".join(f"  - {e}" for e in errors))
+    return V2Settings(
+        as_of=as_of,
+        active_window_days=window,
+        daily_active_min_days=min_days,
+        wow_interval_days=wow,
+        growth_lookback_days=lookback,
+        segments=segments,
+        invalid_count_rules=invalid_rules,
+        missing_employee_segment=missing_segment,
+        personal_domains=frozenset(normalize_domain(d) for d in personal),
+        stated_need_list=needs,
+        stated_need_other=other,
+        draft_max_age_days=draft_age,
+    )
+
+
+def _stated_need_list(value: object, other: object, errors: list[str]) -> tuple[tuple[str, ...], str]:
+    """The master list of stated needs: non-blank strings, unique ignoring case, with no ";" (which
+    separates needs in one request), and ``stated_need_other`` on the list."""
+    where = "v2.stated_need_list"
+    if not isinstance(value, list) or not value:
+        errors.append(f"{where}: expected a non-empty list of needs.")
+        return (), ""
+    bad = [v for v in value if not isinstance(v, str) or not v.strip() or ";" in v or v != v.strip()]
+    if bad:
+        errors.append(f"{where}: each need must be non-blank text without ';' or edge spaces; got {bad!r}.")
+        return (), ""
+    folded = [v.casefold() for v in value]
+    if len(set(folded)) != len(folded):
+        errors.append(f"{where}: needs must be unique, ignoring case; got {value!r}.")
+    if not isinstance(other, str) or other not in value:
+        errors.append(f"v2.stated_need_other: expected one of {where}, got {other!r}.")
+        other = ""
+    return tuple(value), other
+
+
+def _segments(raw: object, needs: tuple[str, ...], other: str, errors: list[str]) -> tuple[Segment, ...]:
+    """Each segment: label, min, max and its three rule blocks. Bands as ``_bands`` checks them."""
+    where = "v2.segments"
+    if not isinstance(raw, list) or not raw:
+        errors.append(f"{where}: expected a non-empty list of segments.")
+        return ()
+    keys = {"label", "min", "max", "adoption", "growth", "stated_need_alerts", "growth_list"}
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            errors.append(f"{where}[{i}]: expected a mapping.")
+            return ()
+        name = item.get("label", i)
+        missing, extra = sorted(keys - set(item)), sorted(set(item) - keys)
+        if missing or extra:
+            errors.append(f"{where}[{name}]: missing {missing}, unknown {extra}; expected exactly {sorted(keys)}.")
+            return ()
+    bands = _bands([{k: item[k] for k in ("label", "min", "max")} for item in raw], errors)
+    if len(bands) != len(raw):
+        return ()
+    segments = []
+    for band, item in zip(bands, raw, strict=True):
+        rules = _rule_block(item, f"{where}[{band.label}]", band.label, needs, other, errors)
+        segments.append(Segment(band, rules))
+    return tuple(segments)
+
+
+def _rule_block(
+    raw: object, where: str, label: str | None, needs: tuple[str, ...], other: str, errors: list[str]
+) -> SegmentRules:
+    """A segment's rules (``label`` set: adoption share, floor and cap) or invalid_count_rules (``label`` None:
+    adoption cap only, since an invalid count has no size to take a share of)."""
+    empty = SegmentRules(label, None, None, 0, 0.0, ())
+    if not isinstance(raw, dict):
+        errors.append(f"{where}: expected adoption, growth and stated_need_alerts.")
+        return empty
+    for block in ("adoption", "growth", "stated_need_alerts"):
+        if block not in raw:
+            errors.append(f"{where}: missing {block}.")
+    if label is None and set(raw) != {"adoption", "growth", "stated_need_alerts"}:
+        errors.append(f"{where}: expected exactly adoption, growth and stated_need_alerts.")
+    adoption = raw.get("adoption")
+    want = {"share", "floor", "cap"} if label is not None else {"cap"}
+    share = floor = None
+    cap = 0
+    if not isinstance(adoption, dict) or set(adoption) != want:
+        got = sorted(adoption) if isinstance(adoption, dict) else adoption
+        errors.append(f"{where}.adoption: expected exactly {sorted(want)}, got {got!r}.")
+    else:
+        cap = _int(adoption, "cap", errors, 1, 1_000_000, f"{where}.adoption")
+        if label is not None:
+            value = adoption["share"]
+            ok = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+            if not ok or not 0 < value <= 1:
+                errors.append(f"{where}.adoption.share: expected a number above 0 and at most 1, got {value!r}.")
+            else:
+                share = Fraction(str(value))
+            floor = _int(adoption, "floor", errors, 1, 1_000_000, f"{where}.adoption")
+            if cap and floor and cap < floor:
+                errors.append(f"{where}.adoption.cap ({cap}) can't be below its floor ({floor}).")
+    growth = raw.get("growth")
+    min_growth = 0.0
+    if not isinstance(growth, dict) or set(growth) != {"min_wow_growth"}:
+        errors.append(f"{where}.growth: expected exactly min_wow_growth, got {growth!r}.")
+    else:
+        value = growth["min_wow_growth"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            errors.append(f"{where}.growth.min_wow_growth: expected a number of at least 0, got {value!r}.")
+        else:
+            min_growth = float(value)
+    alert_needs = raw.get("stated_need_alerts")
+    chosen: tuple[str, ...] = ()
+    if not isinstance(alert_needs, list):
+        errors.append(f"{where}.stated_need_alerts: expected a list of needs from stated_need_list.")
+    else:
+        unknown = [n for n in alert_needs if n not in needs]
+        if unknown:
+            errors.append(f"{where}.stated_need_alerts: {unknown!r} not on stated_need_list.")
+        if other and other in alert_needs:
+            errors.append(f"{where}.stated_need_alerts: {other!r} never alerts; remove it.")
+        folded = [str(n).casefold() for n in alert_needs]
+        if len(set(folded)) != len(folded):
+            errors.append(f"{where}.stated_need_alerts: needs must be unique; got {alert_needs!r}.")
+        chosen = tuple(n for n in alert_needs if isinstance(n, str))
+    growth_list_max = None
+    if label is not None:  # invalid_count_rules has none: an invalid count is left off the growth list
+        listing = raw.get("growth_list")
+        if not isinstance(listing, dict) or set(listing) != {"max_accounts"}:
+            errors.append(f"{where}.growth_list: expected exactly max_accounts, got {listing!r}.")
+        else:
+            growth_list_max = _int(listing, "max_accounts", errors, 1, 10_000, f"{where}.growth_list")
+    return SegmentRules(label, share, floor, cap, min_growth, chosen, growth_list_max)
+
+
+def segment_for(value: object, s: V2Settings) -> tuple[SizeCheck, SegmentRules]:
+    """The one segment lookup, used by the evaluator, the inbound matcher and the generator: the account's
+    size check and the rules it gets. A counted size gets its segment's rules; a missing count the default
+    segment's (all of them); an invalid count ``invalid_count_rules`` and no segment."""
+    size = classify_employee_count(value, s.employee_bands, s.missing_employee_segment)
+    if size.status == SIZE_INVALID:
+        return size, s.invalid_count_rules
+    return size, s.rules_for(size.band)
+
+
+def classify_employee_count(
+    value: object, bands: tuple[EmployeeBand, ...], missing_segment: str | None = None
+) -> SizeCheck:
+    """Put a raw employee count in a band, or say it is missing or invalid.
+
+    A missing count gets ``missing_segment`` as its band (pass ``V2Settings.missing_employee_segment``;
+    the evaluator does), with status SIZE_MISSING and no employee number, so penetration stays unknown.
+
+    Accepted: a whole number of at least 1, as an int or as plain digits with optional
+    surrounding spaces (``"400"``, ``" 400 "``). Missing: None or blank text. Invalid: anything
+    else, including 0, negatives, decimals (``"12.5"``, ``3.0``), signs (``"+5"``), thousands
+    separators (``"1,200"``), words and booleans. Nothing invalid is rounded or guessed.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        note = f"no employee count; default segment {missing_segment}" if missing_segment else "no employee count"
+        return SizeCheck(SIZE_MISSING, missing_segment, None, note)
+    if isinstance(value, bool):
+        return SizeCheck(SIZE_INVALID, None, None, f"not a whole number: {value!r}")
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        n = int(value.strip())
+    elif (
+        isinstance(value, str)
+        and value.strip().startswith("-")
+        and value.strip()[1:].isascii()
+        and value.strip()[1:].isdigit()
+    ):
+        n = int(value.strip())  # a negative whole number: reported below as "must be at least 1"
+    else:
+        return SizeCheck(SIZE_INVALID, None, None, f"not a whole number: {value!r}")
+    if n < 1:
+        return SizeCheck(SIZE_INVALID, None, n, f"must be at least 1, got {n}")
+    for band in bands:
+        if band.contains(n):
+            return SizeCheck(SIZE_OK, band.label, n, f"{n} employees")
+    return SizeCheck(SIZE_INVALID, None, n, f"no band covers {n}")
+
+
+@dataclass(frozen=True)
+class HotThreshold:
+    rule: str  # HOT_SHARE, HOT_FLOOR, HOT_COUNT_ONLY or HOT_ANY_SIZE
+    min_daily: int  # distinct daily users needed for hot
+    share: Fraction | None  # the segment's share, for HOT_SHARE only
+
+    def met(self, daily_users: int) -> bool:
+        return daily_users >= self.min_daily
+
+
+def hot_threshold(size: SizeCheck, rules: SegmentRules) -> HotThreshold:
+    """Daily users an account needs to be hot under its segment's adoption rule (placeholders, not verified
+    Wispr policy): the segment's share of the employee count, rounded up, but never below its floor and
+    never above its cap. With the repo values (every segment 20%, 50, 1,000): 50 up to 250 employees, 20%
+    from 250 to 5,000, and 1,000 above that. A tie keeps the share's wording (20% of 249 is 49.8, rounded up
+    to 50). A missing count has no employee number, so it takes the default segment's floor. An invalid count
+    has only ``invalid_count_rules``' cap (the evaluator routes that alert and still sends the size to review).
+    """
+    cap = HotThreshold(HOT_ANY_SIZE, rules.cap, None)
+    if size.status == SIZE_INVALID or rules.share is None or rules.floor is None:
+        return cap
+    if size.status != SIZE_OK or size.employees is None:
+        return HotThreshold(HOT_COUNT_ONLY, rules.floor, None)
+    share = rules.share
+    need = -(-share.numerator * size.employees // share.denominator)  # ceiling, in exact integers
+    if need < rules.floor:
+        return HotThreshold(HOT_FLOOR, rules.floor, share)
+    if need > cap.min_daily:
+        return cap
+    return HotThreshold(HOT_SHARE, need, share)
+
+
+def _as_fraction(value: object) -> Fraction:
+    """Exact value of a configured share: 0.2 means 1/5, not the nearest binary float."""
+    return value if isinstance(value, Fraction) else Fraction(str(value))
+
+
+def _as_of(value: object, errors: list[str]) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    errors.append(f"v2.as_of: expected a date like 2026-12-15, got {value!r}.")
+    return date.min
+
+
+def _int(block: dict, key: str, errors: list[str], low: int, high: int, where: str = "v2") -> int:
+    value = block.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        errors.append(f"{where}.{key}: expected a whole number from {low} to {high}, got {value!r}.")
+        return 0
+    return value
+
+
+def _bands(raw: object, errors: list[str]) -> tuple[EmployeeBand, ...]:
+    """Segment bands must start at 1, run upward with no gap or overlap, and end with one open band."""
+    where = "v2.segments"
+    if not isinstance(raw, list) or not raw:
+        errors.append(f"{where}: expected a non-empty list of {{label, min, max}}.")
+        return ()
+    bands: list[EmployeeBand] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict) or set(item) != {"label", "min", "max"}:
+            errors.append(f"{where}[{i}]: expected exactly label, min and max.")
+            return ()
+        label, low, high = item["label"], item["min"], item["max"]
+        if not isinstance(label, str) or not label.strip():
+            errors.append(f"{where}[{i}].label: expected text.")
+            return ()
+        if isinstance(low, bool) or not isinstance(low, int):
+            errors.append(f"{where}[{i}].min: expected a whole number, got {low!r}.")
+            return ()
+        if high is not None and (isinstance(high, bool) or not isinstance(high, int) or high < low):
+            errors.append(f"{where}[{i}].max: expected a whole number of at least min, or null, got {high!r}.")
+            return ()
+        bands.append(EmployeeBand(label.strip(), low, high))
+
+    if bands[0].min_employees != 1:
+        errors.append(f"{where}: the first segment must start at 1, not {bands[0].min_employees}.")
+    for prev, band in zip(bands, bands[1:], strict=False):
+        if prev.max_employees is None:
+            errors.append(f"{where}: only the last segment can have max: null ({prev.label!r} does).")
+        elif band.min_employees != prev.max_employees + 1:
+            errors.append(
+                f"{where}: {band.label!r} must start at {prev.max_employees + 1}, right after {prev.label!r} "
+                f"(no gaps or overlaps), not {band.min_employees}."
+            )
+    if bands[-1].max_employees is not None:
+        errors.append(f"{where}: the last segment must have max: null so every size is covered.")
+    labels = [b.label.casefold() for b in bands]
+    if len(set(labels)) != len(labels):
+        errors.append(f"{where}: segment labels must be unique, ignoring case.")
+    return tuple(bands)

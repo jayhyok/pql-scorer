@@ -88,3 +88,73 @@ alerts:
   ranking_caps:
     self_paid_upgrades: 10        # 10+ self-paid users earns full marks
     words_per_user_week: 8000     # words per active user last week for full volume marks
+
+# Product signals v2 (`pql-scorer generate-v2-data`). Day 3 covers the schema, synthetic data and
+# fixtures only. v1 above is unchanged.
+# Every value below is a PROTOTYPE PLACEHOLDER, not a fact: chosen so the fixtures are deterministic
+# and their boundaries are easy to test. The employee bands are a prototype assumption, not verified
+# Wispr territories. Replace each value once a real definition exists.
+v2:
+  as_of: 2026-12-15                  # placeholder "today" for v2 runs, so every run is repeatable
+  active_window_days: 14             # placeholder: inclusive 14-day window ending on as_of (same as v1)
+  daily_active_min_days: 10          # placeholder: a daily user is active on 10+ distinct dates in it (same as v1)
+  wow_interval_days: 7               # placeholder: week over week = the trailing 7 days vs the 7 days before
+  growth_lookback_days: 90           # placeholder (2026-12-29): the weekly growth list compares active people now
+                                     # with the newest snapshot at least this many days old (or the first one)
+  draft_max_age_days: 3              # placeholder default threshold (3 if absent): drafts only when the sidecar's
+                                     # data_as_of CLAIM is 0-3 days old; this does not verify input freshness.
+                                     # Unused since the Day 6 draft email was cut from v2 (2026-12-28).
+  # Stated needs on inbound requests (2026-12-28): the one master list of allowed needs. Placeholders, not a
+  # verified Wispr list. Which of them make an alert is set per segment below. The data has no plan field,
+  # so every account is treated as being on the Growth plan.
+  stated_need_list: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking,
+                     Named-member usage, Other]
+  stated_need_other: Other           # placeholder: on the list, but never alerts; alone it goes to review
+  # Segments (2026-12-29): every v2 alert rule belongs to one, so rules and segments change here only.
+  # All values are placeholders, not verified Wispr policy; the cutoffs are not verified Wispr territories.
+  # All four segments start with the same values (those in use since 2026-12-28). Rules per segment:
+  #   adoption: hot when daily users (10+ distinct dates in the window) reach share x employees, rounded up,
+  #             never below floor and never above cap (with these values: 50 up to 250 employees, 20% from
+  #             250 to 5,000, 1,000 above that)
+  #   growth: words up min_wow_growth week over week, from a nonzero baseline, is a signal (never an alert)
+  #   stated_need_alerts: listed needs (from stated_need_list, never Other) that make a stated_need alert
+  #   growth_list: max_accounts on each AE's weekly growth list for this segment (2026-12-29; never an alert)
+  # Segments run upward from 1 with no gap or overlap; the last has max: null. Labels are unique.
+  segments:
+    - label: SMB
+      min: 1
+      max: 249
+      adoption: {share: 0.20, floor: 50, cap: 1000}
+      growth: {min_wow_growth: 0.20}
+      stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
+      growth_list: {max_accounts: 5}
+    - label: MM
+      min: 250
+      max: 999
+      adoption: {share: 0.20, floor: 50, cap: 1000}
+      growth: {min_wow_growth: 0.20}
+      stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
+      growth_list: {max_accounts: 5}
+    - label: Enterprise
+      min: 1000
+      max: 9999
+      adoption: {share: 0.20, floor: 50, cap: 1000}
+      growth: {min_wow_growth: 0.20}
+      stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
+      growth_list: {max_accounts: 5}
+    - label: Strategic
+      min: 10000
+      max: null
+      adoption: {share: 0.20, floor: 50, cap: 1000}
+      growth: {min_wow_growth: 0.20}
+      stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
+      growth_list: {max_accounts: 5}
+  missing_employee_segment: SMB      # placeholder default for a blank employee count: it takes all of this
+                                     # segment's rules (size_status stays "missing", penetration blank)
+  # An invalid count (0, -20, "1,200", words) has no segment. Its own small rule block keeps today's behavior:
+  # adoption only at the cap (and that alert routes while the size goes to review), today's growth signal,
+  # and every listed need. It has no growth_list: an invalid count is left off the growth list.
+  invalid_count_rules:
+    adoption: {cap: 1000}
+    growth: {min_wow_growth: 0.20}
+    stated_need_alerts: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking, Named-member usage]
