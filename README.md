@@ -17,9 +17,11 @@ uv run ruff check . && uv run ruff format --check .   # lint, as CI does
 DEMO_PAUSE=3 ./demo_v2.sh    # same, with a pause before each step
 DEMO_INTERNAL=1 ./demo_v2.sh # also shows a change of segment cutoffs (an internal check)
 DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   # short mode for a two-minute recording, every line within 120 characters
+DEMO_REQUESTS=demo/v2_requests ./demo_v2.sh   # all 20 made-up requests instead of the 10
+DEMO_COLOR=0 ./demo_v2.sh    # no color (1 forces it on; by default only a terminal gets color, and NO_COLOR is respected)
 ```
 
-The demo runs on `generate-v2-data --demo` (the base data plus demo accounts A-2001 up, mock opportunities and each contact's plan) and 20 made-up Talk to Sales requests in `demo/v2_requests/requests.csv`, in the live form's fields, with a made-up lookup in `demo/v2_requests/enrichment.csv` (`route-inbound-v2 --enrichment`). The order: data, inbound requests, adoption alerts, the warm outbound list, quality checks.
+The demo runs on `generate-v2-data --demo` (the base data plus demo accounts A-2001 up, 100 accounts in all, mock opportunities and each contact's plan) and 10 made-up Talk to Sales requests in `demo/v2_requests_10/requests.csv`, in the live form's fields, with a made-up lookup in `enrichment.csv` next to it (`route-inbound-v2 --enrichment`). They are copied from the 20 in `demo/v2_requests/`, which the tests also run. Short mode shows three example messages as label and value lists; the full messages are in `mock_messages.csv`. The order: data, inbound requests, adoption alerts, the warm outbound list, quality checks.
 
 v2 is a simpler design, built after feedback on v1. It answers one question for each account: does a rep need to act now, and which rep?
 

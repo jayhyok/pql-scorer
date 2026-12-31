@@ -532,18 +532,18 @@ def test_generated_snapshots_are_weekly_for_90_days_and_end_on_the_evaluators_co
     assert {aid: rows[-1][1] for aid, rows in snaps.items()} == active
 
 
-def test_hazel_is_a_42_day_old_mm_account_growing_on_ae5(fixture_run):
+def test_hazel_is_a_42_day_old_mm_account_growing_on_ae6(fixture_run):
     data, out, ev_out = fixture_run
     hazel = next(a for a in _read(data, "accounts.csv") if a["account_id"] == "A-0007")
     assert (hazel["account_name"], hazel["employee_count"]) == ("Hazel Systems", "2000")
     sales = [a for a in _read(data, "owner_assignments.csv") if a["account_id"] == "A-0007"]
     assert [(a["owner_id"], a["role"], a["start_date"], a["end_date"]) for a in sales] == [
-        ("AE-5", "sales", _day(42), "")  # AE-8 (Enterprise) until the cutoffs changed, 2026-12-29
+        ("AE-6", "sales", _day(42), "")  # the old AE-5, renumbered 2026-12-31
     ]
     contacts = [c for c in _read(data, "contacts.csv") if c["account_id"] == "A-0007"]
     assert contacts and {c["signup_date"] for c in contacts} == {_day(42)}
     assert _listed(out)["A-0007"] == {
-        "owner_id": "AE-5",
+        "owner_id": "AE-6",
         "segment": "MM",
         "rank": "1",
         "account_id": "A-0007",
@@ -570,7 +570,7 @@ def test_fixture_rows_on_the_generated_data(fixture_run):
         {"account_id": "A-0005", "owner_id": "AE-3", "segment": "SMB", "reason": "missing_employee_count"},  # Fir
         {"account_id": "A-0006", "owner_id": "AE-2", "segment": "", "reason": "invalid_employee_count"},  # Gorse
         {"account_id": "A-1001", "owner_id": "AE-3", "segment": "SMB", "reason": below},  # 18
-        {"account_id": "A-1004", "owner_id": "AE-9", "segment": "Enterprise", "reason": below},  # 4,906 < 5,000
+        {"account_id": "A-1004", "owner_id": "AE-8", "segment": "Enterprise", "reason": below},  # 4,906 < 5,000
         {"account_id": "A-1007", "owner_id": "AE-3", "segment": "SMB", "reason": below},  # 116
     ]
 

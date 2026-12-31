@@ -194,8 +194,8 @@ def _new(rid, email, size="", need="SCIM", received=1, other=""):
     [
         ("1-50", "SMB", "AE-1"),
         ("100-499", "SMB", "AE-1"),
-        ("500-2499", "MM", "AE-4"),
-        ("2500-9999", "Enterprise", "AE-7"),
+        ("500-2499", "MM", "AE-5"),
+        ("2500-9999", "Enterprise", "AE-8"),
         ("10000+", "Strategic", "AE-10"),
         ("", "SMB", "AE-1"),  # blank: the default segment
     ],

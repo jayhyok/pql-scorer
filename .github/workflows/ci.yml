@@ -99,21 +99,21 @@ jobs:
           grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
           grep -q '^stated_need,,AE-1,SMB,SCIM (2026-12-14),.*,newco.example$' runs/v2-inbound/alerts.csv
 
-      # Weekly growth list (2026-12-29): growth alone never makes an alert. Hazel, live 42 days, tops AE-5's MM
+      # Weekly growth list (2026-12-29): growth alone never makes an alert. Hazel, live 42 days, tops AE-6's MM
       # list. Since 2026-12-30 Acme (+30 over 90 days) is left off: it has an adoption alert this run. Size
       # filter (2026-12-29): Birch and fillers A-1001, A-1004, A-1007 are under their segment's minimum and Fir
       # has no count, so they join Gorse (invalid count) in left_off.csv.
       - name: Smoke test (product signals v2 growth list on synthetic data)
         run: |
           uv run --locked pql-scorer growth-list-v2 --data data/v2 --out runs/v2-growth
-          grep -q '^AE-5,MM,1,A-0007,6,4,42,0.0030,no,$' runs/v2-growth/growth_list.csv
+          grep -q '^AE-6,MM,1,A-0007,6,4,42,0.0030,no,$' runs/v2-growth/growth_list.csv
           test "$(wc -l < runs/v2-growth/growth_list.csv)" -eq 2  # header + Hazel
           test "$(wc -l < runs/v2-growth/left_off.csv)" -eq 8  # header + Acme, Birch, Fir, Gorse, A-1001, A-1004, A-1007
           grep -q '^A-0001,AE-1,SMB,adoption_alert_sent$' runs/v2-growth/left_off.csv
           grep -q '^A-0006,AE-2,,invalid_employee_count$' runs/v2-growth/left_off.csv
           grep -q '^A-0002,AE-2,SMB,below_segment_minimum_size$' runs/v2-growth/left_off.csv
           grep -q '^A-0005,AE-3,SMB,missing_employee_count$' runs/v2-growth/left_off.csv
-          grep -q '^A-1004,AE-9,Enterprise,below_segment_minimum_size$' runs/v2-growth/left_off.csv
+          grep -q '^A-1004,AE-8,Enterprise,below_segment_minimum_size$' runs/v2-growth/left_off.csv
           test ! -e runs/v2-growth/alerts.csv  # no alerts file: growth is never an alert
 
       # The recorded v2 demo, end to end, then its quality checks (it fails if any check fails).

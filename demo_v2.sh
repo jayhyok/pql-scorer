@@ -6,8 +6,11 @@
 #   DEMO_RUNS=<folder>                 parent folder for the run (default: runs)
 #   DEMO_INTERNAL=1 ./demo_v2.sh       also show the re-segmentation (its checks run either way)
 #   DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   short mode for a two-minute recording: every line within 120
-#                                      characters, three full mock messages, left-off counts by reason, and a
+#                                      characters, three example messages, left-off counts by reason, and a
 #                                      pause before each step and each part of step 2
+#   DEMO_REQUESTS=<folder>             the folder with requests.csv and enrichment.csv (default: the 10 in
+#                                      demo/v2_requests_10; demo/v2_requests has all 20)
+#   DEMO_COLOR=1 or 0                  force color on or off (default: only in a terminal, and not with NO_COLOR)
 # Every run writes to a new folder, runs/demo-v2-<date-time>/, and never replaces one. All rule values are
 # the placeholders in config.yaml, not Wispr policy. No live CRM, enrichment or email.
 set -euo pipefail
@@ -20,10 +23,26 @@ SHORT="${DEMO_SHORT:-0}"
 WIDTH=120  # short mode: no printed line is wider than this
 RUNS="${DEMO_RUNS:-runs}"
 RUN="$RUNS/demo-v2-$(date +%Y%m%d-%H%M%S)"
-REQUESTS=demo/v2_requests/requests.csv
-ENRICHMENT=demo/v2_requests/enrichment.csv  # synthetic lookup (display only)
+REQUESTS_DIR="${DEMO_REQUESTS:-demo/v2_requests_10}"
+REQUESTS="$REQUESTS_DIR/requests.csv"
+ENRICHMENT="$REQUESTS_DIR/enrichment.csv"  # synthetic lookup (display only)
+EXAMPLES="Elm Partners,UnknownCo,Maple Finance"  # short mode's example messages: T01, T10 and T06
 AS_OF=2026-12-15
 
+# Color is decided once, here, from this script's own output: the commands below often print into a pipe.
+case "${DEMO_COLOR:-}" in
+  0 | 1) ;;
+  "") if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]]; then DEMO_COLOR=1; else DEMO_COLOR=0; fi ;;
+  *) echo "error: DEMO_COLOR must be 1 or 0, not '$DEMO_COLOR'; nothing written." >&2; exit 2 ;;
+esac
+export DEMO_COLOR  # show.py follows it
+
+for file in "$REQUESTS" "$ENRICHMENT"; do
+  if [[ ! -f "$file" ]]; then
+    echo "error: $file is missing; nothing written." >&2
+    exit 1
+  fi
+done
 if [[ -e "$RUN" ]]; then
   echo "error: $RUN already exists; nothing written." >&2
   exit 1
@@ -39,11 +58,27 @@ else
 fi
 wrap() { if short; then fold -s -w "$WIDTH" | sed 's/ *$//'; else cat; fi; }  # short mode: break at spaces
 say() { echo "$@" | wrap; }
+# Colors go on last, after any wrapping, so the codes never count towards a line's width. The codes are the ones
+# in src/pql_scorer/v2/color.py, plus bold blue for step headings and bold red for FAIL.
+ESC=$'\033'
+paint() {  # paint <code>: color every line of the input
+  if [[ "$DEMO_COLOR" == 1 ]]; then sed -E "s/^( *)(.*[^ ])/\\1${ESC}[$1m\\2${ESC}[0m/"; else cat; fi
+}
+GREEN="38;5;34" AMBER="38;5;172" MAGENTA="38;5;206"
+say_in() { local code="$1"; shift; say "$@" | paint "$code"; }
+paint_checks() {  # PASS green, FAIL red; the closing count too
+  if [[ "$DEMO_COLOR" == 1 ]]; then
+    sed -E -e "s/^(PASS|All [0-9]+ checks passed\.)/${ESC}[${GREEN}m\\1${ESC}[0m/" \
+      -e "s/^(FAIL|[0-9]+ check\(s\) failed.*|Checks not run.*)/${ESC}[1;38;5;203m\\1${ESC}[0m/"
+  else
+    cat
+  fi
+}
 pause() { if short; then sleep "$PAUSE"; fi; }  # extra pauses inside a step, short mode only
 step() {
   sleep "$PAUSE"
   echo
-  say "== $1"
+  say_in "1;38;5;75" "== $1"
   echo
 }
 quiet() { "$@" >> "$RUN/commands.log"; }  # each command's own summary goes to the log
@@ -71,10 +106,11 @@ if short; then
   show inbound --inbound "$RUN/inbound" --no-message
   pause
   echo
-  say "  Mock messages (email + Slack, not sent), three examples: a closed-lost account, a new company by round robin, expansion:"
-  show messages --inbound "$RUN/inbound" --ids D01,D16,D09
+  say "  Mock messages (email + Slack, not sent), three examples: closed lost before, new company, expansion:"
   echo
-  say "  The other routed requests' mock messages are in mock_messages.csv."
+  show messages --inbound "$RUN/inbound" --accounts "$EXAMPLES"
+  echo
+  say "  The full message for every routed request, with the form answers, is in mock_messages.csv."
   pause
 else
   say "  Routed to an AE (known contact, a domain only one account claims, round robin, or a new company), with the mock message:"
@@ -88,17 +124,18 @@ say "  Sent to Support (not Sales):"
 show table "$RUN/inbound/support.csv" --cols request_id,requester_name,email,other_text \
   --labels Request,Requester,Email,"Other (text)"
 echo
-say "  Sent to RevOps for review:"
-show table "$RUN/inbound/inbound_review.csv" --cols request_id,email,reason_code,detail --labels Request,From,Why,Detail
+say_in "$MAGENTA" "  Sent to RevOps for review:"
+show table "$RUN/inbound/inbound_review.csv" --cols request_id,email,reason_code,detail --labels Request,From,Why,Detail \
+  --color Why=revops
 
 step "3. Secondary alert: meaningful adoption: daily users at or above the segment's threshold (placeholders)"
 say "  Thresholds by segment:"
 show thresholds --config config.yaml
 echo
-say "  Adoption alerts sent:"
+say_in "$GREEN" "  Adoption alerts sent:"
 show adoption --evaluate "$RUN/evaluate" --config config.yaml
 echo
-say "  Held, not sent (an open opportunity, an Enterprise customer, or closed lost recently: the pause, a placeholder):"
+say_in "$AMBER" "  Held, not sent (an open opportunity, an Enterprise customer, or closed lost recently: the pause, a placeholder):"
 show held --evaluate "$RUN/evaluate"
 
 step "4. Warm outbound: high-fit accounts (at least half of their segment's top size; Strategic has no minimum) growing via self-serve, that sales can help convert sooner to enterprise plan (never an alert)"
@@ -125,21 +162,21 @@ if [[ "${DEMO_INTERNAL:-0}" == 1 ]]; then
   step "Internal: re-segmentation, SMB up to 249 and MM from 250, on the same data (config copy in the run folder)"
   show adoption --evaluate "$RUN/reseg/evaluate" --config "$RUN/reseg/config.yaml"
   echo
-  echo "  For RevOps (the AE covers another segment; nothing is reassigned):"
+  say_in "$MAGENTA" "  For RevOps (the AE covers another segment; nothing is reassigned):"
   show table "$RUN/reseg/evaluate/review_queue.csv" --where reason_code=owner_segment_mismatch \
-    --cols subject,reason_code,detail --labels Account,Why,Detail
+    --cols subject,reason_code,detail --labels Account,Why,Detail --color Why=revops
 fi
 
 step "5. Quality checks on the outputs"
 $PY -m pql_scorer.v2.checks --data "$RUN/data" --config config.yaml --evaluate "$RUN/evaluate" \
   --requests "$REQUESTS" --inbound "$RUN/inbound" --growth "$RUN/growth" --as-of "$AS_OF" --require-needs \
-  | tee "$RUN/checks.txt" | wrap
+  | tee "$RUN/checks.txt" | wrap | paint_checks  # the saved file stays plain
 echo "Re-segmented config:" >> "$RUN/checks.txt"
 if [[ "${DEMO_INTERNAL:-0}" == 1 ]]; then
   echo
   echo "  Re-segmented config:"
   $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" \
-    --evaluate "$RUN/reseg/evaluate" | tee -a "$RUN/checks.txt" | wrap
+    --evaluate "$RUN/reseg/evaluate" | tee -a "$RUN/checks.txt" | wrap | paint_checks
 else
   $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" \
     --evaluate "$RUN/reseg/evaluate" >> "$RUN/checks.txt"

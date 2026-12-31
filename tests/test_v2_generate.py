@@ -245,15 +245,15 @@ def _check_ownership(folder: Path, as_of: date) -> None:
 
 
 # The made-up AE split (2026-12-29): each AE covers exactly one segment; a segment can have several AEs.
-# AE-1 and AE-4 swapped segments with the new cutoffs (2026-12-29), so no default account is mismatched.
+# Renumbered 2026-12-31: a fourth SMB AE, and two Enterprise AEs instead of three. No default account is mismatched.
 AE_SEGMENTS = {
     "AE-1": "SMB",
     "AE-2": "SMB",
     "AE-3": "SMB",
-    "AE-4": "MM",
+    "AE-4": "SMB",
     "AE-5": "MM",
     "AE-6": "MM",
-    "AE-7": "Enterprise",
+    "AE-7": "MM",
     "AE-8": "Enterprise",
     "AE-9": "Enterprise",
     "AE-10": "Strategic",
@@ -276,8 +276,8 @@ def test_every_account_has_an_ae_from_its_own_segment(default_dir, settings):
             continue  # an invalid count (Gorse) has no segment to match
         assert [AE_SEGMENTS[o] for o in current] == [rules.label], account_id
     current = {a: [o for s, e, o in p if e is None][-1] for a, p in _sales_periods(default_dir).items()}
-    assert (current["A-0001"], current["A-0003"], current["A-0004"]) == ("AE-1", "AE-4", "AE-8")
-    assert current["A-0007"] == "AE-5"  # Hazel (2,000) is MM
+    assert (current["A-0001"], current["A-0003"], current["A-0004"]) == ("AE-1", "AE-5", "AE-8")
+    assert current["A-0007"] == "AE-6"  # Hazel (2,000) is MM
 
 
 # Before the AE split, written down on 2026-12-29: only owners.csv and owner_assignments.csv may change.
@@ -770,7 +770,9 @@ BIRCH_CRM_DEMO = "A-0002,,,,"  # --demo clears Birch's signed_date (2026-12-30):
 def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
     """Every base row is kept, except Birch's two (2026-12-30, the user's demo list, --demo only): its mock CRM
     signed_date is cleared and its CSM-1 assignment is gone; and (2026-12-31) the department cell of D01's and D02's
-    contacts, set to IT."""
+    contacts, set to IT; and Acme's snapshots, 2 higher at every date (its 2 extra daily users, 2026-12-31), so its
+    change over the 90 days is the same; and Gorse's employee count, 120 instead of -20 (2026-12-31), without its
+    size_invalid expectation, which is about the base data."""
     for name in v2.FILES:
         base = (default_dir / name).read_text().splitlines()
         demo = (demo_dir / name).read_text().splitlines()
@@ -793,6 +795,18 @@ def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
                 cells[column] = department
                 assert demo[i] == ",".join(cells), email
                 base[i] = demo[i]
+        if name == "accounts.csv":
+            assert base[6] == "A-0006,Gorse Labs,-20"
+            base[6] = "A-0006,Gorse Labs,120"
+        if name == "_expected.csv":
+            gone = [row for row in base if row.startswith("size_invalid,A-0006,")]
+            assert len(gone) == 1
+            base.remove(gone[0])
+            assert demo == base
+        if name == "account_snapshots.csv":
+            extra = v2.DEMO_EXTRA_DAILY["A-0001"]
+            rows = [row.rpartition(",") for row in base]
+            base = [f"{k},{int(n) + extra}" if k.startswith("A-0001,") else f"{k},{n}" for k, _, n in rows]
         if name == "owner_assignments.csv":
             gone = [row for row in base if row.startswith("A-0002,CSM-1,")]
             assert len(gone) == 1 and gone[0] not in demo
@@ -813,17 +827,17 @@ def test_demo_data_has_two_adoption_alerts_per_segment_and_no_new_signal(demo_di
     assert {_rules(employees[a], settings).label for a in DEMO_PAUSED} == {"SMB"}
 
 
-def test_demo_data_gives_ae5_five_growing_accounts_big_enough_for_the_list(demo_dir):
+def test_demo_data_gives_ae6_five_growing_accounts_big_enough_for_the_list(demo_dir):
     current = {a: [o for s, e, o in p if e is None] for a, p in _sales_periods(demo_dir).items()}
     employees = {a["account_id"]: int(a["employee_count"] or 0) for a in _read(demo_dir, "accounts.csv")}
-    ae5 = sorted(a for a, owners in current.items() if owners == ["AE-5"] and employees[a] >= 1250)
+    ae6 = sorted(a for a, owners in current.items() if owners == ["AE-6"] and employees[a] >= 1250)
     # 2026-12-30: A-2016 and A-2017 added, so five stay listed once stated-need alerts leave Hazel and Quince off.
-    assert ae5 == ["A-0007", "A-2008", "A-2009", "A-2010", "A-2011", "A-2016", "A-2017"]
+    assert ae6 == ["A-0007", "A-2008", "A-2009", "A-2010", "A-2011", "A-2016", "A-2017"]
     contacts = _read(demo_dir, "contacts.csv")
     last_named = max(i for i, c in enumerate(contacts) if c["email"] == "jo.park@xylem.example")
     late = [i for i, c in enumerate(contacts) if c["account_id"] in ("A-2016", "A-2017")]
     assert late and min(late) > last_named  # after every earlier demo row: no existing contact ID moves
-    assert current.get("A-2013", []) == [] and sorted(current["A-2015"]) == ["AE-4", "AE-6"]  # round robin; a conflict
+    assert current.get("A-2013", []) == [] and sorted(current["A-2015"]) == ["AE-5", "AE-7"]  # round robin; a conflict
     emails = Counter(c["email"].lower() for c in _read(demo_dir, "contacts.csv") if c["account_id"] == "A-2014")
     assert emails["alex.moore@wren.example"] == 2  # a duplicate identity
 

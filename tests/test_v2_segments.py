@@ -242,7 +242,7 @@ def test_merging_two_segments_works(tmp_path, data):
     assert [(a["account_id"], a["owner_id"], a["segment"]) for a in alerts] == [("A-0001", "AE-1", "SMB")]  # as before
     bands = (("SMB", 1, 499), ("MM-Ent", 500, 9999), ("Strategic", 10000, None))
     expected = _expected_mismatches(data, bands)
-    # Dunlin (AE-4, MM), Hazel (AE-5, MM) and Elm (AE-8, Enterprise) are MM-Ent now, which no AE covers.
+    # Dunlin (AE-5, MM), Hazel (AE-6, MM) and Elm (AE-8, Enterprise) are MM-Ent now, which no AE covers.
     assert {"A-0003", "A-0004", "A-0007"} <= expected and "A-0001" not in expected
     assert _mismatch_rows(ev_out) == expected
     in_alerts = _read(in_out, "alerts.csv")

@@ -1,0 +1,11 @@
+request_id,received_date,email,company_name,requester_name,company_size,number_of_users,role,help_topic,anything_else,stated_need,other_text
+T01,2026-12-14,user0028@elm.example,Elm Partners,Maria Lopez,2500-9999,201-500,IT,Learn about security & privacy,We need SCIM before our next access review,SCIM; Audit logs,
+T02,2026-12-13,dana.kim@dunlin.example,Dunlin Holdings,Dana Kim,500-2499,500-1000,IT,Learn about security & privacy,Our compliance team wants the data policy turned on before audit season,Enforced data policy,
+T03,2026-12-14,new.person@birch.example,Birch,Jamie Fox,51-99,1-50,Manager,Learn about security & privacy,,SCIM,
+T04,2026-12-12,omar.haddad@hazel.example,Hazel Systems,Omar Haddad,500-2499,201-500,Procurement,Inquire about enterprise pricing,We pay by purchase order only,PO or invoice terms,
+T05,2026-12-14,priya.shah@kestrel.example,Kestrel Health,Priya Shah,500-2499,51-200,Security,Learn about security & privacy,,App blocking,
+T06,2026-12-13,ana.costa@maple.example,Maple Finance,Ana Costa,2500-9999,500-1000,Procurement,Inquire about enterprise pricing,,Other,Pricing for 300 more seats on an annual contract
+T07,2026-12-14,tom.baker@rowan.example,Rowan Bank,Tom Baker,500-2499,1-50,Individual Contributor,Need help with sign up & onboarding,,Other,Following up on support ticket 4821 I submitted three weeks ago; dictation stops in our IDE
+T08,2026-12-14,jordan.lee@gmail.com,Lee Consulting,Jordan Lee,1-50,1-50,Exec/VP/Director,Learn about security & privacy,,SCIM,
+T09,2026-12-12,new.buyer@northwind.example,Northwind,Casey Morgan,500-2499,51-200,IT,Learn about security & privacy,,Audit logs,
+T10,2026-12-14,hello@unknownco.example,UnknownCo,Taylor Reed,51-99,1-50,Exec/VP/Director,Learn about security & privacy,,Enforced data policy,

@@ -9,7 +9,7 @@
     python -m pql_scorer.v2.show adoption --evaluate <evaluate-v2 out> --config config.yaml
     python -m pql_scorer.v2.show sizes --config config.yaml         the warm outbound list's size minimums
     python -m pql_scorer.v2.show growth --growth <growth-list-v2 out> --data <v2 data>
-    python -m pql_scorer.v2.show messages --inbound <route-inbound-v2 out> --ids D01,D04  full mock messages
+    python -m pql_scorer.v2.show messages --inbound <out> --accounts "Elm Partners,UnknownCo"   example messages
     python -m pql_scorer.v2.show reasons FILE                       left_off.csv as a count per reason
     python -m pql_scorer.v2.show context --inbound <out> --part form|lookup   request_context.csv, two views
     python -m pql_scorer.v2.show owned --inbound <out>              existing conversations and customer requests
@@ -17,6 +17,8 @@
 
 ``--max-width N`` (before the subcommand) keeps every printed line within N characters: the widest columns
 wrap more narrowly until the table fits (the demo's short mode, 2026-12-30).
+
+Colors (2026-12-31) are on only in a terminal; see ``pql_scorer.v2.color`` for NO_COLOR and DEMO_COLOR.
 
 ``set-bands`` writes a changed copy of a config to a new file (it never replaces one), moving only the named
 segments' employee ranges; every rule value stays as it was.
@@ -30,14 +32,21 @@ import re
 import sys
 import textwrap
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
 
+from pql_scorer.v2.color import CODES, paint
 from pql_scorer.v2.settings import SIZE_OK, SizeCheck, hot_threshold, load_v2_settings, segment_for
 
 WIDTH = 64  # longer cells wrap onto more lines
 MAX_WIDTH: int | None = None  # set by --max-width: no printed line is wider than this
+Style = str | Callable[[str], str]  # a column's color: one style, or a function that colors one laid-out line
+MESSAGE_LABELS = re.compile(  # the labels that start a line of a mock message
+    r"^(Why you|Need|Requester|Form answers|Company|Usage|Plans on this domain|Last closed lost|Closed lost recently):"
+)
+EXAMPLE_LABELS = ("Why you", "Need", "Requester", "Company", "Usage", "Last closed lost")  # after "To"
 
 
 def _rows(path: Path) -> list[dict]:
@@ -50,7 +59,23 @@ def _wrap(value: object, width: int) -> list[str]:
     return [line for part in str(value).split("\n") for line in (textwrap.wrap(part, width) or [""])]
 
 
-def print_table(header: list[str], rows: list[list[str]], width: int = WIDTH) -> None:
+def _paint_alert(text: str) -> str:
+    return paint(text, "held" if text.strip() == "no alert" else "alert")
+
+
+def _paint_label(text: str) -> str:
+    return MESSAGE_LABELS.sub(lambda m: paint(m.group(), "label"), text)
+
+
+def _paint(text: str, style: Style | None) -> str:
+    return style(text) if callable(style) else paint(text, style)
+
+
+def print_table(
+    header: list[str], rows: list[list[str]], width: int = WIDTH, styles: dict[str, Style] | None = None
+) -> None:
+    """``styles``: a color for a column, by its header. Colors are added after the layout, so the widths, the
+    wrapping and the text are the same with and without them."""
     if not rows:
         print("  (none)")
         return
@@ -66,11 +91,15 @@ def print_table(header: list[str], rows: list[list[str]], width: int = WIDTH) ->
                     break
                 widths[i] -= 1
         cells = [[_wrap(v, widths[i]) for i, v in enumerate(row)] for row in rows]
-    print("  " + "  ".join(h.ljust(w) for h, w in zip(header, widths, strict=True)).rstrip())
+    colors = [(styles or {}).get(h) for h in header]
+    print("  " + "  ".join(paint(h.ljust(w), "head") for h, w in zip(header, widths, strict=True)).rstrip())
     print("  " + "  ".join("-" * w for w in widths))
     for row in cells:
         for k in range(max(len(c) for c in row)):
-            line = [(c[k] if k < len(c) else "").ljust(w) for c, w in zip(row, widths, strict=True)]
+            line = [
+                _paint((c[k] if k < len(c) else "").ljust(w), style)
+                for c, w, style in zip(row, widths, colors, strict=True)
+            ]
             print("  " + "  ".join(line).rstrip())
 
 
@@ -81,7 +110,8 @@ def table(args: argparse.Namespace) -> int:
         rows = [r for r in rows if r.get(col) == value]
     cols = args.cols.split(",") if args.cols else list(rows[0]) if rows else []
     labels = args.labels.split(",") if args.labels else cols
-    print_table(labels, [[r[c] for c in cols] for r in rows])
+    styles = dict(spec.rsplit("=", 1) for spec in args.color)
+    print_table(labels, [[r[c] for c in cols] for r in rows], styles=styles)
     return 0
 
 
@@ -161,26 +191,36 @@ def inbound(args: argparse.Namespace) -> int:
         )
     header = ["Request", "AE", "Account", "Stated need", "Alert", "Mock message (email + Slack, not sent)"]
     if args.no_message:
-        print_table(header[:-1], [row[:-1] for row in rows], width=46)
-    else:
-        print_table(header, rows, width=46)
+        header, rows = header[:-1], [row[:-1] for row in rows]
+    print_table(header, rows, width=46, styles={header[-1]: _paint_label, "Alert": _paint_alert})
     return 0
 
 
 def messages(args: argparse.Namespace) -> int:
-    """The full mock message for each named request, wrapped to the width (never sent: a local file only)."""
-    wanted = args.ids.split(",")
-    found = {m["request_id"]: m for m in _rows(args.inbound / "mock_messages.csv")}
-    width = (MAX_WIDTH or 120) - 4
-    for rid in wanted:
-        m = found.get(rid)
+    """Example mock messages (never sent: a local file only), one for each named account: its first routed request,
+    as an aligned label and value list. The form answers and plans are left out; mock_messages.csv has it all."""
+    found: dict[str, dict] = {}
+    for m in _rows(args.inbound / "mock_messages.csv"):
+        found.setdefault(m["account_name"], m)
+    pad = max(len(label) for label in EXAMPLE_LABELS) + 2
+    width = (MAX_WIDTH or 120) - 4 - pad
+    for n, name in enumerate(args.accounts.split(",")):
+        if n:
+            print()
+        m = found.get(name)
         if m is None:
-            print(f"  {rid}: no mock message (not routed)")
+            print(f"  {name}: no mock message (no routed request)")
             continue
-        print(f"  {rid} to {m['owner_id']}:")
-        for line in m["message"].split("\n"):
-            for k, piece in enumerate(textwrap.wrap(line, width - 2) or [""]):
-                print(f"    {'  ' if k else ''}{piece}")
+        title, *lines = m["message"].split("\n")
+        values = {label: value for label, _, value in (line.partition(": ") for line in lines)}
+        values["To"] = f"{m['owner_id']} (mock: {m['channels'].replace('; ', ' and ')}, not sent)"
+        for line in textwrap.wrap(title.partition("] ")[2], (MAX_WIDTH or 120) - 2):
+            print(f"  {paint(line, 'head')}")
+        for label in ("To", *EXAMPLE_LABELS):
+            for k, piece in enumerate(textwrap.wrap(values.get(label, ""), width) or [""]):
+                if label == "Need":
+                    piece = piece.replace("(stated-need alert)", paint("(stated-need alert)", "alert"))
+                print(f"    {paint(label.ljust(pad), 'label') if k == 0 else ' ' * pad}{piece}".rstrip())
     return 0
 
 
@@ -252,7 +292,7 @@ def held(args: argparse.Namespace) -> int:
         rows.append(
             [m.get("size_tier", "") or "none", m.get("account_name", r["subject"]), m.get("sales_owner", ""), why]
         )
-    print_table(["Segment", "Account", "AE", "Held because"], rows)
+    print_table(["Segment", "Account", "AE", "Held because"], rows, styles={"Held because": "held"})
     return 0
 
 
@@ -315,6 +355,7 @@ def adoption(args: argparse.Namespace) -> int:
     print_table(
         ["Segment", "Account", "Employees", "AE", "Daily users (10+ dates in 14 days)", "Needed"],
         [row for _, row in sorted(rows, key=lambda x: x[0])],
+        styles={"Account": "alert"},
     )
     return 0
 
@@ -362,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--cols")
     t.add_argument("--labels")
     t.add_argument("--where", action="append", default=[])
+    t.add_argument("--color", action="append", default=[], help=f"LABEL=STYLE; styles: {', '.join(CODES)}")
     o = sub.add_parser("overview")
     o.add_argument("--data", type=Path, required=True)
     o.add_argument("--config", type=Path, required=True)
@@ -375,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--no-message", action="store_true", help="leave out the mock message column")
     msg = sub.add_parser("messages")
     msg.add_argument("--inbound", type=Path, required=True)
-    msg.add_argument("--ids", required=True, help="request IDs, comma-separated")
+    msg.add_argument("--accounts", required=True, help="account names, comma-separated")
     sub.add_parser("reasons").add_argument("file", type=Path)
     sub.add_parser("thresholds").add_argument("--config", type=Path, required=True)
     a = sub.add_parser("adoption")
