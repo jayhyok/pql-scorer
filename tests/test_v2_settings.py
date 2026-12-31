@@ -81,7 +81,7 @@ def test_repo_config_holds_the_placeholders(settings):
         assert (r.label, r.share, r.floor, r.cap) == (g.label, Fraction(1, 5), 50, 1000)
         assert r.min_wow_growth == pytest.approx(0.20)
         assert r.stated_need_alerts == tuple(ALERT_NEEDS)
-        assert r.growth_list_max == 20  # growth list: at most 20 accounts per AE (placeholder; was 5 until 2026-12-29)
+        assert r.growth_list_max == 10  # up to 10 per AE (placeholder; 20 on 2026-12-29, 10 since 2026-12-31)
     # Warm outbound list size filter (placeholder, 2026-12-29): half the segment's max, rounded up; none for Strategic.
     assert {g.label: g.rules.growth_list_min_employees for g in settings.segments} == {
         "SMB": 250,

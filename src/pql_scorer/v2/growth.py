@@ -11,7 +11,7 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   With less history that is the first snapshot. ``days_compared`` always says how far back it is.
 * **Listed:** only accounts that grew (change above 0), for the current Sales owner. Ranked by people
   gained, then by account_id, within one AE and one segment (each AE covers one segment), up to that
-  segment's ``growth_list.max_accounts`` (20, a placeholder; 5 until 2026-12-29).
+  segment's ``growth_list.max_accounts`` (10, a placeholder; 5, then 20 on 2026-12-29, 10 since 2026-12-31).
 * **Size filter (2026-12-29, an untested placeholder):** a grown account is listed only if its employee count
   is at least its own segment's ``growth_list.min_share_of_segment_max`` of the segment's max, rounded up
   (0.5: SMB 250, MM 1,250, Enterprise 5,000; Strategic has no minimum), so sales time goes to the larger

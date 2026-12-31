@@ -5,7 +5,7 @@ active people in the oldest snapshot at most ``growth_lookback_days`` (90, a pla
 maximum comparison) old: with less history that is the first snapshot; with none that recent, the account is
 left off (``no_recent_snapshot``). An account with an adoption alert in the same run is left off
 (``adoption_alert_sent``). Ranked by people gained, then account_id, per AE and segment, up to the
-segment's ``growth_list.max_accounts`` (20 in the repo config, a placeholder;
+segment's ``growth_list.max_accounts`` (10 in the repo config since 2026-12-31, a placeholder;
 tests of the cutoff set their own). Expected values are written out here by hand.
 """
 
@@ -206,7 +206,7 @@ GAINS = {"A-0101": 3, "A-0102": 5, "A-0103": 5, "A-0104": 1, "A-0105": 7, "A-010
 
 def _limit(n: int):
     """The repo config with every segment's growth_list.max_accounts set to ``n``: tests of the cutoff set their
-    own limit, so they don't depend on the repo's placeholder (20)."""
+    own limit, so they don't depend on the repo's placeholder (10)."""
     return _config(lambda v2: [g["growth_list"].update(max_accounts=n) for g in v2["segments"]])
 
 
@@ -582,7 +582,7 @@ def test_every_listed_account_grew_and_is_ranked_within_its_ae_and_segment(fixtu
         lists.setdefault((r["owner_id"], r["segment"]), []).append(r)
     for key, group in lists.items():
         assert [r["rank"] for r in group] == [str(i) for i in range(1, len(group) + 1)], key
-        assert len(group) <= 20  # the repo config's placeholder limit
+        assert len(group) <= 10  # the repo config's placeholder limit
         order = [(-int(r["change"]), r["account_id"]) for r in group]
         assert order == sorted(order), key
         assert all(AE_SEGMENT[r["owner_id"]] == r["segment"] or r["owner_segment_mismatch"] for r in group)
