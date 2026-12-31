@@ -414,14 +414,19 @@ def demo_data(tmp_path_factory):
     return folder
 
 
+NEW_COMPANY_REQUESTS = {"D16"}  # unknownco.example: no account claims it (a new company since 2026-12-31)
+
+
 def _strip_display(src: Path, dst: Path) -> Path:
     """The demo requests with the display-only form fields blanked (help_topic and anything_else stay: they can
-    change routing, but only for an Enterprise customer; requester_name stays: it is written to the outcome files)."""
+    change routing, but only for an Enterprise customer; requester_name stays: it is written to the outcome files).
+    company_size stays on a new company's request: since 2026-12-31 it sets a new company's segment."""
     with src.open(newline="") as f:
         rows = list(csv.DictReader(f))
     for r in rows:
         for key in ("company_size", "number_of_users", "role"):  # requester_name is in support.csv and the rest
-            r[key] = ""
+            if not (key == "company_size" and r["request_id"] in NEW_COMPANY_REQUESTS):
+                r[key] = ""
     return _write_csv(dst, LIVE, [[r[k] for k in LIVE] for r in rows])
 
 

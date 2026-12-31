@@ -32,6 +32,10 @@ the input files are never modified, and no existing output is replaced.
 * **Signal (no alert).** Words in the trailing ``wow_interval_days`` (7) days up at least the segment's
   ``growth.min_wow_growth`` (20%) on the 7 days before. A zero earlier interval means "no baseline",
   never growth. A signal parks size tier, last signal and date in the mock CRM output.
+* **Closed lost pause (2026-12-31, a placeholder).** An account that can be sold to whose latest Closed Lost is 0
+  to ``v2.closed_lost_pause_days`` (30) days before as-of, or within a rep's window (the mock CRM's optional
+  ``closed_lost_pause_days``; 0 means no pause), has its adoption alert held ("closed lost recently: date,
+  reason"). See ``closed_lost_pause``.
 * **Owner from another segment (2026-12-29).** Each Sales owner in ``owners.csv`` covers one segment. When
   the account's one current Sales owner covers a different segment (including a label the config no longer
   has), the account gets an ``owner_segment_mismatch`` review item for RevOps. It holds nothing: alerts
@@ -105,6 +109,13 @@ from pql_scorer.v2.settings import (
 )
 
 INPUT_FILES = {name: columns for name, columns in gen.FILES.items() if name != "_expected.csv"}  # never read
+# Other headers that still load (2026-12-31): contacts.csv from before the department column, and the mock CRM with
+# a rep's closed-lost pause window. A column a file doesn't have reads as blank.
+PAUSE_COLUMN = "closed_lost_pause_days"
+ALSO_ACCEPTED = {
+    "contacts.csv": [[c for c in gen.CONTACTS_COLUMNS if c != "department"]],
+    "mock_salesforce_accounts.csv": [[*gen.CRM_COLUMNS, PAUSE_COLUMN]],
+}
 UNTRUSTED = "untrusted"  # a metric that may be inflated by duplicate identities: not a confirmed value
 IDENTITY_DEPENDENT = (  # metrics columns that depend on counting distinct people or their usage
     "known_contacts",
@@ -133,6 +144,7 @@ OPEN_OPPORTUNITY = "open_opportunity"
 ENTERPRISE_CUSTOMER = "enterprise_customer"
 SELLABLE = "sellable"
 STATUS_LABEL = {OPEN_OPPORTUNITY: "open opportunity", ENTERPRISE_CUSTOMER: "Enterprise customer"}
+CLOSED_LOST_RECENTLY = "closed_lost_recently"  # 2026-12-31: the closed lost pause (warm outbound reason)
 
 ALERTS_COLUMNS = ["account_id", "account_name", "alert", "owner_id", "segment", "reason", "as_of"]
 REVIEW_COLUMNS = ["queue", "subject", "reason_code", "detail"]
@@ -188,6 +200,7 @@ class V2Data:
     snapshots: dict[str, list[tuple[date, int]]] = field(default_factory=dict)  # account_id -> weekly, oldest first
     opportunities: dict[str, list[dict]] = field(default_factory=dict)  # account_id -> {outcome, close, loss_reason}
     plans: dict[str, str] | None = None  # contact_id -> plan; None: no plans file (display only)
+    pause_windows: dict[str, int] = field(default_factory=dict)  # account_id -> a rep's closed lost pause, in days
 
 
 def account_status(data: V2Data, account_id: str) -> tuple[str, dict | None]:
@@ -211,10 +224,32 @@ def last_closed_lost(data: V2Data, account_id: str) -> dict | None:
     return lost[-1] if lost else None
 
 
+def closed_lost_pause(data: V2Data, account_id: str, s: V2Settings) -> dict | None:
+    """The latest Closed Lost when it pauses the account (2026-12-31, a placeholder rule), else None. Paused: the
+    account can be sold to (an Open opportunity or a Closed Won comes first), and its latest Closed Lost is 0 to N
+    days before as-of, where N is the rep's window in the mock CRM (``closed_lost_pause_days``) or else
+    ``v2.closed_lost_pause_days``. A window of 0 means no pause. The result adds ``window`` and ``until``."""
+    if account_status(data, account_id)[0] != SELLABLE:
+        return None
+    lost = last_closed_lost(data, account_id)
+    if lost is None:
+        return None
+    rep = data.pause_windows.get(account_id)
+    window = s.closed_lost_pause_days if rep is None else rep
+    if window <= 0 or not 0 <= (s.as_of - lost["close"]).days <= window:
+        return None
+    return {**lost, "window": window, "rep_window": rep is not None, "until": lost["close"] + timedelta(days=window)}
+
+
+def pause_text(pause: dict) -> str:
+    """'closed lost recently: 2026-12-01, Budget' (no brackets: it goes inside the held detail's brackets)."""
+    return f"closed lost recently: {pause['close'].isoformat()}, {pause['loss_reason']}"
+
+
 def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
     folder = Path(data_dir)
     as_of = settings.as_of
-    rows = {name: _read(folder, name, columns) for name, columns in INPUT_FILES.items()}
+    rows = {name: _read(folder, name, columns, ALSO_ACCEPTED.get(name, ())) for name, columns in INPUT_FILES.items()}
 
     accounts: dict[str, dict] = {}
     for where, r in rows["accounts.csv"]:
@@ -263,6 +298,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
         )
 
     crm: dict[str, dict] = {}
+    pause_windows: dict[str, int] = {}
     for where, r in rows["mock_salesforce_accounts.csv"]:
         aid = _known(r["account_id"], accounts, where, "account_id")
         if aid in crm:
@@ -271,6 +307,11 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             if r[column].strip() and _date(r[column], where, column) > as_of:
                 raise V2DataError(f"{where}: {column} {r[column].strip()} is after as-of {as_of}.")
         crm[aid] = {k: r[k] for k in ("size_tier", "last_signal", "last_signal_date", "signed_date")}
+        window = r[PAUSE_COLUMN].strip()  # a rep's closed lost pause (2026-12-31); blank: the config's default
+        if window and not (window.isascii() and window.isdigit()):
+            raise V2DataError(f"{where}: {PAUSE_COLUMN} must be blank or a whole number of days, got {window!r}.")
+        if window:
+            pause_windows[aid] = int(window)
 
     contacts: dict[str, dict] = {}
     for where, r in rows["contacts.csv"]:
@@ -286,6 +327,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             "account_id": r["account_id"].strip(),
             "email": r["email"],
             "team": r["team"].strip(),
+            "department": r["department"].strip(),  # 2026-12-31: a field on the contact, display only
             "signup": signup,
         }
 
@@ -343,6 +385,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
         {aid: sorted(rows_) for aid, rows_ in snapshots.items()},
         _opportunities(folder, accounts, as_of, settings),
         _plans(folder, contacts, settings),
+        pause_windows,
     )
 
 
@@ -391,19 +434,24 @@ def _plans(folder: Path, contacts: dict, s: V2Settings) -> dict[str, str] | None
     return plans
 
 
-def _read(folder: Path, name: str, columns: list[str]) -> list[tuple[str, dict]]:
+def _read(folder: Path, name: str, columns: list[str], also: list | tuple = ()) -> list[tuple[str, dict]]:
+    """Rows as dicts with every column of ``columns`` (and of each ``also`` header); a column the file's header
+    doesn't have reads as blank. The header must be exactly ``columns`` or one of ``also``."""
     path = folder / name
+    every = list(dict.fromkeys([*columns, *(c for h in also for c in h)]))
     try:
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             header = next(reader, None)
-            if header != columns:
-                raise V2DataError(f"{path}:1: expected columns {', '.join(columns)}; got {header}.")
+            if header != columns and header not in also:
+                others = "".join(f" (or {', '.join(h)})" for h in also)
+                raise V2DataError(f"{path}:1: expected columns {', '.join(columns)}{others}; got {header}.")
             out = []
             for line, row in enumerate(reader, start=2):
-                if len(row) != len(columns):
-                    raise V2DataError(f"{path}:{line}: expected {len(columns)} fields, got {len(row)}.")
-                out.append((f"{path}:{line}", dict(zip(columns, row, strict=True))))
+                if len(row) != len(header):
+                    raise V2DataError(f"{path}:{line}: expected {len(header)} fields, got {len(row)}.")
+                values = dict.fromkeys(every, "") | dict(zip(header, row, strict=True))
+                out.append((f"{path}:{line}", values))
             return out
     except FileNotFoundError as exc:
         raise V2DataError(f"{path} not found.") from exc
@@ -561,6 +609,9 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         status, _ = account_status(data, aid)
         if status != SELLABLE:  # 2026-12-30: no adoption alert for an open opportunity or an Enterprise customer
             holding.append((STATUS_LABEL[status], ""))
+        pause = closed_lost_pause(data, aid, s)
+        if pause:  # 2026-12-31: closed lost recently; an inbound request doesn't lift this hold
+            holding.append((pause_text(pause), ""))
         routed_despite_size = size_waived and not holding
         for code, detail in problems:
             if code == "size_invalid" and routed_despite_size:

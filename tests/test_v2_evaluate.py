@@ -310,6 +310,8 @@ class Builder:
                 row[2] = _test_segment(employees.get(first, "400"))
         folder.mkdir(parents=True, exist_ok=True)
         for name, columns in ev.INPUT_FILES.items():
+            if name == "contacts.csv":  # these rows have no department: the older header, which still loads
+                columns = ev.ALSO_ACCEPTED[name][0]
             with (folder / name).open("w", newline="") as f:
                 writer = csv.writer(f, lineterminator="\n")
                 writer.writerow(columns)

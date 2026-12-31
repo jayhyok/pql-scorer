@@ -55,7 +55,7 @@ quiet $PQL generate-v2-data --demo --out "$RUN/data"
 show overview --data "$RUN/data" --config config.yaml
 quiet $PQL evaluate-v2 --data "$RUN/data" --out "$RUN/evaluate"  # adoption, shown in step 3; inbound uses its counts
 
-step "2. Inbound Talk to Sales requests ($REQUESTS). The form options match the live form as of 2026-12-29; stated need is a proposed field, and its list is a placeholder"
+step "2. Primary alert: inbound stated need. Talk to Sales requests ($REQUESTS): the form options match the live form as of 2026-12-29; the stated need is taken from the form's answers (in this data, already matched to a placeholder list)"
 quiet $PQL route-inbound-v2 --data "$RUN/data" --requests "$REQUESTS" --enrichment "$ENRICHMENT" --as-of "$AS_OF" \
   --out "$RUN/inbound"
 say "  Submitted on the form:"
@@ -67,17 +67,17 @@ show context --inbound "$RUN/inbound" --part lookup
 pause
 echo
 if short; then
-  say "  Routed to an AE (known contact, a domain only one account claims, or round robin):"
+  say "  Routed to an AE (known contact, a domain only one account claims, round robin, or a new company):"
   show inbound --inbound "$RUN/inbound" --no-message
   pause
   echo
-  say "  Mock messages (email + Slack, not sent), three examples: a closed-lost account, round robin, expansion:"
-  show messages --inbound "$RUN/inbound" --ids D01,D08,D09
+  say "  Mock messages (email + Slack, not sent), three examples: a closed-lost account, a new company by round robin, expansion:"
+  show messages --inbound "$RUN/inbound" --ids D01,D16,D09
   echo
   say "  The other routed requests' mock messages are in mock_messages.csv."
   pause
 else
-  say "  Routed to an AE (known contact, a domain only one account claims, or round robin), with the mock message:"
+  say "  Routed to an AE (known contact, a domain only one account claims, round robin, or a new company), with the mock message:"
   show inbound --inbound "$RUN/inbound"
 fi
 echo
@@ -91,19 +91,19 @@ echo
 say "  Sent to RevOps for review:"
 show table "$RUN/inbound/inbound_review.csv" --cols request_id,email,reason_code,detail --labels Request,From,Why,Detail
 
-step "3. Adoption alerts: daily users at or above the segment's threshold (placeholders)"
+step "3. Secondary alert: meaningful adoption: daily users at or above the segment's threshold (placeholders)"
 say "  Thresholds by segment:"
 show thresholds --config config.yaml
 echo
 say "  Adoption alerts sent:"
 show adoption --evaluate "$RUN/evaluate" --config config.yaml
 echo
-say "  Held, not sent (the account has an open opportunity or is an Enterprise customer):"
+say "  Held, not sent (an open opportunity, an Enterprise customer, or closed lost recently: the pause, a placeholder):"
 show held --evaluate "$RUN/evaluate"
 
-step "4. Warm outbound list: accounts growing via self-serve that sales can help convert sooner to enterprise plan (never an alert)"
+step "4. Warm outbound: high-fit accounts (at least half of their segment's top size; Strategic has no minimum) growing via self-serve, that sales can help convert sooner to enterprise plan (never an alert)"
 quiet $PQL growth-list-v2 --data "$RUN/data" --inbound "$RUN/inbound" --out "$RUN/growth"
-say "  Size minimums by segment (half the segment's max, a placeholder):"
+say "  High-fit size minimums by segment (half the segment's top size, a placeholder; Strategic has no top size):"
 show sizes --config config.yaml
 echo
 say "  This week's list (growth compared over the last 90 days at most; accounts with an alert in the same run are left off):"

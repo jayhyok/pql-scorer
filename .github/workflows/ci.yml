@@ -68,6 +68,8 @@ jobs:
       # folder (outside data/v2). Three known contacts route, and since 2026-12-30 R5 (an unknown sender on
       # birch.example, a domain only Birch claims) routes to Birch's AE as a domain match; the two others wait
       # for a person. Elm's known contact (R6) asks for SCIM: one stated_need alert to Elm's Enterprise AE, AE-8.
+      # Since 2026-12-31 R7 (newco.example, a domain no account claims, no company size) is a new company: SMB by
+      # default, the first SMB round-robin turn (AE-1), no account, and a stated_need alert keyed by its domain.
       - name: Smoke test (product signals v2 inbound matcher on synthetic requests)
         run: |
           mkdir -p runs/v2-inbound-requests
@@ -79,20 +81,23 @@ jobs:
             'R4,2026-12-14,synthetic.user.0001@gmail.com,,' \
             'R5,2026-12-14,new.person@birch.example,,' \
             'R6,2026-12-14,user0028@elm.example,,SCIM' \
+            'R7,2026-12-14,pat@newco.example,,SCIM' \
             > runs/v2-inbound-requests/requests.csv
           uv run --locked pql-scorer route-inbound-v2 --data data/v2 \
             --requests runs/v2-inbound-requests/requests.csv --as-of 2026-12-15 --out runs/v2-inbound
-          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 5  # header + R1 AE-1, R2 AE-2, R5 AE-2, R6 AE-8
+          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 6  # header + R1 AE-1, R2 AE-2, R5 AE-2, R6 AE-8, R7 AE-1
           grep -q '^R1,.*,AE-1,' runs/v2-inbound/routed.csv
           grep -q '^R2,.*,AE-2,' runs/v2-inbound/routed.csv
           grep -q '^R5,.*,,A-0002,AE-2,' runs/v2-inbound/routed.csv  # no contact: a domain match
+          grep -q '^R7,.*,,,AE-1,"new company, no CRM account' runs/v2-inbound/routed.csv  # no contact, no account
           test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 3  # header + R3, R4
           # One mock message per routed request. Since 2026-12-30 each message is several labeled lines inside one
           # CSV cell, so count records, not text lines.
           test "$(uv run --locked python -c 'import csv, sys; print(len(list(csv.DictReader(open(sys.argv[1])))))' \
-            runs/v2-inbound/mock_messages.csv)" -eq 4
-          test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 2  # header + Elm's one stated_need alert
+            runs/v2-inbound/mock_messages.csv)" -eq 5
+          test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 3  # header + Elm's stated_need alert + R7's (new company)
           grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
+          grep -q '^stated_need,,AE-1,SMB,SCIM (2026-12-14),.*,newco.example$' runs/v2-inbound/alerts.csv
 
       # Weekly growth list (2026-12-29): growth alone never makes an alert. Hazel, live 42 days, tops AE-5's MM
       # list. Since 2026-12-30 Acme (+30 over 90 days) is left off: it has an adoption alert this run. Size

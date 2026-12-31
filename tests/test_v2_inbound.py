@@ -94,6 +94,8 @@ class Data:
                 row[2] = _test_segment(employees.get(first, "400"))
         folder.mkdir(parents=True)
         for name, columns in ev.INPUT_FILES.items():
+            if name == "contacts.csv":  # these rows have no department: the older header, which still loads
+                columns = ev.ALSO_ACCEPTED[name][0]
             with (folder / name).open("w", newline="") as f:
                 writer = csv.writer(f, lineterminator="\n")
                 writer.writerow(columns)
@@ -260,10 +262,12 @@ def test_a_dangling_account_link_is_rejected_before_any_output(tmp_path, capsys)
 
 
 def _strict(tmp_path: Path) -> Path:
-    """The repo config with the 2026-12-30 domain routing and round robin turned off, so the tests that check
-    the underlying owner status and domain classification keep checking exactly what they did."""
+    """The repo config with the 2026-12-30 domain routing and round robin, and the 2026-12-31 new-company routing,
+    turned off, so the tests that check the underlying owner status and domain classification keep checking
+    exactly what they did."""
     return _config_file(
-        tmp_path / "strict-cfg", lambda v2: v2.update(route_unique_domain=False, round_robin_unowned=False)
+        tmp_path / "strict-cfg",
+        lambda v2: v2.update(route_unique_domain=False, round_robin_unowned=False, route_new_company=False),
     )
 
 
@@ -387,7 +391,9 @@ def test_unknown_senders_always_go_to_review(tmp_path):
 
 def test_company_name_is_never_used_to_match(tmp_path):
     out = _run(tmp_path, _base(), [_req("R1", "new@nowhere.example", company="Account A-0001")])
-    assert _outcomes(out) == {"R1": ("review", "no_match", "")}
+    # Since 2026-12-31 a domain no account claims is a new company: a round-robin AE, never A-0001's owner.
+    assert _outcomes(out) == {"R1": ("route", "AE-1", "", "")}
+    assert "no account claims nowhere.example" in _read(out, "routed.csv")[0]["reason"]
 
 
 # --- repeated requests ------------------------------------------------------------------------------
@@ -395,7 +401,7 @@ def test_company_name_is_never_used_to_match(tmp_path):
 
 def test_identical_repeats_collapse_once_with_a_count(tmp_path):
     row = _req("R1", "alice@a-0001.example")
-    out = _run(tmp_path, _base(), [row, _req("R2", "x@nowhere.example"), row, row])
+    out = _run(tmp_path, _base(), [row, _req("R2", "x@gmail.com"), row, row])
     routed = _read(out, "routed.csv")
     assert [(r["request_id"], r["lines"], r["duplicate_count"]) for r in routed] == [("R1", "2;4;5", "3")]
     summary = {r["metric"]: r["value"] for r in _read(out, "summary.csv")}
@@ -760,6 +766,7 @@ ALERT_COLUMNS = [
     "received_date",
     "request_ids",
     "reason",
+    "new_company_domain",  # 2026-12-31
 ]
 ELM = "user0028@elm.example"  # C-0028, a known contact on A-0004 Elm Partners (3,000 employees: Enterprise, AE-8)
 
@@ -798,6 +805,7 @@ def test_elm_scim_request_makes_one_stated_need_alert_and_no_adoption_alert(tmp_
             "received_date": "2026-12-14",
             "request_ids": "R1",
             "reason": "stated need from known contacts on A-0004 (Enterprise): SCIM (2026-12-14; R1)",
+            "new_company_domain": "",  # 2026-12-31: blank for an account's alert
         }
     ]
     # Elm's adoption: 2 daily users against 20% of 3,000 (600), so the Day 4 evaluator alerts only Acme.
@@ -995,13 +1003,13 @@ def test_an_owner_from_another_segment_still_routes_and_revops_gets_one_row_per_
     rows = [
         _req("R1", "alice@a-0001.example", need="SCIM"),
         _req("R2", "bob@a-0001.example"),
-        _req("R3", "new@nowhere.example"),
+        _req("R3", "new@gmail.com"),
     ]
     out = _run(tmp_path, data, rows)
     assert _outcomes(out) == {
         "R1": ("route", "AE-1", "A-0001", "C-1"),  # never reassigned automatically
         "R2": ("route", "AE-1", "A-0001", "C-3"),
-        "R3": ("review", "no_match", ""),
+        "R3": ("review", "personal_domain", ""),
     }
     mismatch = [r for r in _read(out, "inbound_review.csv") if r["reason_code"] == "owner_segment_mismatch"]
     assert mismatch == [
@@ -1023,8 +1031,8 @@ def test_an_owner_from_another_segment_still_routes_and_revops_gets_one_row_per_
 
 def test_no_mismatch_row_without_a_routed_request(tmp_path):
     data = _base().owner_segment("AE-1", "MM")
-    out = _run(tmp_path, data, [_req("R1", "new@nowhere.example")])
-    assert [r["reason_code"] for r in _read(out, "inbound_review.csv")] == ["no_match"]
+    out = _run(tmp_path, data, [_req("R1", "new@gmail.com")])
+    assert [r["reason_code"] for r in _read(out, "inbound_review.csv")] == ["personal_domain"]
 
 
 # --- demo feedback (2026-12-30): form fields, "Other" text, Support, domain routing, round robin, mock messages --
@@ -1124,11 +1132,11 @@ def test_a_domain_claimed_by_one_account_routes_to_its_owner(tmp_path):
         "U1": ("route", "AE-1", "A-0001", ""),  # no contact row: the domain is the match
         "S1": ("review", "ambiguous_domain", "A-0002;A-0003"),
         "P1": ("review", "personal_domain", ""),
-        "N1": ("review", "no_match", ""),
+        "N1": ("route", "AE-1", "", ""),  # no account claims it: a new company (2026-12-31), SMB round robin
     }
-    routed = _read(out, "routed.csv")[0]
+    routed = next(r for r in _read(out, "routed.csv") if r["request_id"] == "U1")
     assert "domain a-0001.example is claimed only by A-0001" in routed["reason"]
-    assert [(a["account_id"], a["request_ids"]) for a in _alerts(out)] == [("A-0001", "U1")]
+    assert [(a["account_id"], a["request_ids"]) for a in _alerts(out)] == [("A-0001", "U1"), ("", "N1")]
     assert "not a known contact" in _messages(out)["U1"]["message"]
 
 
@@ -1175,7 +1183,7 @@ def test_every_routed_request_gets_one_mock_message_and_nothing_is_sent(tmp_path
     data = _base().contact("C-2", "A-0001", "bob@a-0001.example", used=30)  # signed up, not active in the window
     rows = [
         _form("R1", "alice@a-0001.example", "MDM", name="Alice Wong", title="Head of IT", dept="IT"),
-        _form("R2", "new@nowhere.example", "MDM"),
+        _form("R2", "new@gmail.com", "MDM"),
     ]
     out = _run_form(tmp_path, data, rows)
     messages = _messages(out)

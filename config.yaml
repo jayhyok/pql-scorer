@@ -106,8 +106,10 @@ v2:
                                      # data_as_of CLAIM is 0-3 days old; this does not verify input freshness.
                                      # Unused since the Day 6 draft email was cut from v2 (2026-12-28).
   # Stated needs on inbound requests (2026-12-28): the one master list of allowed needs. Placeholders, not a
-  # verified Wispr list. Which of them make an alert is set per segment below. stated_need is a proposed form
-  # field, not on the live form. Plans (plan_names, --demo data only) are shown on requests, but no rule uses them.
+  # verified Wispr list. Which of them make an alert is set per segment below. stated_need is not a new form field:
+  # it is the need taken from the live form's answers (what we can help with, and the free text for anything else),
+  # already matched to this list in the synthetic data; reading it from the free text is a next step, not built.
+  # Plans (plan_names, --demo data only) are shown on requests, but no rule uses them.
   stated_need_list: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking,
                      Named-member usage, Other]
   stated_need_other: Other           # placeholder: on the list, but never alerts; alone, it is sorted by its text
@@ -118,10 +120,17 @@ v2:
                                      # (not shared, not personal) routes to that account's Sales owner
   round_robin_unowned: true          # an account with no current Sales owner gets a mock round-robin AE from its
                                      # segment (owners.csv order, one turn per request); a person confirms it
+  route_new_company: true            # 2026-12-31, a placeholder: an unknown sender whose domain no account claims
+                                     # (not personal or shared) is a new company with no CRM account. Its segment
+                                     # comes from the form's company_size (the option's low end; blank: the
+                                     # missing_employee_segment), and it gets a round-robin AE from that segment.
+                                     # A second request from the same domain gets the same AE. No account is made.
   # Talk to Sales form options (2026-12-30): as the user gave them, matching the live form as of 2026-12-29;
   # this code never checks the live form. A request with an option not listed here stops route-inbound-v2.
-  # stated_need and other_text are proposed fields, not on the live form. Display only: they change no rule,
-  # except that help_topic can make an Enterprise customer's request an expansion request (below).
+  # stated_need (above) and other_text are taken from the form's answers, not new fields: other_text is the part of
+  # the anything-else answer that explains an "Other" need. The options are display only: they change no rule,
+  # except that help_topic can make an Enterprise customer's request an expansion request (below), and
+  # company_size sets a new company's segment (route_new_company, above).
   form_options:
     company_size: [1-50, 51-99, 100-499, 500-2499, 2500-9999, 10000+]
     number_of_users: [1-50, 51-200, 201-500, 500-1000, 1000+]
@@ -134,6 +143,12 @@ v2:
   # conversation; otherwise a Closed Won means an Enterprise customer (assumption: there is no churn data).
   # Loss reasons are assumptions, not Wispr's Salesforce picklist.
   loss_reasons: [Budget, Timing, Chose a competitor, No decision, Missing feature]
+  # Closed lost pause (2026-12-31, a placeholder): an account whose latest Closed Lost is 0 to this many days before
+  # as_of gets no adoption alert and no place on the warm outbound list. A new inbound request still routes to the
+  # AE as usual (with a stated-need alert for a listed need), and the pause still holds afterwards. A rep can set
+  # another window per account in mock_salesforce_accounts.csv (closed_lost_pause_days; blank: this default; 0: no
+  # pause). An Open opportunity or a Closed Won comes first.
+  closed_lost_pause_days: 30
   # Expansion (2026-12-30, placeholders): a request from an Enterprise customer is an expansion request, routed
   # to its AE with no stated-need alert, if its help topic is one of these, or its stated need, Other text or
   # "anything else" has one of these words or phrases (whole words, ignoring case). Anything else from an

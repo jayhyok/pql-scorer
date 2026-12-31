@@ -52,7 +52,8 @@ line numbers. A repeat with a different payload stops the run before any output.
 5. *No contact row* (review): a personal or shared mail domain (``personal_domains`` in config.yaml) is
    ``personal_domain``; a domain claimed by two or more accounts is ``ambiguous_domain``; by exactly one,
    ``unique_domain_only``; by none, ``no_match``. A domain is at most a candidate, never proof, so even
-   a unique domain is not routed. There is no new-account or segment routing.
+   a unique domain is not routed. (Since 2026-12-30 a unique domain routes, and since 2026-12-31 a domain no
+   account claims is a new company: see below.)
 
 Whatever sends a request to review, a stated need given with it is added to the detail
 ("; stated need: SCIM"); no alert is made for it.
@@ -93,6 +94,23 @@ separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchan
   this AE, the stated need (Other with its text), the requester's name, title, department and email, and the
   account's employees, users signed up and users active in the window.
 
+**2026-12-31 (the user's deck; placeholders in config.yaml, not verified Wispr policy).**
+
+* *New companies* (``v2.route_new_company``). Only what was ``no_match``: a well-formed address no contact has,
+  on a domain that isn't personal or shared and that no account claims. Its segment comes from the form's
+  ``company_size`` (the option's low end, so "51-99" is SMB; blank: ``missing_employee_segment``), and its AE from
+  that segment's round robin, sharing the run's turns. Every request from the same domain in a run goes to the
+  same AE; when they give different sizes, the earliest request (by received date, then request ID) decides and
+  the reason says so. Labeled "New company"; no account is created, and a person confirms. The same need rules
+  apply: a listed need its segment alerts on makes one stated-need alert per domain per run, keyed by
+  ``new_company_domain`` (``account_id`` blank); a support ticket goes to Support; an unclear need to RevOps
+  (``need_unclear``). Personal, shared, unlinked, duplicate and malformed addresses still go to RevOps.
+* *Closed lost pause* (``evaluate.closed_lost_pause``). A request from a paused account routes as usual, and a
+  listed need still makes a stated-need alert; its message adds a "Closed lost recently" line with the date and
+  reason. The pause itself (no adoption alert, no warm outbound) is not lifted.
+* *Department.* The matched contact's own ``department`` when it has one, otherwise the lookup's, with
+  ``department_source`` in ``request_context.csv`` and the source in the message. Display only.
+
 **Output.** ``routed.csv``, ``inbound_review.csv``, ``alerts.csv``, ``summary.csv``, ``support.csv`` and
 ``mock_messages.csv`` in a new folder this run creates,
 outside the data folder, the requests file's folder and their subfolders. Files are created
@@ -125,7 +143,10 @@ FORM_COLUMNS = [  # 2026-12-30: the Talk to Sales form's fields, as synthetic da
     "other_text",
 ]
 # 2026-12-30 (later): the live Talk to Sales form's fields, as synthetic data. job_title and department moved to the
-# synthetic lookup (enrichment.csv); stated_need and other_text are proposed fields, not on the live form.
+# synthetic lookup (enrichment.csv). stated_need is the need taken from the form's answers (what we can help with,
+# and the free text for anything else), already matched to v2.stated_need_list in this synthetic data; reading it
+# from the free text is a next step, not built. other_text is the part of the anything-else answer that explains an
+# "Other" need. Neither is a new form field (2026-12-31).
 LIVE_FORM_COLUMNS = [
     "request_id",
     "received_date",
@@ -152,7 +173,9 @@ ALERT_COLUMNS = [
     "received_date",
     "request_ids",
     "reason",
+    "new_company_domain",  # 2026-12-31: a new company has no account_id; its alert is keyed by its email domain
 ]
+ALERT_COLUMNS_BEFORE_NEW_COMPANIES = ALERT_COLUMNS[:-1]  # an alerts.csv with this older header still loads
 SUMMARY_COLUMNS = ["metric", "value"]
 SUPPORT_COLUMNS = ["request_id", "lines", "email", "requester_name", "account_id", "other_text", "detail"]
 MESSAGE_COLUMNS = [
@@ -214,6 +237,7 @@ OUTPUT_FILES = {
     "request_context.csv": ctx.CONTEXT_COLUMNS,
 }
 EXPANSION = "Expansion"  # the mock message label for an Enterprise customer's expansion request
+NEW_COMPANY = "New company"  # 2026-12-31: the label for a request from a domain no account claims
 CHANNELS = "email; Slack"  # mock only: nothing is ever sent
 STATED_NEED_ALERT = "stated_need"
 
@@ -417,15 +441,25 @@ def route_requests(
     routed_by_account: dict[str, dict] = {}  # for the owner_segment_mismatch rows, one per account
     metrics = {m["account_id"]: m for m in ev.evaluate_v2(data, s).metrics}  # account context for messages
     turns: dict[str, int] = {}  # round robin: routed turns taken so far in each segment, this run
+    # New companies (2026-12-31): the earliest routable request from each new domain sets the segment and AE.
+    firsts = _new_company_firsts(requests, data, s, by_email)
+    new_aes: dict[str, str] = {}  # new domain -> the AE its first routed request got, this run
     for req in requests:
         base = {
             "request_id": req.request_id,
             "lines": ";".join(str(n) for n in req.lines),
             "duplicate_count": str(len(req.lines)),
         }
-        outcome = _outcome(req, as_of, data, s, by_email, turns)
+        outcome = _outcome(req, as_of, data, s, by_email, turns, firsts, new_aes)
         row = ctx.build(
-            req, normalize_email(req.email), _outcome_text(outcome), outcome.get("matched", ""), data, s, lookup
+            req,
+            normalize_email(req.email),
+            _outcome_text(outcome),
+            outcome.get("matched", ""),
+            data,
+            s,
+            lookup,
+            outcome.get("contact_id", ""),
         )
         context.append(row)
         if outcome["kind"] in ("existing_conversation", "customer_request"):
@@ -459,13 +493,16 @@ def route_requests(
             routed.append(
                 {**base, **{k: outcome[k] for k in ("email", "contact_id", "account_id", "owner_id", "reason")}}
             )
-            seen_on = routed_by_account.setdefault(
-                outcome["account_id"], {"owner": outcome["owner_id"], "mismatch": outcome["mismatch"], "requests": []}
-            )
-            seen_on["requests"].append(req)
+            new_domain = outcome.get("new_company", "")
+            if not new_domain:  # a new company has no account, and its AE covers its segment
+                seen_on = routed_by_account.setdefault(
+                    outcome["account_id"],
+                    {"owner": outcome["owner_id"], "mismatch": outcome["mismatch"], "requests": []},
+                )
+                seen_on["requests"].append(req)
             if outcome["listed"] or outcome["quiet"]:
                 acc = needs_by_account.setdefault(
-                    outcome["account_id"],
+                    outcome["account_id"] or f"new:{new_domain}",  # 2026-12-31: a new company is keyed by domain
                     {
                         "owner": outcome["owner_id"],
                         "segment": outcome["segment"],
@@ -474,11 +511,12 @@ def route_requests(
                         "unclear": [],
                         "ids": set(),
                         "domain_ids": set(),  # requests matched by domain, not a known contact (2026-12-30)
+                        "new_company": new_domain,
                     },
                 )
                 if outcome["listed"]:
                     acc["ids"].add(req.request_id)
-                    if not outcome["contact_id"]:
+                    if not outcome["contact_id"] and not new_domain:
                         acc["domain_ids"].add(req.request_id)
                 acc["quiet"] += [(need, req.request_id) for need in outcome["quiet"]]
                 for need in outcome["listed"]:
@@ -537,6 +575,7 @@ def route_requests(
         {"metric": "support", "value": str(len(support))},
         {"metric": "existing_conversations", "value": str(len(existing))},
         {"metric": "customer_requests", "value": str(len(customer))},
+        {"metric": "new_companies", "value": str(sum(1 for r in routed if not r["account_id"]))},
     ] + [{"metric": f"review:{code}", "value": str(n)} for code, n in sorted(counts.items())]
     support.sort(key=lambda r: r["request_id"])
     messages.sort(key=lambda r: r["request_id"])
@@ -551,7 +590,7 @@ def _outcome_text(outcome: dict) -> str:
     kind = outcome["kind"]
     if kind == "route":
         how = " by round robin" if outcome["round_robin"] else ""
-        how += " (domain match)" if not outcome["contact_id"] else ""
+        how += " (domain match)" if not outcome["contact_id"] and outcome["account_id"] else ""
         label = f"{outcome['label']}: " if outcome["label"] else ""
         return f"{label}routed to {outcome['owner_id']}{how}"
     if kind == "support":
@@ -628,11 +667,14 @@ def _message(
 ) -> dict:
     """One mock message (email and Slack) for a routed request, as labeled lines. Never sent: a local file only."""
     aid, owner = outcome["account_id"], outcome["owner_id"]
-    account = data.accounts[aid]
+    new = outcome.get("new_company", "")  # 2026-12-31: no CRM account; nothing below is from account data
+    company_name = req.company_name.strip() or new
+    account = data.accounts[aid] if aid else {"account_name": company_name, "employee_count": ""}
     name = req.requester_name.strip() or "name not given"
     title = context["job_title"] or "title not given"
-    dept = context["department"] or "department not given"
-    signed_up = sum(1 for c in data.contacts.values() if c["account_id"] == aid)
+    source = context["department_source"]
+    dept = f"{context['department']} (from the {source})" if context["department"] else "department not given"
+    signed_up = sum(1 for c in data.contacts.values() if c["account_id"] == aid) if aid else 0
     m = metrics.get(aid, {})
     employees = account["employee_count"].strip()
     size = f"{int(employees):,} employees" if employees.isdigit() else "employee count unknown"
@@ -654,24 +696,40 @@ def _message(
         )
     else:
         company = f"{account['account_name']}; lookup {lookup}"
+    if new:
+        company += f"; new company: no CRM account for {new} (none created; a person confirms)"
     size_check = context["company_size_check"]
     form_size = answer(context["company_size"]) + (f" ({size_check})" if context["company_size"] else "")
     label = f"{outcome['label']}: " if outcome["label"] else ""
+    if not (found or source == "contact record"):
+        dept = "department " + lookup
+    usage = f"Usage: {size}, {signed_up:,} users signed up, {active} active in the last {s.active_window_days} days"
+    if new:
+        usage = (
+            f"Usage: a new company, none in the data: 0 users signed up, 0 active in the last "
+            f"{s.active_window_days} days; company size {answer(context['company_size'])} on the form"
+        )
     lines = [
         f"[Mock, not sent: {CHANNELS} to {owner}] {label}Talk to Sales request {req.request_id} from "
-        f"{account['account_name']} ({aid}, {_segment_name(outcome['segment'])})",
+        f"{account['account_name']} ({aid or 'no CRM account'}, {_segment_name(outcome['segment'])})",
         f"Why you: {outcome['why']}",
         f"Need: {need}{' (stated-need alert)' if alert == 'yes' else ''}",
-        f"Requester: {name}, {title if found else 'title ' + lookup}, {dept if found else 'department ' + lookup}, "
-        f"{outcome['email']} ({who}){linkedin}",
+        f"Requester: {name}, {title if found else 'title ' + lookup}, {dept}, {outcome['email']} ({who}){linkedin}",
         f"Form answers: role {answer(context['role'])}; company size {form_size}; number of users "
         f"{answer(context['number_of_users'])}; help topic {answer(context['help_topic'])}; anything else "
         f"{answer(context['anything_else'])}",
         f"Company: {company}",
-        f"Usage: {size}, {signed_up:,} users signed up, {active} active in the last {s.active_window_days} days",
+        usage,
         f"Plans on this domain: {context['plans_on_domain']}",
         f"Last closed lost: {context['last_closed_lost']}",
     ]
+    pause = outcome.get("pause")
+    if pause:  # 2026-12-31: the closed lost pause; this request still comes to the AE
+        lines.append(
+            f"Closed lost recently: {pause['close'].isoformat()}, {pause['loss_reason']} "
+            f"({(s.as_of - pause['close']).days} days ago, within the {_pause_window(pause)}: no adoption alert or "
+            f"warm outbound until {pause['until'].isoformat()}; this request still comes to you)"
+        )
     return {
         "request_id": req.request_id,
         "owner_id": owner,
@@ -680,7 +738,7 @@ def _message(
         "segment": outcome["segment"],
         "requester_name": name,
         "job_title": title,
-        "department": dept,
+        "department": context["department"] or "department not given",
         "email": outcome["email"],
         "why_this_ae": outcome["why"],
         "stated_need": need,
@@ -724,10 +782,14 @@ def _need_alert(account_id: str, acc: dict, s: V2Settings) -> dict:
     dated = [(n, acc["needs"][n]["date"].isoformat(), sorted(acc["needs"][n]["ids"])) for n in order]
     word = "need" if len(dated) == 1 else "needs"
     domain_ids = sorted(acc["domain_ids"])
+    new = acc["new_company"]
     who = "known contacts"
     if domain_ids:
         who = "a domain match" if acc["ids"] == acc["domain_ids"] else "known contacts and a domain match"
-    reason = f"stated {word} from {who} on {account_id} ({_segment_name(acc['segment'])}): " + "; ".join(
+    on = account_id
+    if new:  # 2026-12-31: keyed by the email domain; there is no account
+        who, on, account_id = "a new company", f"{new}, no CRM account", ""
+    reason = f"stated {word} from {who} on {on} ({_segment_name(acc['segment'])}): " + "; ".join(
         f"{n} ({d}; {', '.join(ids)})" for n, d, ids in dated
     )
     if domain_ids:
@@ -749,6 +811,7 @@ def _need_alert(account_id: str, acc: dict, s: V2Settings) -> dict:
         "received_date": max(d for _, d, _ in dated),
         "request_ids": ";".join(sorted(acc["ids"])),
         "reason": reason,
+        "new_company_domain": new,
     }
 
 
@@ -762,8 +825,141 @@ def _review(email: str, code: str, detail: str, candidates: list[str] | tuple[st
     }
 
 
+def _need_kind(req: Request, s: V2Settings) -> tuple[list[str], list[str], str]:
+    """(listed, unclear, other_kind): other_kind sorts a need of Other alone by its text ("" otherwise)."""
+    listed, unclear = split_needs(req.stated_need, s)
+    other_kind = ""
+    if unclear and not listed and all(p.casefold() == s.stated_need_other.casefold() for p in unclear):
+        other_kind = classify_other(req.other_text, s)
+    return listed, unclear, other_kind
+
+
+def _new_company_domain(req: Request, data: ev.V2Data, s: V2Settings, by_email: dict[str, list[str]]) -> str:
+    """The email domain when this request is from a new company that routes to an AE (2026-12-31), else "": a
+    complete request on or before as-of, a well-formed address no contact has, on a domain that isn't personal or
+    shared and that no account claims (``no_match`` until then), with a need that routes (not Support, not an
+    unclear Other or unlisted need)."""
+    if not s.route_new_company or not (req.request_id and req.received_date.strip() and req.email.strip()):
+        return ""
+    try:
+        if date.fromisoformat(req.received_date.strip()) > s.as_of:
+            return ""
+    except ValueError:
+        return ""
+    email = normalize_email(req.email)
+    if email is None or by_email.get(email):
+        return ""
+    domain = email.rpartition("@")[2]
+    if domain in s.personal_domains or data.domains.get(domain):
+        return ""
+    listed, unclear, other_kind = _need_kind(req, s)
+    if other_kind == "support" or (unclear and not listed and other_kind != "sales"):
+        return ""
+    return domain
+
+
+def _new_company_firsts(
+    requests: list[Request], data: ev.V2Data, s: V2Settings, by_email: dict[str, list[str]]
+) -> dict[str, Request]:
+    """New domain -> its earliest routable request (by received date, then request ID): its company_size sets the
+    segment, and so the AE, for every request from that domain in this run."""
+    firsts: dict[str, Request] = {}
+    for req in requests:
+        domain = _new_company_domain(req, data, s, by_email)
+        if domain:
+            key = (date.fromisoformat(req.received_date.strip()), req.request_id)
+            first = firsts.get(domain)
+            if first is None or key < (date.fromisoformat(first.received_date.strip()), first.request_id):
+                firsts[domain] = req
+    return firsts
+
+
+def size_low_end(option: str) -> str:
+    """The low end of a company_size option, as an employee count: "51-99" -> "51", "10000+" -> "10000", "" -> ""."""
+    return option.strip().rstrip("+").partition("-")[0]
+
+
+def _route_new_company(
+    req: Request,
+    received: date,
+    email: str,
+    domain: str,
+    first: Request,
+    data: ev.V2Data,
+    s: V2Settings,
+    listed: list[str],
+    unclear: list[str],
+    other_kind: str,
+    turns: dict[str, int],
+    new_aes: dict[str, str],
+) -> dict:
+    """A new company (2026-12-31, placeholders): no CRM account, so the segment comes from the earliest request's
+    company_size on the form (blank: the default segment), and the AE from that segment's round robin; a later
+    request from the same domain gets the same AE. Nothing is written to the account data."""
+    size, rules = segment_for(size_low_end(first.company_size), s)
+    band = size.band or ""
+    form_size = first.company_size.strip() or "not answered"
+    basis = f"company size {form_size} on {first.request_id}" if first.company_size.strip() else "no company size"
+    pool = [o for o, seg in data.owner_segments.items() if seg == band and data.owners.get(o) == "sales"]
+    if not pool:
+        return _review(email, "no_match", f"new company on {domain}, {band or 'no segment'}: no AE covers it")
+    reused = domain in new_aes
+    if reused:
+        owner = new_aes[domain]
+        how = f"{owner}, the AE this run's earlier request from {domain} got"
+    else:
+        turn = turns.get(band, 0)
+        turns[band] = turn + 1
+        owner = new_aes[domain] = pool[turn % len(pool)]
+        how = f"{owner} by round robin among {band} AEs (mock assignment; a person confirms)"
+    reason = (
+        f"new company, no CRM account: no contact has this email and no account claims {domain}; segment {band} from "
+        f"{basis}{'' if first.company_size.strip() else ' (the default segment)'}; {how}; no account created"
+    )
+    if req.company_size.strip() != first.company_size.strip():
+        reason += (
+            f"; company size {req.company_size.strip() or 'not answered'} here differs from "
+            f"{first.request_id}'s {form_size}: the segment and AE come from the earliest request, {first.request_id}"
+        )
+    picked = "you have this run's earlier request from it" if reused else f"picked by round robin among {band} AEs"
+    why = f"a new company ({domain}, no CRM account, {band}); {picked} (mock; a person confirms)"
+    alerting = [n for n in listed if n in rules.stated_need_alerts]
+    quiet = [n for n in listed if n not in rules.stated_need_alerts]
+    if quiet:
+        verb = "is not an alert need" if len(quiet) == 1 else "are not alert needs"
+        word = "need" if len(quiet) == 1 else "needs"
+        reason += f"; stated {word} {', '.join(quiet)} {verb} for {band}"
+    if other_kind == "sales":
+        reason += f"; stated need {need_display(req, s)} is sales-facing: routed with no alert (Other never alerts)"
+    return {
+        "kind": "route",
+        "received": received,
+        "listed": alerting,
+        "quiet": quiet,
+        "unclear": [] if other_kind == "sales" else unclear,
+        "segment": band,
+        "mismatch": "",
+        "email": email,
+        "contact_id": "",
+        "account_id": "",
+        "owner_id": owner,
+        "reason": reason,
+        "why": why,
+        "label": NEW_COMPANY,
+        "round_robin": True,
+        "new_company": domain,
+    }
+
+
 def _outcome(
-    req: Request, as_of: date, data: ev.V2Data, s: V2Settings, by_email: dict[str, list[str]], turns: dict[str, int]
+    req: Request,
+    as_of: date,
+    data: ev.V2Data,
+    s: V2Settings,
+    by_email: dict[str, list[str]],
+    turns: dict[str, int],
+    firsts: dict[str, Request] | None = None,
+    new_aes: dict[str, str] | None = None,
 ) -> dict:
     raw_email = req.email.strip()
     missing = [
@@ -788,10 +984,7 @@ def _outcome(
     claimed = [] if personal else data.domains.get(domain, [])
     contacts = sorted(by_email.get(email, []))
 
-    listed, unclear = split_needs(req.stated_need, s)
-    other_kind = ""
-    if unclear and not listed and all(p.casefold() == s.stated_need_other.casefold() for p in unclear):
-        other_kind = classify_other(req.other_text, s)
+    listed, unclear, other_kind = _need_kind(req, s)
     if other_kind == "support":  # Support, not Sales: whoever sent it
         linked = [data.contacts[c]["account_id"] for c in contacts if data.contacts[c]["account_id"]]
         return {
@@ -858,6 +1051,17 @@ def _outcome(
     if len(claimed) == 1:
         return _review(
             email, "unique_domain_only", f"no contact has this email; {_domain_note(domain, claimed)}", claimed
+        )
+    if s.route_new_company and unclear and not listed and other_kind != "sales":  # a new company, need unclear
+        return _review(
+            email,
+            "need_unclear",
+            f"stated need {need_display(req, s)!r} is not a listed need; a new company: no contact has this email "
+            f"and no account claims {domain}",
+        )
+    if firsts and domain in firsts:  # 2026-12-31: a new company, with a need that routes
+        return _route_new_company(
+            req, received, email, domain, firsts[domain], data, s, listed, unclear, other_kind, turns, new_aes
         )
     return _review(email, "no_match", f"no contact has this email and no account claims {domain}")
 
@@ -952,6 +1156,12 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
             "(mock; a person confirms)"
         )
     reason = f"{match}; {owner_note}"
+    pause = ev.closed_lost_pause(data, aid, s)  # 2026-12-31: routes as usual; the pause still holds the rest
+    if pause:
+        reason += (
+            f"; closed lost recently ({pause['close']}, {pause['loss_reason']}, within the {_pause_window(pause)}): "
+            f"routed as usual; the adoption alert and the warm outbound list stay paused until {pause['until']}"
+        )
     if expansion:  # an Enterprise customer asking for more: the AE, with no stated-need alert
         reason += (
             f"; Enterprise customer (Closed Won {opportunity['close']}): expansion request ({expansion}), "
@@ -984,7 +1194,12 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
         "why": why,
         "label": EXPANSION if expansion else "",
         "round_robin": status != "ok",
+        "pause": pause,
     }
+
+
+def _pause_window(pause: dict) -> str:
+    return f"rep's {pause['window']}-day pause" if pause["rep_window"] else f"{pause['window']}-day pause"
 
 
 def _domain_note(domain: str, claimed: list[str]) -> str:

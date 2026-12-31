@@ -29,8 +29,10 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   that route-inbound-v2 run's ``alerts.csv`` (``stated_need_alert_sent``). A request that made no alert
   (routed with none, Support or review) removes nothing. Without ``--inbound`` stated needs aren't read.
   Accounts with an Open opportunity (``open_opportunity``) or a Closed Won and no Open one
-  (``enterprise_customer``) are left off too (2026-12-30; only when the data has the mock opportunities file). Accounts
-  that didn't grow, or are past the limit, are only counted in the printed summary.
+  (``enterprise_customer``) are left off too (2026-12-30; only when the data has the mock opportunities file), and
+  so are accounts in the closed lost pause (``closed_lost_recently``, 2026-12-31: the latest Closed Lost is 0 to 30
+  days before as-of, or within a rep's window; an inbound request since doesn't change that). Accounts that didn't
+  grow, or are past the limit, are only counted in the printed summary.
 * **Adoption alert:** the column stays, and is always "no" on the list since 2026-12-30.
 """
 
@@ -75,8 +77,10 @@ class InboundAlertsError(ValueError):
 
 def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
     """Account IDs with a stated_need alert in a route-inbound-v2 output folder's ``alerts.csv``. Strict: the
-    file must exist with exactly the matcher's columns, every row must have them all, be a stated_need alert
-    and name an account in the data; otherwise stop (fail closed) rather than guess."""
+    file must exist with exactly the matcher's columns (or the header from before ``new_company_domain``,
+    2026-12-31), every row must have them all, be a stated_need alert and name an account in the data; otherwise
+    stop (fail closed) rather than guess. A new company's alert (no account_id, a ``new_company_domain``) has no
+    account to leave off the list, so it is skipped."""
     path = Path(folder) / "alerts.csv"
     if not path.is_file():
         raise InboundAlertsError(f"{path}: missing; nothing written.")
@@ -84,7 +88,7 @@ def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
         with path.open(newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             header = next(reader, None)
-            if header != inb.ALERT_COLUMNS:
+            if header not in (inb.ALERT_COLUMNS, inb.ALERT_COLUMNS_BEFORE_NEW_COMPANIES):
                 raise InboundAlertsError(
                     f"{path}:1: expected columns {', '.join(inb.ALERT_COLUMNS)}; got {header}; nothing written."
                 )
@@ -101,6 +105,8 @@ def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
                         "nothing written."
                     )
                 aid = r["account_id"].strip()
+                if not aid and r.get("new_company_domain", "").strip():
+                    continue  # a new company: not an account, so never on the warm outbound list
                 if not aid:
                     raise InboundAlertsError(f"{path}:{line}: blank account_id; nothing written.")
                 if aid not in data.accounts:
@@ -174,6 +180,8 @@ def growth_list(data: ev.V2Data, s: V2Settings, stated_need_alerted: set[str] | 
         minimum = rules.growth_list_min_employees
         status, _ = ev.account_status(data, aid)  # 2026-12-30: an open opportunity or an Enterprise customer
         grown_reasons = [status] if status != ev.SELLABLE else []
+        if ev.closed_lost_pause(data, aid, s):  # 2026-12-31: closed lost recently, whatever came in since
+            grown_reasons.append(ev.CLOSED_LOST_RECENTLY)
         if aid in alerted:
             grown_reasons.append(ADOPTION_ALERT_SENT)
         if stated_need_alerted and aid in stated_need_alerted:

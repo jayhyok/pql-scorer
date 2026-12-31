@@ -128,6 +128,9 @@ class V2Settings:
     loss_reasons: tuple[str, ...] = ()
     expansion_help_topics: tuple[str, ...] = ()
     expansion_keywords: tuple[str, ...] = ()  # lower-cased
+    # 2026-12-31 (placeholders; see config.yaml).
+    closed_lost_pause_days: int = 0  # a Closed Lost this many days before as-of, or fewer, pauses the account
+    route_new_company: bool = False  # an unknown sender on a domain no account claims routes by the form's size
 
     @property
     def employee_bands(self) -> tuple[EmployeeBand, ...]:
@@ -197,6 +200,8 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
     if unknown_topics:
         errors.append(f"v2.expansion_help_topics: {unknown_topics!r} are not form_options.help_topic options.")
     expansion_words = tuple(" ".join(w.split()).casefold() for w in _text_list(block, "expansion_keywords", errors))
+    pause_days = _int(block, "closed_lost_pause_days", errors, 0, 3650)
+    new_company = _bool(block, "route_new_company", errors)
 
     personal = raw.get("personal_domains")
     if not isinstance(personal, list) or not all(isinstance(d, str) for d in personal):
@@ -227,6 +232,8 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         loss_reasons=loss_reasons,
         expansion_help_topics=expansion_topics,
         expansion_keywords=expansion_words,
+        closed_lost_pause_days=pause_days,
+        route_new_company=new_company,
     )
 
 

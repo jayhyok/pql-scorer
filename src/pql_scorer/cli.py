@@ -244,7 +244,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(
-            f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE, {len(result.support)} to Support, "
+            f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE "
+            f"({sum(1 for r in result.routed if not r['account_id'])} of them new companies), "
+            f"{len(result.support)} to Support, "
             f"{len(result.existing)} existing conversation(s), {len(result.customer)} for customer engagement, "
             f"{len(result.review)} for RevOps review, {len(result.alerts)} stated-need alert(s), "
             f"{len(result.messages)} mock message(s) (never sent). Synthetic mock routing only."

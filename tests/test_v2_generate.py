@@ -142,7 +142,11 @@ def test_files_and_columns(default_dir):
     for name, columns in v2.FILES.items():
         assert _header(default_dir, name) == columns
     assert "team" in v2.CONTACTS_COLUMNS
-    assert not any("department" in c for columns in v2.FILES.values() for c in columns)  # team is just a field
+    # 2026-12-31: department is a field on the contact, right after team (the user's request); there is still no
+    # department object: no file and no other column has it.
+    assert v2.CONTACTS_COLUMNS.index("department") == v2.CONTACTS_COLUMNS.index("team") + 1
+    assert [n for n, cols in v2.FILES.items() if any("department" in c for c in cols)] == ["contacts.csv"]
+    assert not any("department" in name for name in v2.FILES)
 
 
 def test_account_ids_are_stable_unique_and_not_names(default_dir):
@@ -287,10 +291,14 @@ UNCHANGED_FILES = {
 
 
 def _without_hazel(folder: Path, name: str) -> bytes:
-    """The file with Hazel's rows (A-0007, added 2026-12-29 after every other row) taken out."""
+    """The file with Hazel's rows (A-0007, added 2026-12-29 after every other row) taken out. In contacts.csv the
+    department column (added 2026-12-31) is taken out too, so every other field must still be as it was."""
     hazel = {c["contact_id"] for c in _read(folder, "contacts.csv") if c["account_id"] == "A-0007"}
     lines = (folder / name).read_bytes().splitlines(keepends=True)
     keep = [line for line in lines if line.split(b",")[0].decode() not in {"A-0007", *hazel}]
+    if name == "contacts.csv":
+        at = v2.CONTACTS_COLUMNS.index("department")
+        keep = [b",".join(f for i, f in enumerate(line.split(b",")) if i != at) for line in keep]
     return b"".join(keep)
 
 
@@ -746,6 +754,7 @@ def test_cli_refuses_v1_alert_data(tmp_path, capsys):
 # --- --demo (2026-12-30): extra synthetic accounts for the demo, appended after every base row ---------------
 
 DEMO_HOT = {"A-0001", "A-2001", "A-2002", "A-2003", "A-2004", "A-2005", "A-2006", "A-2007"}  # two per segment
+DEMO_PAUSED = {"A-2018", "A-2019"}  # 2026-12-31: hot too, both SMB, and closed lost recently: their alerts are held
 
 
 @pytest.fixture(scope="module")
@@ -760,14 +769,30 @@ BIRCH_CRM_DEMO = "A-0002,,,,"  # --demo clears Birch's signed_date (2026-12-30):
 
 def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
     """Every base row is kept, except Birch's two (2026-12-30, the user's demo list, --demo only): its mock CRM
-    signed_date is cleared and its CSM-1 assignment is gone."""
+    signed_date is cleared and its CSM-1 assignment is gone; and (2026-12-31) the department cell of D01's and D02's
+    contacts, set to IT."""
     for name in v2.FILES:
         base = (default_dir / name).read_text().splitlines()
         demo = (demo_dir / name).read_text().splitlines()
         if name == "mock_salesforce_accounts.csv":
+            # --demo adds a last column (2026-12-31): a rep's closed lost pause window, set only for Bayberry
+            assert demo[0] == ",".join(v2.CRM_DEMO_COLUMNS)
+            windows = {row.split(",")[0]: row.rpartition(",")[2] for row in demo[1:]}
+            assert {a: w for a, w in windows.items() if w} == {"A-2019": "90"}
+            demo = [row.rpartition(",")[0] for row in demo]
             birch = next(i for i, row in enumerate(base) if row.startswith("A-0002,"))
             assert base[birch] != BIRCH_CRM_DEMO and demo[birch] == BIRCH_CRM_DEMO
             base[birch] = BIRCH_CRM_DEMO
+        if name == "contacts.csv":
+            # --demo sets department IT for D01's and D02's contacts (2026-12-31); the rest of each row is unchanged
+            column = v2.CONTACTS_COLUMNS.index("department")
+            for email, department in v2.DEMO_DEPARTMENTS.items():
+                i = next(i for i, row in enumerate(base) if row.split(",")[2] == email)
+                cells = base[i].split(",")
+                assert cells[column] != department and demo[i].split(",")[column] == department
+                cells[column] = department
+                assert demo[i] == ",".join(cells), email
+                base[i] = demo[i]
         if name == "owner_assignments.csv":
             gone = [row for row in base if row.startswith("A-0002,CSM-1,")]
             assert len(gone) == 1 and gone[0] not in demo
@@ -781,10 +806,11 @@ def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
 
 def test_demo_data_has_two_adoption_alerts_per_segment_and_no_new_signal(demo_dir, settings):
     hot, signals = _hot_and_signals(demo_dir, settings)
-    assert hot == DEMO_HOT and signals == {"A-0002"}
+    assert hot == DEMO_HOT | DEMO_PAUSED and signals == {"A-0002"}
     employees = {a["account_id"]: a["employee_count"] for a in _read(demo_dir, "accounts.csv")}
     labels = Counter(_rules(employees[a], settings).label for a in DEMO_HOT)
     assert labels == {"SMB": 2, "MM": 2, "Enterprise": 2, "Strategic": 2}
+    assert {_rules(employees[a], settings).label for a in DEMO_PAUSED} == {"SMB"}
 
 
 def test_demo_data_gives_ae5_five_growing_accounts_big_enough_for_the_list(demo_dir):

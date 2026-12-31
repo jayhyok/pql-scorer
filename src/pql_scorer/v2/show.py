@@ -213,7 +213,10 @@ def context(args: argparse.Namespace) -> int:
         out = []
         for r in rows:
             found = r["lookup"] in ("found", "from the request")
-            title = ", ".join(v for v in (r["job_title"], r["department"]) if v) if found else r["lookup"]
+            title = r["job_title"] if found else r["lookup"]
+            source = r.get("department_source", "")
+            dept = f"{r['department']} ({'contact' if source == 'contact record' else source})" if source else ""
+            title = ", ".join(v for v in (title, dept) if v)
             industry = r["industry"] or ("" if found else r["lookup"])
             country = r["country"] or ("" if found else r["lookup"])
             out.append([r["request_id"], title, industry, country, r["plans_on_domain"], r["last_closed_lost"]])

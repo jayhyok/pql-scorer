@@ -34,6 +34,15 @@ the expansion rule from the config, and finds open-opportunity and Enterprise-cu
 not be. Without those optional data files there are no plans to add up and no statuses to check. Check 3 also
 counts existing conversations and customer requests as outcomes.
 
+Checks 17-18 (2026-12-31) cover the closed lost pause and new companies. Check 17 works out each account's pause
+from the opportunities file, the mock CRM's optional ``closed_lost_pause_days`` and the config's default (an Open
+or a Closed Won comes first; a window of 0 is no pause): a paused account has no adoption alert, isn't on the warm
+outbound list, and every mock message on it says it was closed lost recently, with the date and reason. Check 18
+finds every request from a domain no account claims (well formed, not personal, no contact has the address): when
+its need routes, it goes to an AE who covers the segment of the earliest such request's company size (blank: the
+default segment), every request from one domain goes to the same AE, the routed row has no account, and any
+stated-need alert for it names the domain. Checks 1, 4, 9 and 12 accept a new company's blank account.
+
 Check 2 is per run: one run's files. The matcher keeps no history between runs, so separate runs (say, one
 a day) are checked separately; a request repeated a month later alerts again in that later run.
 """
@@ -58,7 +67,8 @@ CHECKS = {
     2: "no account has two alerts of the same type in one run",
     3: "every request has exactly one outcome: routed, Support, an existing conversation, customer engagement or "
     "RevOps review",
-    4: "every stated-need alert comes from a known contact of its account or a domain only that account claims",
+    4: "every stated-need alert comes from a known contact of its account, a domain only that account claims, or a "
+    "new company",
     5: "no adoption alert is below its segment's threshold",
     6: "growth alone made no alert",
     7: "no AE has more accounts on a growth list than the segment's limit, and every listed account is at or above "
@@ -69,17 +79,23 @@ CHECKS = {
     "account; no other request has one",
     11: "every request whose only need is Other goes where its text points: sales-facing to an AE, support to "
     "Support, unclear to RevOps",
-    12: "every routed request goes to its known contact's account or the one account that claims its domain",
+    12: "every routed request goes to its known contact's account, the one account that claims its domain, or (a new "
+    "company) no account",
     13: "no account on the warm outbound list has an adoption or a stated-need alert this run",
     14: "every request names a stated need",
     15: "every request's plans on its email domain add up to the users signed up on that domain",
     16: "no account with an open opportunity is routed, alerted, messaged or on the warm outbound list; an Enterprise "
     "customer is routed and messaged only for an expansion request, and is never alerted or listed",
+    17: "no account closed lost recently has an adoption alert or a place on the warm outbound list, and every "
+    "mock message on one says so, with the date and reason",
+    18: "every new company (a domain no account claims) goes to an AE of the segment its earliest request's company "
+    "size gives, the same AE for every request from that domain, with no account",
 }
 # checks that need an optional output (or flag)
 NEEDS = {3: "requests", 4: "inbound", 7: "growth", 10: "inbound", 11: "inbound", 12: "inbound", 13: "growth"}
 NEEDS[14] = "require_needs"
 NEEDS[15] = NEEDS[16] = "inbound"
+NEEDS[18] = "inbound"
 CONTEXT_FIELDS = [  # request_context.csv: what the message must also say, when not blank
     "role",
     "company_size",
@@ -93,6 +109,7 @@ CONTEXT_FIELDS = [  # request_context.csv: what the message must also say, when 
     "linkedin_url",
     "company_website",
 ]
+PAUSE_COLUMN = "closed_lost_pause_days"  # optional in mock_salesforce_accounts.csv (2026-12-31)
 MESSAGE_LABELS = [
     "Why you:",
     "Need:",
@@ -172,6 +189,8 @@ class Config:
             self.expansion_topics = {str(x) for x in v2["expansion_help_topics"]}
             self.expansion_words = [" ".join(str(w).split()).casefold() for w in v2["expansion_keywords"]]
             self.plan_names = [str(x) for x in v2["plan_names"]]
+            self.pause_days = _whole(str(v2["closed_lost_pause_days"]), "closed_lost_pause_days")
+            self.route_new_company = _flag(v2, "route_new_company")
             self.personal = {str(d).strip().lower() for d in yaml.safe_load(path.read_text())["personal_domains"]}
         except (KeyError, TypeError, ValueError) as exc:
             raise InputProblem(f"{path}: can't read v2 setting {exc}") from exc
@@ -197,6 +216,12 @@ class Config:
         if not text:
             return g["floor"]
         return min(max(math.ceil(g["share"] * int(text)), g["floor"]), g["cap"])
+
+    def size_segment(self, company_size: str) -> dict | None:
+        """The segment a form company_size option gives, worked out here: its low end ("51-99" -> 51); blank: the
+        default segment."""
+        low = company_size.strip().rstrip("+").partition("-")[0]
+        return self.segment(low)
 
     def alert_needs(self, employee_count: str) -> set[str]:
         g = self.segment(employee_count)
@@ -230,6 +255,42 @@ def _whole_word(words: list[str], text: str) -> str:
 def _optional(folder: Path, name: str, columns: list[str]) -> list[dict] | None:
     """An optional data file (written with --demo only): None when it isn't there."""
     return _table(folder, name, columns) if (folder / name).exists() else None
+
+
+_LABEL = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+_ADDRESS = re.compile(rf"[a-z0-9_%+-]+(\.[a-z0-9_%+-]+)*@{_LABEL}(\.{_LABEL})*\.[a-z]{{2,}}")  # written here again
+
+
+def _new_companies(requests: dict, contacts: dict, claims: dict, cfg: Config, as_of: date) -> dict[str, list[dict]]:
+    """New-company domain -> its requests that should reach an AE, earliest first (received date, then request ID),
+    worked out here: a well-formed address no contact has, received on or before as-of, on a domain that isn't
+    personal and that no account claims, with a need that routes (not Other with support or unclear text, not
+    only unlisted needs)."""
+    known = {c["email"].strip().lower() for c in contacts.values()}
+    out: dict[str, list[dict]] = defaultdict(list)
+    for rid, req in requests.items():
+        email = req["email"].strip().lower()
+        try:
+            received = date.fromisoformat(req.get("received_date", "").strip())
+        except ValueError:
+            continue
+        if not rid or received > as_of or not _ADDRESS.fullmatch(email) or email in known:
+            continue
+        domain = email.rpartition("@")[2]
+        if domain in cfg.personal or claims.get(domain):
+            continue
+        parts = [p.strip() for p in req["stated_need"].split(";") if p.strip()]
+        listed = {cfg.need_list.get(p.casefold()) for p in parts} - {None, cfg.other}
+        if parts and not listed:
+            only_other = {p.casefold() for p in parts} == {cfg.other.casefold()}
+            if not (only_other and _other_kind(req.get("other_text", ""), cfg) == "sales"):
+                continue  # Support, or RevOps for an unclear need
+        out[domain].append(req)
+    return {d: sorted(reqs, key=lambda r: (r["received_date"].strip(), r["request_id"])) for d, reqs in out.items()}
+
+
+def _size_text(req: dict) -> str:
+    return req.get("company_size", "").strip() or "blank"
 
 
 def _min_employees(g: dict) -> int | None:
@@ -271,6 +332,18 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
     for o in sorted(opportunities or [], key=lambda o: o.get("close_date", "")):
         if o["outcome"] == "Closed Lost":
             last_lost[o["account_id"]] = f"{o['close_date']}, {o.get('loss_reason', '').strip()}"
+    # 17. the closed lost pause, worked out here: account -> "date, reason" while paused
+    windows: dict[str, int] = {}
+    for c in _table(data, "mock_salesforce_accounts.csv", ["account_id"]):
+        text = c.get(PAUSE_COLUMN, "").strip()
+        if text:
+            windows[c["account_id"]] = _whole(text, f"mock_salesforce_accounts.csv {c['account_id']} {PAUSE_COLUMN}")
+    paused: dict[str, str] = {}
+    for aid, text in last_lost.items():
+        window = windows.get(aid, cfg.pause_days)
+        days = (as_of - date.fromisoformat(text.partition(",")[0])).days
+        if aid not in status and window > 0 and 0 <= days <= window:
+            paused[aid] = text
 
     alerts = _table(ev, "alerts.csv", ["account_id", "alert", "owner_id", "segment", "reason"])
     review = _table(ev, "review_queue.csv", ["subject", "reason_code"])
@@ -285,7 +358,8 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
     in_review: list[dict] = []
     need_alerts: list[dict] = []
     if args.requests:
-        for r in _table(args.requests.parent, args.requests.name, ["request_id", "email", "stated_need"]):
+        wanted = ["request_id", "received_date", "email", "stated_need"]
+        for r in _table(args.requests.parent, args.requests.name, wanted):
             requests.setdefault(r["request_id"].strip(), r)  # a replayed row is the same request
     if args.inbound:
         routed = _table(args.inbound, "routed.csv", ["request_id", "email", "contact_id", "account_id", "owner_id"])
@@ -316,13 +390,18 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         growth_rows = _table(args.growth, "growth_list.csv", ["owner_id", "segment", "account_id", "adoption_alert"])
 
     fails: dict[int, list[str]] = defaultdict(list)
+    new_companies = _new_companies(requests, contacts, claims, cfg, as_of)  # 18: domain -> its requests, in order
     size_review = {r["subject"] for r in review if r["reason_code"] == "size_invalid"}
     every_alert = [(a["account_id"], a["alert"], a) for a in alerts] + [
         (a["account_id"], a["alert_type"], a) for a in need_alerts
     ]
 
-    # 1. one current owner, a segment, a reason
+    # 1. one current owner, a segment, a reason (a new company's alert, with no account, is check 18's)
     for aid, kind, a in every_alert:
+        if not aid and a.get("new_company_domain", "").strip():
+            if not a["reason"].strip():
+                fails[1].append(f"new company {a['new_company_domain']} ({kind}): no reason")
+            continue
         owners = sorted(current.get(aid, set()))
         g_here = cfg.segment(accounts[aid]["employee_count"]) if aid in accounts else None
         if not owners and cfg.round_robin and kind == "stated_need":  # a mock round-robin AE (2026-12-30)
@@ -355,7 +434,8 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
             fails[1].append(f"{aid} ({kind}): no reason")
 
     # 2. one alert of each type per account, per run
-    for (aid, kind), n in sorted(Counter((aid, kind) for aid, kind, _ in every_alert).items()):
+    keys = Counter((aid or "new company " + a.get("new_company_domain", ""), kind) for aid, kind, a in every_alert)
+    for (aid, kind), n in sorted(keys.items()):
         if n > 1:
             fails[2].append(f"{aid}: {n} {kind} alerts in one run")
 
@@ -387,6 +467,13 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
     def identity_problem(r: dict, aid: str) -> str:
         """Why routed row ``r`` isn't from a known contact of ``aid`` nor a domain only ``aid`` claims; "" if fine."""
         email = r["email"].strip().lower()
+        if not aid and not r["contact_id"].strip():  # 2026-12-31: a new company, checked in full by check 18
+            domain = email.rpartition("@")[2]
+            if not cfg.route_new_company:
+                return "no account (new-company routing is off in the config)"
+            if domain not in new_companies:
+                return f"no account, but {domain} is not a new company's domain"
+            return ""
         if r["contact_id"].strip():
             c = contacts.get(r["contact_id"])
             if c is None or c["account_id"] != aid:
@@ -667,6 +754,73 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
             )
         elif expansion(requests.get(x["request_id"], {})):
             fails[16].append(f"{x['request_id']}: an expansion request sent to customer engagement, not the AE")
+
+    # 17. the closed lost pause: no adoption alert, no place on the list, and every message on it says so
+    for aid in sorted(alerted & set(paused)):
+        fails[17].append(f"{aid}: an adoption alert, but it was closed lost recently ({paused[aid]})")
+    for row in growth_rows:
+        if row["account_id"] in paused:
+            fails[17].append(
+                f"{row['account_id']} ({row['owner_id']}): on the warm outbound list, but it was closed lost recently"
+            )
+    for m in messages:
+        aid = m["account_id"]
+        if aid in paused and f"Closed lost recently: {paused[aid]}" not in m["message"]:
+            want = f"Closed lost recently: {paused[aid]}"
+            fails[17].append(f"{m['request_id']}: the message on {aid} doesn't say {want!r}")
+
+    # 18. new companies: the AE covers the segment of the earliest request's company size; one AE per domain
+    if args.inbound:
+        reviewed = {r["request_id"] for r in in_review if r["reason_code"] != MISMATCH}
+        for r in routed:
+            if not r["account_id"].strip() and not cfg.route_new_company:
+                fails[18].append(f"{r['request_id']}: routed with no account, but new-company routing is off")
+        for domain, reqs in sorted(new_companies.items()):
+            if not cfg.route_new_company:
+                continue
+            first = reqs[0]
+            g = cfg.size_segment(first.get("company_size", ""))
+            label = g["label"] if g else "no segment"
+            owners = set()
+            for req in reqs:
+                rid = req["request_id"]
+                r = routed_by_id.get(rid)
+                if r is None:
+                    where = "in review" if rid in reviewed else "not routed"
+                    fails[18].append(f"{rid} (new company {domain}): {where}, not with an AE")
+                    continue
+                owners.add(r["owner_id"])
+                if r["account_id"].strip() or r["contact_id"].strip():
+                    fails[18].append(f"{rid} (new company {domain}): routed with account {r['account_id']!r}")
+                if owner_segment.get(r["owner_id"]) != label:
+                    fails[18].append(
+                        f"{rid} (new company {domain}): {r['owner_id']} covers "
+                        f"{owner_segment.get(r['owner_id']) or 'no segment'}, not {label} "
+                        f"(from {first['request_id']}'s company size {_size_text(first)})"
+                    )
+            if len(owners) > 1:
+                fails[18].append(f"new company {domain}: its requests went to {', '.join(sorted(owners))}, not one AE")
+            for req in reqs:  # completeness: a need its segment alerts on makes an alert keyed by the domain
+                parts = [p.strip() for p in req["stated_need"].split(";") if p.strip()]
+                listed = {cfg.need_list.get(p.casefold()) for p in parts} - {None, cfg.other}
+                if g is not None and listed & g["needs"]:
+                    rid = req["request_id"]
+                    keyed = [a for a in need_alerts if a.get("new_company_domain", "") == domain]
+                    if not any(rid in a["request_ids"].split(";") for a in keyed):
+                        fails[18].append(f"{req['request_id']} (new company {domain}): no stated-need alert")
+        for a in need_alerts:
+            domain = a.get("new_company_domain", "").strip()
+            if not domain:
+                continue
+            if a["account_id"].strip():
+                fails[18].append(f"alert for new company {domain}: it names account {a['account_id']}")
+            ids = [x for x in a["request_ids"].split(";") if x]
+            mine = {q["request_id"] for q in new_companies.get(domain, [])}
+            if domain not in new_companies or not set(ids) <= mine:
+                fails[18].append(f"alert for new company {domain}: requests {', '.join(ids)} aren't all from it")
+            owners = {routed_by_id[x]["owner_id"] for x in ids if x in routed_by_id}
+            if owners != {a["owner_id"]}:
+                fails[18].append(f"alert for new company {domain}: sent to {a['owner_id']}, routed to {sorted(owners)}")
 
     na = [n for n, need in NEEDS.items() if not getattr(args, need)]
     if not args.inbound and not args.requests:

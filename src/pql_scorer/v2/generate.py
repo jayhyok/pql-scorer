@@ -12,7 +12,8 @@ nothing here talks to a CRM, an enrichment service or email.
   associated yet: a personal email, or a domain claimed by two accounts. Those go to human review.
 * Domains and aliases live in ``account_domains.csv`` and are only *clues* for matching a
   blank-account contact. A shared domain or a personal domain is not a match.
-* ``team`` is a plain text field on each contact. There is no department object.
+* ``team`` is a plain text field on each contact, and so is ``department`` (2026-12-31, display only: no
+  rule uses it). There is no department object.
 * Ownership is a dated list of assignments: one Sales owner at a time (reassignment is a new row,
   never an automatic swap at contract signature), plus an optional CS owner who supports product value.
 
@@ -30,7 +31,8 @@ nothing here talks to a CRM, an enrichment service or email.
 * *Demo accounts* (``A-2001`` up, 2026-12-30) only with ``--demo``: made-up accounts for ``demo_v2.sh`` (a
   second adoption alert in each segment, growing accounts on AE-5, an account with no Sales owner, one
   with two, one with a duplicate email, and named contacts for the demo's Talk to Sales requests; A-2016
-  and A-2017, two more growing AE-5 accounts, come after those contacts). Their rows come after every base
+  and A-2017, two more growing AE-5 accounts, come after those contacts; A-2018 and A-2019, added 2026-12-31, are
+  hot, growing SMB accounts in the closed lost pause, after those). Their rows come after every base
   row (``usage.csv`` is sorted by date, so there they interleave), so the base files are unchanged without
   ``--demo``. They add no ``_expected.csv`` rows: no test compares them.
 
@@ -62,7 +64,8 @@ EXPECTED_STATUS = "expected (written before the Day 4/5 engines); not a result: 
 
 ACCOUNTS_COLUMNS = ["account_id", "account_name", "employee_count"]  # employee_count is raw text
 ACCOUNT_DOMAINS_COLUMNS = ["account_id", "domain", "kind"]  # kind: primary or alias; both only clues
-CONTACTS_COLUMNS = ["contact_id", "account_id", "email", "team", "title", "signup_date"]  # account_id may be blank
+# account_id may be blank. department (2026-12-31) is a plain field on the contact, display only: no rule uses it.
+CONTACTS_COLUMNS = ["contact_id", "account_id", "email", "team", "department", "title", "signup_date"]
 USAGE_COLUMNS = ["contact_id", "date", "words_dictated"]
 OWNERS_COLUMNS = ["owner_id", "role", "segment"]  # role: sales or cs; a Sales owner covers one segment
 ASSIGNMENTS_COLUMNS = ["account_id", "owner_id", "role", "start_date", "end_date", "note"]  # end blank = current
@@ -91,6 +94,8 @@ FILES = {
     "_expected.csv": EXPECTED_COLUMNS,
 }
 # Written with --demo only (2026-12-30): mock opportunities (they change routing) and contact plans (display only).
+# With --demo the mock CRM also has a rep's closed lost pause window (2026-12-31; blank: the config's default).
+CRM_DEMO_COLUMNS = [*CRM_COLUMNS, "closed_lost_pause_days"]
 DEMO_FILES = {
     "mock_salesforce_opportunities.csv": ["account_id", "outcome", "close_date", "loss_reason"],
     "contact_plans.csv": ["contact_id", "plan"],
@@ -167,6 +172,19 @@ TITLES = {
     "legal": "Associate",
     "design": "Designer",
 }
+DEPARTMENTS = {  # 2026-12-31: each synthetic contact's department, from its team (display only)
+    "engineering": "Engineering",
+    "sales": "Sales",
+    "marketing": "Marketing",
+    "finance": "Finance",
+    "operations": "Operations",
+    "support": "Customer Support",
+    "legal": "Legal",
+    "design": "Design",
+    "it": "IT",
+    "security": "Security",
+    "procurement": "Procurement",
+}
 
 
 class OutputCollisionError(FileExistsError):
@@ -209,7 +227,9 @@ class _Out:
         self.next_contact += 1
         email = email or f"user{cid[2:]}@{email_domain}"
         signup_days = signup or self.history_days + SIGNUP_DAYS_BEFORE_HISTORY
-        self.rows["contacts.csv"].append([cid, account_id, email, team, TITLES.get(team, ""), self.day(signup_days)])
+        self.rows["contacts.csv"].append(
+            [cid, account_id, email, team, DEPARTMENTS.get(team, ""), TITLES.get(team, ""), self.day(signup_days)]
+        )
         return cid
 
     def usage(self, cid: str, offsets: list[int], words: int | list[int]) -> None:
@@ -249,7 +269,11 @@ def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED
         hot |= _demo(out, settings)  # after every base row, so no base row or ID moves
         _demo_opportunities(out, settings)  # the only base rows it changes are Birch's (see there)
         _demo_plans(out, settings)
+        _demo_departments(out)  # the only other base cells it changes (see there)
         files.update(DEMO_FILES)
+        files["mock_salesforce_accounts.csv"] = CRM_DEMO_COLUMNS
+        for row in out.rows["mock_salesforce_accounts.csv"]:
+            row.append(DEMO_PAUSE_WINDOWS.get(row[0], ""))
     _verify_expectations(out, settings, hot)
     _snapshots(out, settings)
     out.rows["usage.csv"].sort(key=lambda r: (r[1], r[0]))
@@ -596,7 +620,21 @@ DEMO_LATE_ACCOUNTS = (
     ("A-2016", "Yarrow Foods", "1600", "yarrow.example", ("AE-5",), 11, 7),
     ("A-2017", "Zinnia Software", "1350", "zinnia.example", ("AE-5",), 10, 6),
 )
-DEMO_SNAPSHOT_CHANGE = {aid: gain for aid, *_, gain in DEMO_ACCOUNTS + DEMO_LATE_ACCOUNTS}
+# Added 2026-12-31, after every row above: two SMB accounts, each with exactly its adoption threshold in daily users
+# and recently closed lost, so the closed lost pause holds both alerts. Both are owned (no round-robin turn), grow,
+# and are at least SMB's size minimum (250), so on size and growth they would qualify for the warm outbound list.
+# The pause keeps them off it, but it is not the only thing that would: without the pause their adoption alerts
+# would be sent, and an account with an adoption alert in the same run is also left off. Neither sends an inbound
+# request.
+DEMO_PAUSED_ACCOUNTS = (
+    ("A-2018", "Aspen Clinics", "300", "aspen.example", ("AE-1",), "hot", 9),  # lost 14 days ago: the default 30
+    ("A-2019", "Bayberry Law", "260", "bayberry.example", ("AE-3",), "hot", 7),  # lost 60 days ago: a rep's 90
+)
+DEMO_PAUSE_WINDOWS = {"A-2019": "90"}  # mock_salesforce_accounts.csv closed_lost_pause_days, set by a rep
+# --demo only (2026-12-31): the department of the requesters behind D01 (Elm) and D02 (Acme), who have IT titles in
+# the lookup; their team, and every other cell of their rows, stays as in the base data.
+DEMO_DEPARTMENTS = {"user0028@elm.example": "IT", "user0001@acme.example": "IT"}
+DEMO_SNAPSHOT_CHANGE = {aid: gain for aid, *_, gain in DEMO_ACCOUNTS + DEMO_LATE_ACCOUNTS + DEMO_PAUSED_ACCOUNTS}
 DEMO_HOT_DAYS = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]  # 10 distinct dates, 5 in each week: no week-over-week rise
 # Named contacts the demo requests come from (signed up, no usage): account, email, team.
 DEMO_CONTACTS = (
@@ -623,7 +661,7 @@ def _demo(out: _Out, s: V2Settings) -> set[str]:
         _demo_account(out, s, hot, aid, name, employees, domain, owners, users)
     for aid, email, team in DEMO_CONTACTS:
         out.contact(aid, "", team, signup=60, email=email)
-    for aid, name, employees, domain, owners, users, _gain in DEMO_LATE_ACCOUNTS:
+    for aid, name, employees, domain, owners, users, _gain in DEMO_LATE_ACCOUNTS + DEMO_PAUSED_ACCOUNTS:
         _demo_account(out, s, hot, aid, name, employees, domain, owners, users)
     return hot
 
@@ -637,6 +675,8 @@ DEMO_OPPORTUNITIES = (
     ("A-0004", "Closed Lost", "2026-08-14", "Budget"),  # Elm: still sold to
     ("A-2006", "Closed Lost", "2025-11-03", "Timing"),  # Oak: two, so the latest is picked
     ("A-2006", "Closed Lost", "2026-06-22", "Chose a competitor"),
+    ("A-2018", "Closed Lost", "2026-12-01", "Budget"),  # Aspen: 14 days before as-of, paused (default 30 days)
+    ("A-2019", "Closed Lost", "2026-10-16", "Timing"),  # Bayberry: 60 days before, paused (its rep's 90 days)
 )
 MAPLE_ID, BIRCH_ID, CEM_ID = "A-2004", "A-0002", "CSM-1"  # CSM-1: the customer engagement manager
 # Plans by email domain (display only). A Closed Won account's primary domain is all Enterprise; no other domain
@@ -671,6 +711,18 @@ def _demo_opportunities(out: _Out, s: V2Settings) -> None:
     ]
 
 
+def _demo_departments(out: _Out) -> None:
+    """Set DEMO_DEPARTMENTS on those contacts' rows (--demo only); nothing else in the row changes."""
+    column = CONTACTS_COLUMNS.index("department")
+    found = set()
+    for row in out.rows["contacts.csv"]:
+        if row[2] in DEMO_DEPARTMENTS:
+            row[column] = DEMO_DEPARTMENTS[row[2]]
+            found.add(row[2])
+    if found != set(DEMO_DEPARTMENTS):
+        raise AssertionError(f"demo department contacts missing: {sorted(set(DEMO_DEPARTMENTS) - found)}")
+
+
 def _demo_plans(out: _Out, s: V2Settings) -> None:
     """One plan per contact, set by its email domain (see DEMO_DOMAIN_PLANS)."""
     domains = {row[0]: row[1] for row in out.rows["account_domains.csv"] if row[2] == "primary"}
@@ -678,7 +730,9 @@ def _demo_plans(out: _Out, s: V2Settings) -> None:
     by_domain: dict[str, list[str]] = defaultdict(list)
     for cid, _aid, email, *_ in out.rows["contacts.csv"]:
         by_domain[email.lower().rpartition("@")[2]].append(cid)
-    rest = sorted(d for d in by_domain if d not in enterprise and d not in DEMO_DOMAIN_PLANS)
+    late = [domain for _, _, _, domain, *_ in DEMO_PAUSED_ACCOUNTS]  # last, so no earlier domain's plan moves
+    rest = sorted(d for d in by_domain if d not in enterprise and d not in DEMO_DOMAIN_PLANS and d not in late)
+    rest += late
     kinds = {d: (ENTERPRISE_PLAN,) for d in enterprise} | dict(DEMO_DOMAIN_PLANS)
     kinds |= {d: PLAN_KINDS[i % len(PLAN_KINDS)] for i, d in enumerate(rest)}
     unknown = sorted({p for kind in kinds.values() for p in kind} - set(s.plan_names))

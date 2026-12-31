@@ -39,6 +39,7 @@ CONTEXT_COLUMNS = [
     "stated_need",
     "lookup",
     *LOOKUP_FIELDS,
+    "department_source",  # 2026-12-31: "contact record", "lookup", "request" (an older file) or blank
     "plans_on_domain",
     "last_closed_lost",
 ]
@@ -122,8 +123,19 @@ def last_closed_lost_text(data: ev.V2Data, account_id: str) -> str:
     return f"{lost['close'].isoformat()}, {lost['loss_reason']}" if lost else "none"
 
 
-def build(req, email: str | None, outcome_text: str, account_id: str, data: ev.V2Data, s: V2Settings, lookup) -> dict:
-    """One request_context.csv row. ``lookup``: the enrichment rows, or None when no file was given."""
+def build(
+    req,
+    email: str | None,
+    outcome_text: str,
+    account_id: str,
+    data: ev.V2Data,
+    s: V2Settings,
+    lookup,
+    contact_id: str = "",
+) -> dict:
+    """One request_context.csv row. ``lookup``: the enrichment rows, or None when no file was given. Department
+    (2026-12-31): the matched contact's own department when it has one, otherwise the lookup's (or an older
+    request file's), with ``department_source`` saying which."""
     account = data.accounts.get(account_id, {}) if account_id else {}
     employees = account.get("employee_count", "").strip() if account else ""
     form_size = req.company_size.strip()
@@ -149,6 +161,10 @@ def build(req, email: str | None, outcome_text: str, account_id: str, data: ev.V
         fields.update(job_title=req.job_title.strip(), department=req.department.strip())
     else:
         state = NOT_LOOKED_UP if lookup is None else NOT_FOUND
+    source = {"found": "lookup", "from the request": "request"}.get(state, "") if fields["department"] else ""
+    own = data.contacts[contact_id]["department"] if contact_id in data.contacts else ""
+    if own:
+        fields["department"], source = own, "contact record"
     status = ev.account_status(data, account_id)[0] if account_id else ""
 
     return {
@@ -169,6 +185,7 @@ def build(req, email: str | None, outcome_text: str, account_id: str, data: ev.V
         "stated_need": req.need_text(s),
         "lookup": state,
         **fields,
+        "department_source": source,
         "plans_on_domain": plans_on_domain(email, data, s),
         "last_closed_lost": last_closed_lost_text(data, account_id),
     }

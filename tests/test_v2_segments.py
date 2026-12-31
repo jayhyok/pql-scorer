@@ -132,6 +132,7 @@ def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
             "received_date": "2026-12-14",
             "request_ids": "R6",
             "reason": "stated need from known contacts on A-0004 (Enterprise): SCIM (2026-12-14; R6)",
+            "new_company_domain": "",  # a column since 2026-12-31; blank for an account's alert
         }
     ]
     assert _mismatch_rows(ev_out) == set() == _expected_mismatches(data, DEFAULT_BANDS)
