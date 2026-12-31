@@ -27,7 +27,9 @@ prototype assumption, not verified Wispr policy; the values are placeholders in 
   run are left off (2026-12-30: the AE already has an alert for it; "same run" because nothing keeps history
   between runs): an adoption alert (``adoption_alert_sent``) and, with ``--inbound``, a stated-need alert in
   that route-inbound-v2 run's ``alerts.csv`` (``stated_need_alert_sent``). A request that made no alert
-  (routed with none, Support or review) removes nothing. Without ``--inbound`` stated needs aren't read. Accounts
+  (routed with none, Support or review) removes nothing. Without ``--inbound`` stated needs aren't read.
+  Accounts with an Open opportunity (``open_opportunity``) or a Closed Won and no Open one
+  (``enterprise_customer``) are left off too (2026-12-30; only when the data has the mock opportunities file). Accounts
   that didn't grow, or are past the limit, are only counted in the printed summary.
 * **Adoption alert:** the column stays, and is always "no" on the list since 2026-12-30.
 """
@@ -170,7 +172,10 @@ def growth_list(data: ev.V2Data, s: V2Settings, stated_need_alerted: set[str] | 
             result.not_grown.append(aid)
             continue
         minimum = rules.growth_list_min_employees
-        grown_reasons = [ADOPTION_ALERT_SENT] if aid in alerted else []
+        status, _ = ev.account_status(data, aid)  # 2026-12-30: an open opportunity or an Enterprise customer
+        grown_reasons = [status] if status != ev.SELLABLE else []
+        if aid in alerted:
+            grown_reasons.append(ADOPTION_ALERT_SENT)
         if stated_need_alerted and aid in stated_need_alerted:
             grown_reasons.append(STATED_NEED_ALERT_SENT)
         if size.status == SIZE_MISSING:

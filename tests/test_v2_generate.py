@@ -676,7 +676,7 @@ def test_a_file_appearing_after_the_check_is_not_truncated(tmp_path, settings, m
     """Simulates a concurrent writer: the precheck passes, then usage.csv appears before it is opened."""
     folder = tmp_path / "out"
     folder.mkdir()
-    monkeypatch.setattr(v2, "_check_output", lambda path: None)
+    monkeypatch.setattr(v2, "_check_output", lambda path, files=None: None)
     (folder / "usage.csv").write_text("someone else's file\n")
     with pytest.raises(v2.OutputCollisionError) as err:
         v2.generate(folder, settings)
@@ -755,10 +755,23 @@ def demo_dir(tmp_path_factory):
     return folder
 
 
+BIRCH_CRM_DEMO = "A-0002,,,,"  # --demo clears Birch's signed_date (2026-12-30): a self-serve account, no opportunity
+
+
 def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
+    """Every base row is kept, except Birch's two (2026-12-30, the user's demo list, --demo only): its mock CRM
+    signed_date is cleared and its CSM-1 assignment is gone."""
     for name in v2.FILES:
         base = (default_dir / name).read_text().splitlines()
         demo = (demo_dir / name).read_text().splitlines()
+        if name == "mock_salesforce_accounts.csv":
+            birch = next(i for i, row in enumerate(base) if row.startswith("A-0002,"))
+            assert base[birch] != BIRCH_CRM_DEMO and demo[birch] == BIRCH_CRM_DEMO
+            base[birch] = BIRCH_CRM_DEMO
+        if name == "owner_assignments.csv":
+            gone = [row for row in base if row.startswith("A-0002,CSM-1,")]
+            assert len(gone) == 1 and gone[0] not in demo
+            base.remove(gone[0])
         if name == "usage.csv":  # sorted by date, so the demo rows interleave; every base row is still there
             assert not Counter(base) - Counter(demo), name
             assert [r for r in demo if r in set(base)] == base, name

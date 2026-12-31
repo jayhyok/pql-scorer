@@ -21,6 +21,7 @@ WIDTH=120  # short mode: no printed line is wider than this
 RUNS="${DEMO_RUNS:-runs}"
 RUN="$RUNS/demo-v2-$(date +%Y%m%d-%H%M%S)"
 REQUESTS=demo/v2_requests/requests.csv
+ENRICHMENT=demo/v2_requests/enrichment.csv  # synthetic lookup (display only)
 AS_OF=2026-12-15
 
 if [[ -e "$RUN" ]]; then
@@ -54,9 +55,15 @@ quiet $PQL generate-v2-data --demo --out "$RUN/data"
 show overview --data "$RUN/data" --config config.yaml
 quiet $PQL evaluate-v2 --data "$RUN/data" --out "$RUN/evaluate"  # adoption, shown in step 3; inbound uses its counts
 
-step "2. Inbound Talk to Sales requests ($REQUESTS; the need list is a placeholder, not the live form)"
-show requests "$REQUESTS"
-quiet $PQL route-inbound-v2 --data "$RUN/data" --requests "$REQUESTS" --as-of "$AS_OF" --out "$RUN/inbound"
+step "2. Inbound Talk to Sales requests ($REQUESTS). The form options match the live form as of 2026-12-29; stated need is a proposed field, and its list is a placeholder"
+quiet $PQL route-inbound-v2 --data "$RUN/data" --requests "$REQUESTS" --enrichment "$ENRICHMENT" --as-of "$AS_OF" \
+  --out "$RUN/inbound"
+say "  Submitted on the form:"
+show context --inbound "$RUN/inbound" --part form
+pause
+echo
+say "  Looked up (synthetic, no real lookups; links are in the mock messages and request_context.csv):"
+show context --inbound "$RUN/inbound" --part lookup
 pause
 echo
 if short; then
@@ -64,8 +71,8 @@ if short; then
   show inbound --inbound "$RUN/inbound" --no-message
   pause
   echo
-  say "  Mock messages (email + Slack, not sent), three examples:"
-  show messages --inbound "$RUN/inbound" --ids D01,D04,D08
+  say "  Mock messages (email + Slack, not sent), three examples: a closed-lost account, round robin, expansion:"
+  show messages --inbound "$RUN/inbound" --ids D01,D08,D09
   echo
   say "  The other routed requests' mock messages are in mock_messages.csv."
   pause
@@ -73,6 +80,9 @@ else
   say "  Routed to an AE (known contact, a domain only one account claims, or round robin), with the mock message:"
   show inbound --inbound "$RUN/inbound"
 fi
+echo
+say "  Already have an owner (no AE routing, round robin, alert or mock message):"
+show owned --inbound "$RUN/inbound"
 echo
 say "  Sent to Support (not Sales):"
 show table "$RUN/inbound/support.csv" --cols request_id,requester_name,email,other_text \
@@ -85,8 +95,11 @@ step "3. Adoption alerts: daily users at or above the segment's threshold (place
 say "  Thresholds by segment:"
 show thresholds --config config.yaml
 echo
-say "  Adoption alerts, two per segment:"
+say "  Adoption alerts sent:"
 show adoption --evaluate "$RUN/evaluate" --config config.yaml
+echo
+say "  Held, not sent (the account has an open opportunity or is an Enterprise customer):"
+show held --evaluate "$RUN/evaluate"
 
 step "4. Warm outbound list: accounts growing via self-serve that sales can help convert sooner to enterprise plan (never an alert)"
 quiet $PQL growth-list-v2 --data "$RUN/data" --inbound "$RUN/inbound" --out "$RUN/growth"

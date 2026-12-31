@@ -106,8 +106,8 @@ v2:
                                      # data_as_of CLAIM is 0-3 days old; this does not verify input freshness.
                                      # Unused since the Day 6 draft email was cut from v2 (2026-12-28).
   # Stated needs on inbound requests (2026-12-28): the one master list of allowed needs. Placeholders, not a
-  # verified Wispr list. Which of them make an alert is set per segment below. The data has no plan field,
-  # so every account is treated as being on the Growth plan.
+  # verified Wispr list. Which of them make an alert is set per segment below. stated_need is a proposed form
+  # field, not on the live form. Plans (plan_names, --demo data only) are shown on requests, but no rule uses them.
   stated_need_list: [SCIM, Audit logs, MDM, Enforced data policy, PO or invoice terms, App blocking,
                      Named-member usage, Other]
   stated_need_other: Other           # placeholder: on the list, but never alerts; alone, it is sorted by its text
@@ -118,6 +118,28 @@ v2:
                                      # (not shared, not personal) routes to that account's Sales owner
   round_robin_unowned: true          # an account with no current Sales owner gets a mock round-robin AE from its
                                      # segment (owners.csv order, one turn per request); a person confirms it
+  # Talk to Sales form options (2026-12-30): as the user gave them, matching the live form as of 2026-12-29;
+  # this code never checks the live form. A request with an option not listed here stops route-inbound-v2.
+  # stated_need and other_text are proposed fields, not on the live form. Display only: they change no rule,
+  # except that help_topic can make an Enterprise customer's request an expansion request (below).
+  form_options:
+    company_size: [1-50, 51-99, 100-499, 500-2499, 2500-9999, 10000+]
+    number_of_users: [1-50, 51-200, 201-500, 500-1000, 1000+]
+    role: [Individual Contributor, Manager, Exec/VP/Director, IT, Procurement, Security]
+    help_topic: [Discuss enterprise use case + see demo, Inquire about enterprise pricing,
+                 Learn about security & privacy, Need help with sign up & onboarding, Billing issue]
+  # Plans (2026-12-30, --demo data only, contact_plans.csv): shown on inbound requests, used by no rule.
+  plan_names: [Enterprise, Growth Full, Growth Limited, Pro, Free]
+  # Mock Salesforce opportunities (2026-12-30, --demo data only). An Open opportunity means an existing sales
+  # conversation; otherwise a Closed Won means an Enterprise customer (assumption: there is no churn data).
+  # Loss reasons are assumptions, not Wispr's Salesforce picklist.
+  loss_reasons: [Budget, Timing, Chose a competitor, No decision, Missing feature]
+  # Expansion (2026-12-30, placeholders): a request from an Enterprise customer is an expansion request, routed
+  # to its AE with no stated-need alert, if its help topic is one of these, or its stated need, Other text or
+  # "anything else" has one of these words or phrases (whole words, ignoring case). Anything else from an
+  # Enterprise customer goes to customer_requests.csv for the customer engagement manager.
+  expansion_help_topics: [Inquire about enterprise pricing]
+  expansion_keywords: [more seats, additional seats, add seats, more users, more licenses, another team, expand]
   # A stated need of "Other" routes by its free text: a sales-facing word (and no support word) routes to the
   # AE with no alert; a support word (and no sales word) goes to Support; neither or both: RevOps review.
   # Matched ignoring case, as whole words or phrases.

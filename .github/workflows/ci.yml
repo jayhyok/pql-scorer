@@ -87,7 +87,10 @@ jobs:
           grep -q '^R2,.*,AE-2,' runs/v2-inbound/routed.csv
           grep -q '^R5,.*,,A-0002,AE-2,' runs/v2-inbound/routed.csv  # no contact: a domain match
           test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 3  # header + R3, R4
-          test "$(wc -l < runs/v2-inbound/mock_messages.csv)" -eq 5  # one mock message per routed request
+          # One mock message per routed request. Since 2026-12-30 each message is several labeled lines inside one
+          # CSV cell, so count records, not text lines.
+          test "$(uv run --locked python -c 'import csv, sys; print(len(list(csv.DictReader(open(sys.argv[1])))))' \
+            runs/v2-inbound/mock_messages.csv)" -eq 4
           test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 2  # header + Elm's one stated_need alert
           grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
 

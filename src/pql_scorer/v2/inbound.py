@@ -67,7 +67,7 @@ Sales owner the requests routed to, with the account's segment in its own column
 lists every need the segment alerts on from every routed request on the account,
 each once, in config order, with its latest received date and the requests that stated it on that date;
 ``received_date`` is the latest of those dates and ``request_ids`` names every contributing request. The
-data has no plan field, so the prototype treats every account as being on the Growth plan. This alert is
+rules ignore plans: the --demo data's plans (2026-12-30) are shown on requests only. This alert is
 separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchanged.
 
 **Demo feedback (2026-12-30; every rule a placeholder in config.yaml, not verified Wispr policy).**
@@ -108,6 +108,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
+from pql_scorer.v2 import context as ctx
 from pql_scorer.v2 import evaluate as ev
 from pql_scorer.v2.settings import V2Settings, segment_for
 
@@ -123,6 +124,23 @@ FORM_COLUMNS = [  # 2026-12-30: the Talk to Sales form's fields, as synthetic da
     "stated_need",
     "other_text",
 ]
+# 2026-12-30 (later): the live Talk to Sales form's fields, as synthetic data. job_title and department moved to the
+# synthetic lookup (enrichment.csv); stated_need and other_text are proposed fields, not on the live form.
+LIVE_FORM_COLUMNS = [
+    "request_id",
+    "received_date",
+    "email",
+    "company_name",
+    "requester_name",
+    "company_size",
+    "number_of_users",
+    "role",
+    "help_topic",
+    "anything_else",
+    "stated_need",
+    "other_text",
+]
+REQUEST_HEADERS = (REQUEST_COLUMNS, FORM_COLUMNS, LIVE_FORM_COLUMNS)  # every one still loads
 ROUTED_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "contact_id", "account_id", "owner_id", "reason"]
 REVIEW_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "reason_code", "detail", "candidate_accounts"]
 ALERT_COLUMNS = [
@@ -150,9 +168,39 @@ MESSAGE_COLUMNS = [
     "why_this_ae",
     "stated_need",
     "alert",
+    "label",
     "channels",
     "sent",
     "message",
+]
+# 2026-12-30: requests from accounts that already have an owner for this conversation. No AE routing, round robin,
+# stated-need alert or mock message: the open opportunity's AE, or the customer engagement manager, has them.
+EXISTING_COLUMNS = [
+    "request_id",
+    "lines",
+    "email",
+    "requester_name",
+    "contact_id",
+    "account_id",
+    "account_name",
+    "owner_id",
+    "stated_need",
+    "expected_close_date",
+    "detail",
+]
+CUSTOMER_COLUMNS = [
+    "request_id",
+    "lines",
+    "email",
+    "requester_name",
+    "contact_id",
+    "account_id",
+    "account_name",
+    "cs_owner_id",
+    "owner_id",
+    "stated_need",
+    "won_date",
+    "detail",
 ]
 OUTPUT_FILES = {
     "routed.csv": ROUTED_COLUMNS,
@@ -161,7 +209,11 @@ OUTPUT_FILES = {
     "summary.csv": SUMMARY_COLUMNS,
     "support.csv": SUPPORT_COLUMNS,
     "mock_messages.csv": MESSAGE_COLUMNS,
+    "existing_conversations.csv": EXISTING_COLUMNS,
+    "customer_requests.csv": CUSTOMER_COLUMNS,
+    "request_context.csv": ctx.CONTEXT_COLUMNS,
 }
+EXPANSION = "Expansion"  # the mock message label for an Enterprise customer's expansion request
 CHANNELS = "email; Slack"  # mock only: nothing is ever sent
 STATED_NEED_ALERT = "stated_need"
 
@@ -183,6 +235,14 @@ class Request:
     job_title: str = ""
     department: str = ""
     other_text: str = ""  # the free text behind "Other"
+    company_size: str = ""  # the live form's fields (2026-12-30, later); blank in older files
+    number_of_users: str = ""
+    role: str = ""
+    help_topic: str = ""
+    anything_else: str = ""
+
+    def need_text(self, s: V2Settings) -> str:
+        return need_display(self, s)
 
     @property
     def payload(self) -> tuple[str, ...]:
@@ -196,6 +256,11 @@ class Request:
             self.job_title,
             self.department,
             self.other_text,
+            self.company_size,
+            self.number_of_users,
+            self.role,
+            self.help_topic,
+            self.anything_else,
         )
 
 
@@ -208,6 +273,9 @@ class InboundResult:
     summary: list[dict]
     support: list[dict] = field(default_factory=list)
     messages: list[dict] = field(default_factory=list)
+    existing: list[dict] = field(default_factory=list)  # existing_conversations.csv
+    customer: list[dict] = field(default_factory=list)  # customer_requests.csv
+    context: list[dict] = field(default_factory=list)  # request_context.csv
 
 
 # --- reading requests -----------------------------------------------------------------------------
@@ -221,10 +289,10 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             header = next(reader, None)
-            if header not in (REQUEST_COLUMNS, FORM_COLUMNS):
+            if header not in REQUEST_HEADERS:
                 raise RequestDataError(
-                    f"{path}:1: expected columns {', '.join(REQUEST_COLUMNS)} (or the form's "
-                    f"{', '.join(FORM_COLUMNS)}); got {header}."
+                    f"{path}:1: expected columns {', '.join(LIVE_FORM_COLUMNS)} (or the older "
+                    f"{', '.join(FORM_COLUMNS)}, or {', '.join(REQUEST_COLUMNS)}); got {header}."
                 )
             rows = []
             for line, row in enumerate(reader, start=2):
@@ -254,6 +322,11 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
             f.get("job_title", ""),
             f.get("department", ""),
             f.get("other_text", ""),
+            f.get("company_size", ""),
+            f.get("number_of_users", ""),
+            f.get("role", ""),
+            f.get("help_topic", ""),
+            f.get("anything_else", ""),
         )
         if not request.request_id:
             blank.append(request)  # can't be matched with anything: each goes to review on its own
@@ -269,6 +342,19 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
         else:
             by_id[request.request_id] = replace(first, lines=first.lines + (line,))
     return [by_id[k] for k in sorted(by_id)] + blank, len(rows)
+
+
+def check_form_options(requests: list[Request], path: Path | str, s: V2Settings) -> None:
+    """Every non-blank form answer must be one of the live form's options in ``v2.form_options``; a blank is
+    allowed (older files have none). Raises RequestDataError naming the line, the field and the value."""
+    for req in requests:
+        for name, options in s.form_options.items():
+            value = getattr(req, name).strip()
+            if value and value not in options:
+                raise RequestDataError(
+                    f"{path}:{req.lines[0]}: {name} {value!r} is not an option on the form "
+                    f"(v2.form_options.{name}: {', '.join(options)}); nothing written."
+                )
 
 
 # A conservative prototype subset of addresses, NOT full RFC 5322 validation. Applied after trimming and
@@ -315,7 +401,10 @@ def sales_owner_on(assignments: list[dict], account_id: str, as_of: date) -> tup
     return current[0], "ok", f"Sales owner {current[0]} on {as_of}"
 
 
-def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: V2Settings) -> InboundResult:
+def route_requests(
+    requests: list[Request], rows_read: int, data: ev.V2Data, s: V2Settings, lookup: dict | None = None
+) -> InboundResult:
+    """``lookup``: the synthetic enrichment rows by request_id, or None when no file was given (display only)."""
     as_of = s.as_of
     by_email: dict[str, list[str]] = {}
     for cid, contact in data.contacts.items():
@@ -323,7 +412,7 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
         if email:
             by_email.setdefault(email, []).append(cid)
 
-    routed, review, support, messages = [], [], [], []
+    routed, review, support, messages, existing, customer, context = [], [], [], [], [], [], []
     needs_by_account: dict[str, dict] = {}
     routed_by_account: dict[str, dict] = {}  # for the owner_segment_mismatch rows, one per account
     metrics = {m["account_id"]: m for m in ev.evaluate_v2(data, s).metrics}  # account context for messages
@@ -335,6 +424,23 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
             "duplicate_count": str(len(req.lines)),
         }
         outcome = _outcome(req, as_of, data, s, by_email, turns)
+        row = ctx.build(
+            req, normalize_email(req.email), _outcome_text(outcome), outcome.get("matched", ""), data, s, lookup
+        )
+        context.append(row)
+        if outcome["kind"] in ("existing_conversation", "customer_request"):
+            target = existing if outcome["kind"] == "existing_conversation" else customer
+            columns = EXISTING_COLUMNS if target is existing else CUSTOMER_COLUMNS
+            values = {
+                **outcome,
+                "request_id": req.request_id,
+                "lines": base["lines"],
+                "requester_name": req.requester_name.strip(),
+                "account_name": data.accounts[outcome["account_id"]]["account_name"],
+                "stated_need": need_display(req, s),
+            }
+            target.append({k: values[k] for k in columns})
+            continue
         if outcome["kind"] == "support":
             support.append(
                 {
@@ -349,7 +455,7 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
             )
             continue
         if outcome["kind"] == "route":
-            messages.append(_message(req, outcome, data, metrics, s))
+            messages.append(_message(req, outcome, data, metrics, s, row))
             routed.append(
                 {**base, **{k: outcome[k] for k in ("email", "contact_id", "account_id", "owner_id", "reason")}}
             )
@@ -429,10 +535,63 @@ def route_requests(requests: list[Request], rows_read: int, data: ev.V2Data, s: 
         {"metric": "review", "value": str(len(review))},
         {"metric": "alerts", "value": str(len(alerts))},
         {"metric": "support", "value": str(len(support))},
+        {"metric": "existing_conversations", "value": str(len(existing))},
+        {"metric": "customer_requests", "value": str(len(customer))},
     ] + [{"metric": f"review:{code}", "value": str(n)} for code, n in sorted(counts.items())]
     support.sort(key=lambda r: r["request_id"])
     messages.sort(key=lambda r: r["request_id"])
-    return InboundResult(as_of, routed, review, alerts, summary, support, messages)
+    existing.sort(key=lambda r: r["request_id"])
+    customer.sort(key=lambda r: r["request_id"])
+    context.sort(key=lambda r: r["request_id"])
+    return InboundResult(as_of, routed, review, alerts, summary, support, messages, existing, customer, context)
+
+
+def _outcome_text(outcome: dict) -> str:
+    """What happened to a request, in a few words, for request_context.csv and the demo tables."""
+    kind = outcome["kind"]
+    if kind == "route":
+        how = " by round robin" if outcome["round_robin"] else ""
+        how += " (domain match)" if not outcome["contact_id"] else ""
+        label = f"{outcome['label']}: " if outcome["label"] else ""
+        return f"{label}routed to {outcome['owner_id']}{how}"
+    if kind == "support":
+        return "Support"
+    if kind == "existing_conversation":
+        return f"existing conversation: {outcome['owner_id'] or 'no current AE'}"
+    if kind == "customer_request":
+        return f"customer engagement: {outcome['cs_owner_id'] or 'no customer engagement manager'}"
+    return f"RevOps review: {outcome['reason_code']}"
+
+
+def is_expansion(req: Request, s: V2Settings) -> str:
+    """For an Enterprise customer only: what makes the request an expansion request, or "" when nothing does.
+    The help topic is one of ``v2.expansion_help_topics``, or the stated need, Other text or "anything else" has
+    a ``v2.expansion_keywords`` word or phrase (whole words, ignoring case). Expansion plus another need is
+    still expansion; a billing question alone is not (billing is not on the list)."""
+    if req.help_topic.strip() in s.expansion_help_topics:
+        return f"help topic {req.help_topic.strip()!r}"
+    for name in ("stated_need", "other_text", "anything_else"):
+        text = " ".join(getattr(req, name).split()).casefold()
+        for word in s.expansion_keywords:
+            if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text):
+                return f"{name.replace('_', ' ')} says {word!r}"
+    return ""
+
+
+def cs_owner_on(assignments: list[dict], account_id: str, as_of: date) -> str:
+    """The account's current cs owner (the customer engagement manager), "" for none, or several joined by ";"."""
+    return ";".join(
+        sorted(
+            {
+                a["owner_id"]
+                for a in assignments
+                if a["account_id"] == account_id
+                and a["role"] == "cs"
+                and a["start"] <= as_of
+                and (a["end"] is None or a["end"] >= as_of)
+            }
+        )
+    )
 
 
 def classify_other(text: str, s: V2Settings) -> str:
@@ -464,14 +623,15 @@ def _thousands(value: str) -> str:
     return f"{int(value):,}" if str(value).isdigit() else str(value)
 
 
-def _message(req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, dict], s: V2Settings) -> dict:
-    """One mock message (email and Slack) for a routed request. Never sent: a local file only."""
+def _message(
+    req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, dict], s: V2Settings, context: dict
+) -> dict:
+    """One mock message (email and Slack) for a routed request, as labeled lines. Never sent: a local file only."""
     aid, owner = outcome["account_id"], outcome["owner_id"]
     account = data.accounts[aid]
-    contact = data.contacts.get(outcome["contact_id"], {}) if outcome["contact_id"] else {}
     name = req.requester_name.strip() or "name not given"
-    title = req.job_title.strip() or contact.get("title", "") or "title not given"
-    dept = req.department.strip() or contact.get("team", "") or "department not given"
+    title = context["job_title"] or "title not given"
+    dept = context["department"] or "department not given"
     signed_up = sum(1 for c in data.contacts.values() if c["account_id"] == aid)
     m = metrics.get(aid, {})
     employees = account["employee_count"].strip()
@@ -480,13 +640,38 @@ def _message(req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, di
     alert = "yes" if outcome["listed"] else "no"
     need = need_display(req, s)
     active = _thousands(m.get("active_contacts_window", "?"))
-    text = (
-        f"[Mock, not sent: {CHANNELS} to {owner}] Talk to Sales request {req.request_id} from "
-        f"{account['account_name']} ({aid}, {_segment_name(outcome['segment'])}). Why you: {outcome['why']}. "
-        f"Stated need: {need}{' (stated-need alert)' if alert == 'yes' else ''}. "
-        f"From: {name}, {title}, {dept}, {outcome['email']} ({who}). "
-        f"Account: {size}, {signed_up:,} users signed up, {active} active in the last {s.active_window_days} days."
-    )
+    lookup = context["lookup"]
+
+    def answer(value: str) -> str:
+        return value or "not answered"
+
+    found = lookup in ("found", "from the request")
+    linkedin = f"; LinkedIn {context['linkedin_url']}" if context["linkedin_url"] else ""
+    if lookup == "found":
+        company = (
+            f"{account['account_name']}; {context['industry'] or 'industry not found'}; "
+            f"{context['country'] or 'country not found'}; website {context['company_website'] or 'not found'}"
+        )
+    else:
+        company = f"{account['account_name']}; lookup {lookup}"
+    size_check = context["company_size_check"]
+    form_size = answer(context["company_size"]) + (f" ({size_check})" if context["company_size"] else "")
+    label = f"{outcome['label']}: " if outcome["label"] else ""
+    lines = [
+        f"[Mock, not sent: {CHANNELS} to {owner}] {label}Talk to Sales request {req.request_id} from "
+        f"{account['account_name']} ({aid}, {_segment_name(outcome['segment'])})",
+        f"Why you: {outcome['why']}",
+        f"Need: {need}{' (stated-need alert)' if alert == 'yes' else ''}",
+        f"Requester: {name}, {title if found else 'title ' + lookup}, {dept if found else 'department ' + lookup}, "
+        f"{outcome['email']} ({who}){linkedin}",
+        f"Form answers: role {answer(context['role'])}; company size {form_size}; number of users "
+        f"{answer(context['number_of_users'])}; help topic {answer(context['help_topic'])}; anything else "
+        f"{answer(context['anything_else'])}",
+        f"Company: {company}",
+        f"Usage: {size}, {signed_up:,} users signed up, {active} active in the last {s.active_window_days} days",
+        f"Plans on this domain: {context['plans_on_domain']}",
+        f"Last closed lost: {context['last_closed_lost']}",
+    ]
     return {
         "request_id": req.request_id,
         "owner_id": owner,
@@ -500,9 +685,10 @@ def _message(req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, di
         "why_this_ae": outcome["why"],
         "stated_need": need,
         "alert": alert,
+        "label": outcome["label"],
         "channels": CHANNELS,
         "sent": "no",
-        "message": text,
+        "message": "\n".join(lines),
     }
 
 
@@ -612,6 +798,7 @@ def _outcome(
             "kind": "support",
             "email": email,
             "account_id": linked[0] if len(contacts) == 1 and linked else "",
+            "matched": linked[0] if len(contacts) == 1 and linked else "",
             "detail": f"stated need {need_display(req, s)} is a support matter: for Support, not Sales",
         }
 
@@ -689,17 +876,59 @@ def _route_to(
     other_kind: str,
     turns: dict[str, int],
 ) -> dict:
-    """Route a matched request (a known contact, or a domain match) to the account's Sales owner, or to a
-    round-robin AE when the account has none; review when the owner or the need is unclear."""
+    """A request matched to one account (a known contact, or a domain match). First the account's status from
+    the mock opportunities (2026-12-30): an Open opportunity is an existing conversation, and an Enterprise
+    customer's request is for its customer engagement manager unless it is an expansion request. Otherwise
+    route to the account's Sales owner, or a round-robin AE when it has none; review when the owner or the
+    need is unclear."""
+    result = _route_or_review(req, received, email, cid, aid, match, data, s, listed, unclear, other_kind, turns)
+    result["matched"] = aid
+    return result
+
+
+def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unclear, other_kind, turns) -> dict:
     who = f"known contact {cid} on {aid}" if cid else f"domain match on {aid}"
     owner, status, detail = sales_owner_on(data.assignments, aid, s.as_of)
+    account_status, opportunity = ev.account_status(data, aid)
+    current_ae = owner if status == "ok" else ""
+    if account_status == ev.OPEN_OPPORTUNITY:
+        close = opportunity["close"]
+        when = "overdue" if close < s.as_of else "expected"
+        return {
+            "kind": "existing_conversation",
+            "email": email,
+            "contact_id": cid,
+            "account_id": aid,
+            "owner_id": current_ae,
+            "expected_close_date": close.isoformat(),
+            "detail": f"{match}; open opportunity, {when} close {close}: an existing sales conversation; {detail}; "
+            "no AE routing, round robin, stated-need alert or message",
+        }
+    expansion = ""
+    if account_status == ev.ENTERPRISE_CUSTOMER:
+        expansion = is_expansion(req, s)
+        won = opportunity["close"].isoformat()
+        if not expansion:
+            cs = cs_owner_on(data.assignments, aid, s.as_of)
+            return {
+                "kind": "customer_request",
+                "email": email,
+                "contact_id": cid,
+                "account_id": aid,
+                "cs_owner_id": cs,
+                "owner_id": current_ae,
+                "won_date": won,
+                "detail": f"{match}; Enterprise customer (Closed Won {won}), not an expansion request: for its "
+                f"customer engagement manager ({cs or 'none assigned'}); {detail}; no AE routing, round robin, "
+                "stated-need alert or message",
+            }
     size, rules = segment_for(data.accounts[aid]["employee_count"], s)  # the same lookup as the evaluator
     pool = []
     if status in ("sales_owner_missing", "sales_owner_gap") and s.round_robin_unowned and size.band:
         pool = [o for o, seg in data.owner_segments.items() if seg == size.band and data.owners.get(o) == "sales"]
     if status != "ok" and not pool:
         return _review(email, status, f"{who}; {detail}", [aid])
-    if unclear and not listed and other_kind != "sales":  # a need was stated, but none is clear: a person decides
+    if not expansion and unclear and not listed and other_kind != "sales":  # a need was stated, none clear
         return _review(
             email,
             "need_unclear",
@@ -722,14 +951,22 @@ def _route_to(
             f"{aid} has no Sales owner, so you were picked by round robin among {size.band} AEs "
             "(mock; a person confirms)"
         )
-    alerting = [n for n in listed if n in rules.stated_need_alerts]
-    quiet = [n for n in listed if n not in rules.stated_need_alerts]  # listed, but not for this segment
     reason = f"{match}; {owner_note}"
+    if expansion:  # an Enterprise customer asking for more: the AE, with no stated-need alert
+        reason += (
+            f"; Enterprise customer (Closed Won {opportunity['close']}): expansion request ({expansion}), "
+            "routed with no stated-need alert"
+        )
+        why = f"expansion request from an Enterprise customer; {why}"
+        alerting, quiet, unclear = [], [], []
+    else:
+        alerting = [n for n in listed if n in rules.stated_need_alerts]
+        quiet = [n for n in listed if n not in rules.stated_need_alerts]  # listed, but not for this segment
     if quiet:
         verb = "is not an alert need" if len(quiet) == 1 else "are not alert needs"
         word = "need" if len(quiet) == 1 else "needs"
         reason += f"; stated {word} {', '.join(quiet)} {verb} for {_segment_name(size.band or '')}"
-    if other_kind == "sales":
+    if other_kind == "sales" and not expansion:
         reason += f"; stated need {need_display(req, s)} is sales-facing: routed with no alert (Other never alerts)"
     return {
         "kind": "route",
@@ -745,6 +982,8 @@ def _route_to(
         "owner_id": owner,
         "reason": reason,
         "why": why,
+        "label": EXPANSION if expansion else "",
+        "round_robin": status != "ok",
     }
 
 
@@ -765,6 +1004,9 @@ def write_inbound_outputs(result: InboundResult, out_dir: Path | str, input_dirs
         "summary.csv": (SUMMARY_COLUMNS, result.summary),
         "support.csv": (SUPPORT_COLUMNS, result.support),
         "mock_messages.csv": (MESSAGE_COLUMNS, result.messages),
+        "existing_conversations.csv": (EXISTING_COLUMNS, result.existing),
+        "customer_requests.csv": (CUSTOMER_COLUMNS, result.customer),
+        "request_context.csv": (ctx.CONTEXT_COLUMNS, result.context),
     }
     return ev.write_new_folder(Path(out_dir), input_dirs, tables, lambda p: _open_new(p))
 
@@ -774,12 +1016,23 @@ def _open_new(path: Path):
 
 
 def run(
-    data_dir: Path, requests_path: Path, settings: V2Settings, as_of: date, out_dir: Path
+    data_dir: Path,
+    requests_path: Path,
+    settings: V2Settings,
+    as_of: date,
+    out_dir: Path,
+    enrichment_path: Path | None = None,
 ) -> tuple[InboundResult, Path]:
-    """Load everything and check it before writing anything, then write the outputs."""
+    """Load everything and check it before writing anything, then write the outputs. ``enrichment_path``: the
+    synthetic lookup (display only); without it every request shows "not looked up"."""
     s = replace(settings, as_of=as_of)
     requests, rows_read = load_requests(requests_path)
+    check_form_options(requests, requests_path, s)
+    lookup = None
+    if enrichment_path is not None:
+        lookup = ctx.load_enrichment(enrichment_path, {r.request_id for r in requests})
     data = ev.load_v2_data(data_dir, s)
-    result = route_requests(requests, rows_read, data, s)
-    path = write_inbound_outputs(result, out_dir, [Path(data_dir), Path(requests_path).parent])
+    result = route_requests(requests, rows_read, data, s, lookup)
+    dirs = [Path(data_dir), Path(requests_path).parent] + ([Path(enrichment_path).parent] if enrichment_path else [])
+    path = write_inbound_outputs(result, out_dir, dirs)
     return result, path

@@ -1,21 +1,21 @@
-request_id,received_date,email,company_name,requester_name,job_title,department,stated_need,other_text
-D01,2026-12-14,user0028@elm.example,Elm Partners,Maria Lopez,IT Director,IT,SCIM; Audit logs,
-D02,2026-12-14,user0001@acme.example,Acme,Chris Young,Head of IT,IT,MDM,
-D03,2026-12-13,dana.kim@dunlin.example,Dunlin Holdings,Dana Kim,Systems Administrator,IT,Enforced data policy,
-D04,2026-12-14,new.person@birch.example,Birch,Jamie Fox,Operations Lead,Operations,SCIM,
-D05,2026-12-12,omar.haddad@hazel.example,Hazel Systems,Omar Haddad,Finance Manager,Finance,PO or invoice terms,
-D06,2026-12-14,priya.shah@kestrel.example,Kestrel Health,Priya Shah,IT Security Lead,IT,App blocking,
-D07,2026-12-11,li.wei@oak.example,Oak Global,Li Wei,CISO,Security,Named-member usage,
-D08,2026-12-14,sam.rivera@violet.example,Violet Dental,Sam Rivera,Office Manager,Operations,SCIM,
-D09,2026-12-13,ana.costa@maple.example,Maple Finance,Ana Costa,Procurement Manager,Procurement,Other,Pricing for 300 more seats on an annual contract
-D10,2026-12-14,ben.okafor@juniper.example,Juniper Labs,Ben Okafor,Controller,Finance,Other,Question about our annual billing if we add a second workspace
-D11,2026-12-10,eva.novak@quince.example,Quince Media,Eva Novak,IT Manager,IT,Audit logs; Other,We also need a quote for the enterprise plan
-D12,2026-12-14,tom.baker@rowan.example,Rowan Bank,Tom Baker,Software Engineer,Engineering,Other,Following up on support ticket 4821 I submitted three weeks ago; dictation stops in our IDE
-D13,2026-12-14,jordan.lee@gmail.com,Lee Consulting,Jordan Lee,Founder,Leadership,SCIM,
-D14,2026-12-13,user0030@northwind.example,Northwind,Riley Grant,Finance Lead,Finance,MDM,
-D15,2026-12-12,new.buyer@northwind.example,Northwind,Casey Morgan,IT Manager,IT,Audit logs,
-D16,2026-12-14,hello@unknownco.example,UnknownCo,Taylor Reed,COO,Operations,Enforced data policy,
-D17,2026-12-14,mia.chen@spruce.example,Spruce Energy,Mia Chen,Communications Manager,Marketing,Other,Can someone walk me through our account?
-D18,2026-12-13,alex.moore@wren.example,Wren Legal,Alex Moore,Office Administrator,Legal,App blocking,
-D19,2026-12-14,jo.park@xylem.example,Xylem Labs,Jo Park,IT Lead,IT,PO or invoice terms,
-D20,2026-12-14,kai.reed@@larch.example,Larch Logistics,Kai Reed,IT Manager,IT,MDM,
+request_id,received_date,email,company_name,requester_name,company_size,number_of_users,role,help_topic,anything_else,stated_need,other_text
+D01,2026-12-14,user0028@elm.example,Elm Partners,Maria Lopez,2500-9999,201-500,IT,Learn about security & privacy,We need SCIM before our next access review,SCIM; Audit logs,
+D02,2026-12-14,user0001@acme.example,Acme,Chris Young,500-2499,51-200,IT,Learn about security & privacy,Laptops are managed with Jamf,MDM,
+D03,2026-12-13,dana.kim@dunlin.example,Dunlin Holdings,Dana Kim,500-2499,500-1000,IT,Learn about security & privacy,Our compliance team wants the data policy turned on before audit season,Enforced data policy,
+D04,2026-12-14,new.person@birch.example,Birch,Jamie Fox,51-99,1-50,Manager,Learn about security & privacy,,SCIM,
+D05,2026-12-12,omar.haddad@hazel.example,Hazel Systems,Omar Haddad,500-2499,201-500,Procurement,Inquire about enterprise pricing,We pay by purchase order only,PO or invoice terms,
+D06,2026-12-14,priya.shah@kestrel.example,Kestrel Health,Priya Shah,500-2499,51-200,Security,Learn about security & privacy,,App blocking,
+D07,2026-12-11,li.wei@oak.example,Oak Global,Li Wei,10000+,1000+,Exec/VP/Director,Discuss enterprise use case + see demo,We want a walkthrough for our security team,Named-member usage,
+D08,2026-12-14,sam.rivera@violet.example,Violet Dental,Sam Rivera,100-499,1-50,Manager,Learn about security & privacy,,SCIM,
+D09,2026-12-13,ana.costa@maple.example,Maple Finance,Ana Costa,2500-9999,500-1000,Procurement,Inquire about enterprise pricing,,Other,Pricing for 300 more seats on an annual contract
+D10,2026-12-14,ben.okafor@juniper.example,Juniper Labs,Ben Okafor,100-499,51-200,Manager,Billing issue,,Other,Question about our annual billing if we add a second workspace
+D11,2026-12-10,eva.novak@quince.example,Quince Media,Eva Novak,500-2499,51-200,IT,Inquire about enterprise pricing,,Audit logs; Other,We also need a quote for the enterprise plan
+D12,2026-12-14,tom.baker@rowan.example,Rowan Bank,Tom Baker,500-2499,1-50,Individual Contributor,Need help with sign up & onboarding,,Other,Following up on support ticket 4821 I submitted three weeks ago; dictation stops in our IDE
+D13,2026-12-14,jordan.lee@gmail.com,Lee Consulting,Jordan Lee,1-50,1-50,Exec/VP/Director,Learn about security & privacy,,SCIM,
+D14,2026-12-13,user0030@northwind.example,Northwind,Riley Grant,500-2499,51-200,Manager,Learn about security & privacy,,MDM,
+D15,2026-12-12,new.buyer@northwind.example,Northwind,Casey Morgan,500-2499,51-200,IT,Learn about security & privacy,,Audit logs,
+D16,2026-12-14,hello@unknownco.example,UnknownCo,Taylor Reed,51-99,1-50,Exec/VP/Director,Learn about security & privacy,,Enforced data policy,
+D17,2026-12-14,mia.chen@spruce.example,Spruce Energy,Mia Chen,500-2499,1-50,Individual Contributor,Need help with sign up & onboarding,,Other,Can someone walk me through our account?
+D18,2026-12-13,alex.moore@wren.example,Wren Legal,Alex Moore,51-99,1-50,Manager,Learn about security & privacy,,App blocking,
+D19,2026-12-14,jo.park@xylem.example,Xylem Labs,Jo Park,500-2499,51-200,IT,Inquire about enterprise pricing,,PO or invoice terms,
+D20,2026-12-14,kai.reed@@larch.example,Larch Logistics,Kai Reed,500-2499,201-500,IT,Learn about security & privacy,,MDM,

@@ -22,7 +22,7 @@ segment; it gets ``invalid_count_rules`` (an adoption cap, a growth signal and i
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -122,6 +122,12 @@ class V2Settings:
     round_robin_unowned: bool = False  # an account with no current Sales owner gets a mock round-robin AE
     other_sales_keywords: tuple[str, ...] = ()  # "Other" text with one of these (and no support word) routes
     other_support_keywords: tuple[str, ...] = ()  # ... with one of these (and no sales word) goes to Support
+    # Form, plans, opportunities and expansion (2026-12-30, placeholders; see config.yaml).
+    form_options: dict = field(default_factory=dict)  # field name -> tuple of the allowed options
+    plan_names: tuple[str, ...] = ()
+    loss_reasons: tuple[str, ...] = ()
+    expansion_help_topics: tuple[str, ...] = ()
+    expansion_keywords: tuple[str, ...] = ()  # lower-cased
 
     @property
     def employee_bands(self) -> tuple[EmployeeBand, ...]:
@@ -183,6 +189,14 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
     route_domain = _bool(block, "route_unique_domain", errors)
     round_robin = _bool(block, "round_robin_unowned", errors)
     sales_words, support_words = _other_keywords(block.get("other_need_keywords"), errors)
+    form_options = _form_options(block.get("form_options"), errors)
+    plan_names = _text_list(block, "plan_names", errors)
+    loss_reasons = _text_list(block, "loss_reasons", errors)
+    expansion_topics = _text_list(block, "expansion_help_topics", errors)
+    unknown_topics = [t for t in expansion_topics if t not in form_options.get("help_topic", ())]
+    if unknown_topics:
+        errors.append(f"v2.expansion_help_topics: {unknown_topics!r} are not form_options.help_topic options.")
+    expansion_words = tuple(" ".join(w.split()).casefold() for w in _text_list(block, "expansion_keywords", errors))
 
     personal = raw.get("personal_domains")
     if not isinstance(personal, list) or not all(isinstance(d, str) for d in personal):
@@ -208,7 +222,37 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         round_robin_unowned=round_robin,
         other_sales_keywords=sales_words,
         other_support_keywords=support_words,
+        form_options=form_options,
+        plan_names=plan_names,
+        loss_reasons=loss_reasons,
+        expansion_help_topics=expansion_topics,
+        expansion_keywords=expansion_words,
     )
+
+
+FORM_FIELDS = ("company_size", "number_of_users", "role", "help_topic")
+
+
+def _text_list(block: dict, key: str, errors: list[str], where: str = "") -> tuple[str, ...]:
+    """A non-empty list of unique, non-blank strings with no edge spaces."""
+    value = block.get(key)
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(v, str) and v.strip() and v == v.strip() for v in value)
+        or len(set(value)) != len(value)
+    ):
+        errors.append(f"{where or 'v2.' + key}: expected a non-empty list of unique, non-blank names, got {value!r}.")
+        return ()
+    return tuple(value)
+
+
+def _form_options(raw: object, errors: list[str]) -> dict:
+    """The live form's options, per field, as the user gave them (the live form as of 2026-12-29)."""
+    if not isinstance(raw, dict) or set(raw) != set(FORM_FIELDS):
+        errors.append(f"v2.form_options: expected exactly {', '.join(FORM_FIELDS)}, got {raw!r}.")
+        return {}
+    return {key: _text_list(raw, key, errors, f"v2.form_options.{key}") for key in FORM_FIELDS}
 
 
 def _bool(block: dict, key: str, errors: list[str]) -> bool:

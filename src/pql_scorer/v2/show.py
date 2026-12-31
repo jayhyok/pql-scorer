@@ -11,6 +11,9 @@
     python -m pql_scorer.v2.show growth --growth <growth-list-v2 out> --data <v2 data>
     python -m pql_scorer.v2.show messages --inbound <route-inbound-v2 out> --ids D01,D04  full mock messages
     python -m pql_scorer.v2.show reasons FILE                       left_off.csv as a count per reason
+    python -m pql_scorer.v2.show context --inbound <out> --part form|lookup   request_context.csv, two views
+    python -m pql_scorer.v2.show owned --inbound <out>              existing conversations and customer requests
+    python -m pql_scorer.v2.show held --evaluate <evaluate-v2 out>  adoption alerts held, and why
 
 ``--max-width N`` (before the subcommand) keeps every printed line within N characters: the widest columns
 wrap more narrowly until the table fits (the demo's short mode, 2026-12-30).
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 import textwrap
 from collections import Counter
@@ -41,20 +45,27 @@ def _rows(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def _wrap(value: object, width: int) -> list[str]:
+    """A cell's lines: each line of the value (a mock message has several) wrapped to the width."""
+    return [line for part in str(value).split("\n") for line in (textwrap.wrap(part, width) or [""])]
+
+
 def print_table(header: list[str], rows: list[list[str]], width: int = WIDTH) -> None:
     if not rows:
         print("  (none)")
         return
-    cells = [[textwrap.wrap(str(v), width) or [""] for v in row] for row in rows]
+    cells = [[_wrap(v, width) for v in row] for row in rows]
     widths = [max([len(h)] + [len(line) for row in cells for line in row[i]]) for i, h in enumerate(header)]
     if MAX_WIDTH is not None:  # narrow the widest column, one character at a time, until the table fits
-        floor = [max(len(h), 6) for h in header]
-        while 2 + sum(widths) + 2 * (len(widths) - 1) > MAX_WIDTH:
-            i = max(range(len(widths)), key=lambda k: (widths[k] - floor[k], widths[k]))
-            if widths[i] <= floor[i]:
-                break
-            widths[i] -= 1
-        cells = [[textwrap.wrap(str(v), widths[i]) or [""] for i, v in enumerate(row)] for row in rows]
+        # First no column narrower than its longest word (an email stays whole); only if that can't fit, words break.
+        words = [max([len(h), 6] + [len(w) for row in rows for w in str(row[i]).split()]) for i, h in enumerate(header)]
+        for floor in (words, [max(len(h), 6) for h in header]):
+            while 2 + sum(widths) + 2 * (len(widths) - 1) > MAX_WIDTH:
+                i = max(range(len(widths)), key=lambda k: (widths[k] - floor[k], widths[k]))
+                if widths[i] <= floor[i]:
+                    break
+                widths[i] -= 1
+        cells = [[_wrap(v, widths[i]) for i, v in enumerate(row)] for row in rows]
     print("  " + "  ".join(h.ljust(w) for h, w in zip(header, widths, strict=True)).rstrip())
     print("  " + "  ".join("-" * w for w in widths))
     for row in cells:
@@ -167,8 +178,78 @@ def messages(args: argparse.Namespace) -> int:
             print(f"  {rid}: no mock message (not routed)")
             continue
         print(f"  {rid} to {m['owner_id']}:")
-        for line in textwrap.wrap(m["message"], width):
-            print(f"    {line}")
+        for line in m["message"].split("\n"):
+            for k, piece in enumerate(textwrap.wrap(line, width - 2) or [""]):
+                print(f"    {'  ' if k else ''}{piece}")
+    return 0
+
+
+def context(args: argparse.Namespace) -> int:
+    """request_context.csv as two tables: what was submitted on the form, and what was looked up (synthetic).
+    Links are left out here; they are in the mock messages and the CSV. The form table names the stated needs
+    only: the text behind Other is in the routed, Support and review tables."""
+    rows = _rows(args.inbound / "request_context.csv")
+    if args.part == "form":
+        out = []
+        for r in rows:
+            size = r["company_size"] or "not answered"
+            if r["company_size_check"].startswith("differs"):  # both shown: the form's answer and our count
+                size += f" ({r['company_size_check']})"
+            out.append(
+                [
+                    r["request_id"],
+                    r["requester_name"],
+                    r["email"],
+                    r["role"],
+                    size,
+                    r["number_of_users"],
+                    r["help_topic"],
+                    re.sub(r"\bOther \(.*\)$", "Other", r["stated_need"]),
+                ]
+            )
+        header = ["Req", "Requester", "Email", "Role", "Company size", "Users", "Help topic", "Stated need"]
+        print_table(header, out)
+    else:
+        out = []
+        for r in rows:
+            found = r["lookup"] in ("found", "from the request")
+            title = ", ".join(v for v in (r["job_title"], r["department"]) if v) if found else r["lookup"]
+            industry = r["industry"] or ("" if found else r["lookup"])
+            country = r["country"] or ("" if found else r["lookup"])
+            out.append([r["request_id"], title, industry, country, r["plans_on_domain"], r["last_closed_lost"]])
+        header = ["Req", "Title, department", "Industry", "Country", "Plans on this domain", "Last closed lost"]
+        print_table(header, out)
+    return 0
+
+
+def owned(args: argparse.Namespace) -> int:
+    """Requests from accounts that already have an owner for them: an open opportunity's AE, or an Enterprise
+    customer's customer engagement manager. None of them is routed, alerted or messaged."""
+    rows = []
+    for r in _rows(args.inbound / "existing_conversations.csv"):
+        why = f"open opportunity, expected close {r['expected_close_date']}"
+        rows.append([r["request_id"], r["account_name"], f"{r['owner_id'] or 'no current AE'} (AE)", why])
+    for r in _rows(args.inbound / "customer_requests.csv"):
+        cem = r["cs_owner_id"] or "no one assigned"
+        why = f"Enterprise customer (won {r['won_date']}); not an expansion request"
+        rows.append([r["request_id"], r["account_name"], f"{cem} (customer engagement manager)", why])
+    print_table(["Request", "Account", "Who has it", "Why"], sorted(rows))
+    return 0
+
+
+def held(args: argparse.Namespace) -> int:
+    """Adoption alerts held in review (not sent), with the reason in brackets in the review detail."""
+    metrics = {m["account_id"]: m for m in _rows(args.evaluate / "account_metrics.csv")}
+    rows = []
+    for r in _rows(args.evaluate / "review_queue.csv"):
+        if r["reason_code"] != "adoption_alert_held":
+            continue
+        m = metrics.get(r["subject"], {})
+        why = r["detail"].partition("(")[2].partition(")")[0]
+        rows.append(
+            [m.get("size_tier", "") or "none", m.get("account_name", r["subject"]), m.get("sales_owner", ""), why]
+        )
+    print_table(["Segment", "Account", "AE", "Held because"], rows)
     return 0
 
 
@@ -298,6 +379,11 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--evaluate", type=Path, required=True)
     a.add_argument("--config", type=Path, required=True)
     sub.add_parser("sizes").add_argument("--config", type=Path, required=True)
+    c = sub.add_parser("context")
+    c.add_argument("--inbound", type=Path, required=True)
+    c.add_argument("--part", choices=("form", "lookup"), required=True)
+    sub.add_parser("owned").add_argument("--inbound", type=Path, required=True)
+    sub.add_parser("held").add_argument("--evaluate", type=Path, required=True)
     g = sub.add_parser("growth")
     g.add_argument("--growth", type=Path, required=True)
     g.add_argument("--data", type=Path, required=True)
@@ -315,6 +401,9 @@ def main(argv: list[str] | None = None) -> int:
         "growth": growth,
         "messages": messages,
         "reasons": reasons,
+        "context": context,
+        "owned": owned,
+        "held": held,
     }
     return commands[args.command](args)
 

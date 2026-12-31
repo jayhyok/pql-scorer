@@ -1186,7 +1186,7 @@ def test_every_routed_request_gets_one_mock_message_and_nothing_is_sent(tmp_path
         "Mock, not sent",
         "AE-1",
         "you are A-0001's current Sales owner",
-        "Stated need: MDM",
+        "Need: MDM",  # the labeled lines (2026-12-30, later): Why you, Need, Requester, ...
         "Alice Wong",
         "Head of IT",
         "IT",

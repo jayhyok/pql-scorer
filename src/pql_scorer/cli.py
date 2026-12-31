@@ -15,6 +15,7 @@ from pql_scorer.config import ConfigError, load_config
 from pql_scorer.diff import compare, format_diff
 from pql_scorer.load import DataError, load
 from pql_scorer.score import RunWriteError, check_can_save, format_report, score_accounts, write_run
+from pql_scorer.v2 import context as v2_context
 from pql_scorer.v2 import evaluate as v2_evaluate
 from pql_scorer.v2 import generate as v2_generate
 from pql_scorer.v2 import growth as v2_growth
@@ -126,6 +127,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     inbound.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
     inbound.add_argument(
+        "--enrichment",
+        type=Path,
+        default=None,
+        help="Synthetic lookup CSV by request_id (display only); without it requests show 'not looked up'.",
+    )
+    inbound.add_argument(
         "--out", type=Path, default=None, help="New output folder (default: runs/v2/inbound_<as-of>); never replaced."
     )
 
@@ -224,12 +231,21 @@ def main(argv: list[str] | None = None) -> int:
         try:
             v2_settings = load_v2_settings(args.config)
             out = args.out or Path("runs") / "v2" / f"inbound_{args.as_of.isoformat()}"
-            result, path = v2_inbound.run(args.data, args.requests, v2_settings, args.as_of, out)
-        except (ConfigError, v2_evaluate.V2DataError, v2_inbound.RequestDataError, OSError) as exc:
+            result, path = v2_inbound.run(
+                args.data, args.requests, v2_settings, args.as_of, out, enrichment_path=args.enrichment
+            )
+        except (
+            ConfigError,
+            v2_evaluate.V2DataError,
+            v2_inbound.RequestDataError,
+            v2_context.EnrichmentError,
+            OSError,
+        ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(
             f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE, {len(result.support)} to Support, "
+            f"{len(result.existing)} existing conversation(s), {len(result.customer)} for customer engagement, "
             f"{len(result.review)} for RevOps review, {len(result.alerts)} stated-need alert(s), "
             f"{len(result.messages)} mock message(s) (never sent). Synthetic mock routing only."
         )

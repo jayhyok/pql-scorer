@@ -120,6 +120,20 @@ IDENTITY_DEPENDENT = (  # metrics columns that depend on counting distinct peopl
     "signal",
 )
 
+# Optional inputs (2026-12-30, written by generate-v2-data --demo only). Without them nothing changes.
+OPPORTUNITIES_FILE = "mock_salesforce_opportunities.csv"
+OPPORTUNITY_COLUMNS = ["account_id", "outcome", "close_date", "loss_reason"]
+OUTCOMES = ("Open", "Closed Won", "Closed Lost")
+PLANS_FILE = "contact_plans.csv"
+PLAN_COLUMNS = ["contact_id", "plan"]
+# Account status from the opportunities, in this order (2026-12-30, the user's rule; assumptions): any Open
+# opportunity is an existing sales conversation; otherwise any Closed Won is an Enterprise customer, handed to a
+# customer engagement manager (no churn data); otherwise the account can be sold to and every rule works as before.
+OPEN_OPPORTUNITY = "open_opportunity"
+ENTERPRISE_CUSTOMER = "enterprise_customer"
+SELLABLE = "sellable"
+STATUS_LABEL = {OPEN_OPPORTUNITY: "open opportunity", ENTERPRISE_CUSTOMER: "Enterprise customer"}
+
 ALERTS_COLUMNS = ["account_id", "account_name", "alert", "owner_id", "segment", "reason", "as_of"]
 REVIEW_COLUMNS = ["queue", "subject", "reason_code", "detail"]
 CRM_OUT_COLUMNS = ["account_id", "size_tier", "last_signal", "last_signal_date", "signed_date", "changed"]
@@ -172,6 +186,29 @@ class V2Data:
     crm: dict[str, dict]  # account_id -> {size_tier, last_signal, last_signal_date, signed_date}
     domains: dict[str, list[str]] = field(default_factory=dict)  # normalized domain -> account_ids claiming it
     snapshots: dict[str, list[tuple[date, int]]] = field(default_factory=dict)  # account_id -> weekly, oldest first
+    opportunities: dict[str, list[dict]] = field(default_factory=dict)  # account_id -> {outcome, close, loss_reason}
+    plans: dict[str, str] | None = None  # contact_id -> plan; None: no plans file (display only)
+
+
+def account_status(data: V2Data, account_id: str) -> tuple[str, dict | None]:
+    """(status, the opportunity behind it): Open first (the soonest expected close), then Closed Won (the
+    latest), else SELLABLE with None. With no opportunities file every account is SELLABLE."""
+    opps = data.opportunities.get(account_id, [])
+    open_ = sorted((o for o in opps if o["outcome"] == "Open"), key=lambda o: o["close"])
+    if open_:
+        return OPEN_OPPORTUNITY, open_[0]
+    won = sorted((o for o in opps if o["outcome"] == "Closed Won"), key=lambda o: o["close"])
+    if won:
+        return ENTERPRISE_CUSTOMER, won[-1]
+    return SELLABLE, None
+
+
+def last_closed_lost(data: V2Data, account_id: str) -> dict | None:
+    """The most recent Closed Lost opportunity, or None."""
+    lost = sorted(
+        (o for o in data.opportunities.get(account_id, []) if o["outcome"] == "Closed Lost"), key=lambda o: o["close"]
+    )
+    return lost[-1] if lost else None
 
 
 def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
@@ -304,7 +341,54 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
         crm,
         {d: sorted(a) for d, a in domains.items()},
         {aid: sorted(rows_) for aid, rows_ in snapshots.items()},
+        _opportunities(folder, accounts, as_of, settings),
+        _plans(folder, contacts, settings),
     )
+
+
+def _opportunities(folder: Path, accounts: dict, as_of: date, s: V2Settings) -> dict[str, list[dict]]:
+    """The optional mock opportunities file. An Open close_date is the expected close and may be in the future
+    or overdue; a Closed Won or Closed Lost after as-of stops the run. loss_reason is required (one of
+    v2.loss_reasons) for Closed Lost and blank otherwise."""
+    if not (folder / OPPORTUNITIES_FILE).exists():
+        return {}
+    out: dict[str, list[dict]] = defaultdict(list)
+    for where, r in _read(folder, OPPORTUNITIES_FILE, OPPORTUNITY_COLUMNS):
+        aid = _known(r["account_id"], accounts, where, "account_id")
+        outcome = r["outcome"].strip()
+        if outcome not in OUTCOMES:
+            raise V2DataError(f"{where}: outcome must be one of {', '.join(OUTCOMES)}, got {r['outcome']!r}.")
+        close = _date(r["close_date"], where, "close_date")
+        if outcome != "Open" and close > as_of:
+            raise V2DataError(f"{where}: a {outcome} close_date {close} is after as-of {as_of}.")
+        reason = r["loss_reason"].strip()
+        if outcome == "Closed Lost" and reason not in s.loss_reasons:
+            raise V2DataError(
+                f"{where}: a Closed Lost needs a loss_reason from v2.loss_reasons ({', '.join(s.loss_reasons)}), "
+                f"got {r['loss_reason']!r}."
+            )
+        if outcome != "Closed Lost" and reason:
+            raise V2DataError(f"{where}: loss_reason must be blank for {outcome}, got {reason!r}.")
+        out[aid].append({"outcome": outcome, "close": close, "loss_reason": reason})
+    return dict(out)
+
+
+def _plans(folder: Path, contacts: dict, s: V2Settings) -> dict[str, str] | None:
+    """The optional plans file: exactly one plan (from v2.plan_names) for every contact. Display only."""
+    if not (folder / PLANS_FILE).exists():
+        return None
+    plans: dict[str, str] = {}
+    for where, r in _read(folder, PLANS_FILE, PLAN_COLUMNS):
+        cid = _known(r["contact_id"], contacts, where, "contact_id")
+        if cid in plans:
+            raise V2DataError(f"{where}: a second plan for {cid}.")
+        if r["plan"] not in s.plan_names:
+            raise V2DataError(f"{where}: plan must be one of {', '.join(s.plan_names)}, got {r['plan']!r}.")
+        plans[cid] = r["plan"]
+    missing = sorted(set(contacts) - set(plans))
+    if missing:
+        raise V2DataError(f"{folder / PLANS_FILE}: no plan for {len(missing)} contact(s), such as {missing[0]}.")
+    return plans
 
 
 def _read(folder: Path, name: str, columns: list[str]) -> list[tuple[str, dict]]:
@@ -474,6 +558,9 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         # the size still goes to review. Owner and identity problems always hold.
         size_waived = hot and need.rule == HOT_ANY_SIZE and size.status == SIZE_INVALID
         holding = [(code, detail) for code, detail in problems if not (size_waived and code == "size_invalid")]
+        status, _ = account_status(data, aid)
+        if status != SELLABLE:  # 2026-12-30: no adoption alert for an open opportunity or an Enterprise customer
+            holding.append((STATUS_LABEL[status], ""))
         routed_despite_size = size_waived and not holding
         for code, detail in problems:
             if code == "size_invalid" and routed_despite_size:

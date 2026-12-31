@@ -90,6 +90,11 @@ FILES = {
     "account_snapshots.csv": SNAPSHOTS_COLUMNS,
     "_expected.csv": EXPECTED_COLUMNS,
 }
+# Written with --demo only (2026-12-30): mock opportunities (they change routing) and contact plans (display only).
+DEMO_FILES = {
+    "mock_salesforce_opportunities.csv": ["account_id", "outcome", "close_date", "loss_reason"],
+    "contact_plans.csv": ["contact_id", "plan"],
+}
 
 # Synthetic owners. The AE split across segments is made up (2026-12-29; AE-1 and AE-4 swapped segments with
 # the new cutoffs the same day), not a real territory plan: each
@@ -180,7 +185,7 @@ class UnsupportedSettingsError(ValueError):
 class _Out:
     as_of: date
     history_days: int
-    rows: dict[str, list[list]] = field(default_factory=lambda: {name: [] for name in FILES})
+    rows: dict[str, list[list]] = field(default_factory=lambda: {name: [] for name in {**FILES, **DEMO_FILES}})
     next_contact: int = 1
 
     def day(self, days_before: int) -> str:
@@ -239,17 +244,21 @@ def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED
     _filler(out, random.Random(seed), settings)  # the only random part; fixtures above never see the seed
     _hazel(out, settings)  # after the filler, so no existing row or ID moves
     hot = {"A-0001"}
+    files = dict(FILES)
     if demo:
         hot |= _demo(out, settings)  # after every base row, so no base row or ID moves
+        _demo_opportunities(out, settings)  # the only base rows it changes are Birch's (see there)
+        _demo_plans(out, settings)
+        files.update(DEMO_FILES)
     _verify_expectations(out, settings, hot)
     _snapshots(out, settings)
     out.rows["usage.csv"].sort(key=lambda r: (r[1], r[0]))
 
     path = Path(out_dir)
-    _check_output(path)
+    _check_output(path, files)
     path.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
-    for name, columns in FILES.items():
+    for name, columns in files.items():
         target = path / name
         try:
             # "x" = exclusive create: fails, without truncating anything, if the name exists by now
@@ -339,11 +348,11 @@ def _ae_for(segment: str, pick: int) -> str:
     return covering[pick % len(covering)]
 
 
-def _check_output(path: Path) -> None:
+def _check_output(path: Path, files: dict = FILES) -> None:
     """Refuse any collision. Only looks at folder entries; never opens or changes an existing file."""
     if path.exists() and not path.is_dir():
         raise OutputCollisionError(f"{path} exists and is not a folder; nothing written.")
-    present = [name for name in FILES if (path / name).exists() or (path / name).is_symlink()]
+    present = [name for name in files if (path / name).exists() or (path / name).is_symlink()]
     if present:
         raise OutputCollisionError(
             f"{path} already has {', '.join(present)}; nothing written. "
@@ -617,6 +626,70 @@ def _demo(out: _Out, s: V2Settings) -> set[str]:
     for aid, name, employees, domain, owners, users, _gain in DEMO_LATE_ACCOUNTS:
         _demo_account(out, s, hot, aid, name, employees, domain, owners, users)
     return hot
+
+
+# Mock opportunities for the demo (2026-12-30, the user's list): fixed dates, synthetic. An Open close_date is the
+# expected close. Dunlin's Closed Won is on its existing signed_date; Maple's signed_date is set to its Closed Won.
+DEMO_OPPORTUNITIES = (
+    ("A-2002", "Open", "2027-01-29", ""),  # Kestrel: an existing sales conversation
+    ("A-0003", "Closed Won", "signed_date", ""),  # Dunlin: an Enterprise customer
+    ("A-2004", "Closed Won", "2026-03-16", ""),  # Maple: an Enterprise customer; D09 is the expansion example
+    ("A-0004", "Closed Lost", "2026-08-14", "Budget"),  # Elm: still sold to
+    ("A-2006", "Closed Lost", "2025-11-03", "Timing"),  # Oak: two, so the latest is picked
+    ("A-2006", "Closed Lost", "2026-06-22", "Chose a competitor"),
+)
+MAPLE_ID, BIRCH_ID, CEM_ID = "A-2004", "A-0002", "CSM-1"  # CSM-1: the customer engagement manager
+# Plans by email domain (display only). A Closed Won account's primary domain is all Enterprise; no other domain
+# has any. A mixed domain has its plan on every fourth contact (the first included) and Free on the rest.
+DEMO_DOMAIN_PLANS = {
+    "birch.example": ("Growth Full",),
+    "elm.example": ("Pro", "Free"),
+    "violet.example": ("Growth Limited", "Free"),
+}
+PLAN_KINDS = (("Growth Full",), ("Growth Limited", "Free"), ("Pro", "Free"))  # the other domains, in turn
+ENTERPRISE_PLAN = "Enterprise"
+
+
+def _demo_opportunities(out: _Out, s: V2Settings) -> None:
+    """The mock opportunities, plus the two mock CRM changes they need: Maple gets a signed_date on its Closed
+    Won and CSM-1 as its customer engagement manager from that day; Birch (a base row, changed in --demo only)
+    loses its signed_date and its CSM-1 assignment, so it is a self-serve Growth account with no opportunity."""
+    crm = {row[0]: row for row in out.rows["mock_salesforce_accounts.csv"]}
+    for aid, outcome, close, reason in DEMO_OPPORTUNITIES:
+        close = crm[aid][4] if close == "signed_date" else close
+        if outcome != "Open" and date.fromisoformat(close) > s.as_of:
+            raise UnsupportedSettingsError(f"the demo's {outcome} for {aid} on {close} is after as-of {s.as_of}.")
+        if reason and reason not in s.loss_reasons:
+            raise UnsupportedSettingsError(f"the demo's loss reason {reason!r} is not in v2.loss_reasons.")
+        out.rows["mock_salesforce_opportunities.csv"].append([aid, outcome, close, reason])
+    won = next(c for a, o, c, _ in DEMO_OPPORTUNITIES if a == MAPLE_ID and o == "Closed Won")
+    crm[MAPLE_ID][4] = won
+    out.assign(MAPLE_ID, CEM_ID, "cs", start=(s.as_of - date.fromisoformat(won)).days, note="customer engagement")
+    crm[BIRCH_ID][4] = ""
+    out.rows["owner_assignments.csv"] = [
+        row for row in out.rows["owner_assignments.csv"] if not (row[0] == BIRCH_ID and row[1] == CEM_ID)
+    ]
+
+
+def _demo_plans(out: _Out, s: V2Settings) -> None:
+    """One plan per contact, set by its email domain (see DEMO_DOMAIN_PLANS)."""
+    domains = {row[0]: row[1] for row in out.rows["account_domains.csv"] if row[2] == "primary"}
+    enterprise = {domains[a] for a, o, *_ in DEMO_OPPORTUNITIES if o == "Closed Won"}
+    by_domain: dict[str, list[str]] = defaultdict(list)
+    for cid, _aid, email, *_ in out.rows["contacts.csv"]:
+        by_domain[email.lower().rpartition("@")[2]].append(cid)
+    rest = sorted(d for d in by_domain if d not in enterprise and d not in DEMO_DOMAIN_PLANS)
+    kinds = {d: (ENTERPRISE_PLAN,) for d in enterprise} | dict(DEMO_DOMAIN_PLANS)
+    kinds |= {d: PLAN_KINDS[i % len(PLAN_KINDS)] for i, d in enumerate(rest)}
+    unknown = sorted({p for kind in kinds.values() for p in kind} - set(s.plan_names))
+    if unknown:
+        raise UnsupportedSettingsError(f"the demo's plans {unknown} are not in v2.plan_names.")
+    plan = {}
+    for domain, cids in by_domain.items():
+        paid, *free = kinds[domain]
+        for i, cid in enumerate(cids):
+            plan[cid] = paid if i % 4 == 0 or not free else free[0]
+    out.rows["contact_plans.csv"] = [[cid, plan[cid]] for cid, *_ in out.rows["contacts.csv"]]
 
 
 def _demo_account(out: _Out, s: V2Settings, hot: set[str], aid, name, employees, domain, owners, users) -> None:

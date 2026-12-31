@@ -1,0 +1,510 @@
+"""Form, lookup, plans and opportunities on inbound requests (2026-12-30, later).
+
+The mock opportunities change routing: an Open one is an existing sales conversation, a Closed Won (with no
+Open one) an Enterprise customer, who reaches an AE only with an expansion request. Plans, the lookup and the
+other form fields are display only. Synthetic data only."""
+
+from __future__ import annotations
+
+import csv
+import shutil
+from pathlib import Path
+
+import pytest
+from test_v2_inbound import AS_OF, REPO_CONFIG, Data, _day, _read
+
+from pql_scorer.cli import main
+from pql_scorer.v2 import context as ctx
+from pql_scorer.v2 import evaluate as ev
+from pql_scorer.v2 import generate as gen
+from pql_scorer.v2 import inbound
+
+ROOT = Path(__file__).resolve().parents[1]
+DEMO_REQUESTS = ROOT / "demo" / "v2_requests" / "requests.csv"
+DEMO_ENRICHMENT = ROOT / "demo" / "v2_requests" / "enrichment.csv"
+LIVE = inbound.LIVE_FORM_COLUMNS
+OPPS = ev.OPPORTUNITIES_FILE
+PLANS = ev.PLANS_FILE
+
+
+def _live(rid, email, need="SCIM", other="", topic="Learn about security & privacy", anything="", size="", users=""):
+    """One request in the live form's columns (request_id ... other_text)."""
+    return [rid, _day(1), email, "", "Pat Lee", size, users, "IT", topic, anything, need, other]
+
+
+def _write_csv(path: Path, header: list[str], rows: list[list]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(rows)
+    return path
+
+
+def _data(tmp_path: Path, data: Data, opps=None, plans=None) -> Path:
+    folder = data.write(tmp_path / "data")
+    if opps is not None:
+        _write_csv(folder / OPPS, ev.OPPORTUNITY_COLUMNS, opps)
+    if plans is not None:
+        _write_csv(folder / PLANS, ev.PLAN_COLUMNS, plans)
+    return folder
+
+
+def _route(tmp_path: Path, folder: Path, rows, header=LIVE, enrichment=None, config=REPO_CONFIG, code=0) -> Path:
+    req = _write_csv(tmp_path / "req" / "requests.csv", header, rows)
+    out = tmp_path / "out"
+    args = ["route-inbound-v2", "--data", str(folder), "--requests", str(req), "--as-of", AS_OF.isoformat()]
+    if enrichment is not None:
+        args += ["--enrichment", str(enrichment)]
+    assert main([*args, "--out", str(out), "--config", str(config)]) == code
+    return out
+
+
+def _where(out: Path) -> dict[str, str]:
+    """request_id -> which file it landed in."""
+    got: dict[str, str] = {}
+    for name in (
+        "routed.csv",
+        "support.csv",
+        "existing_conversations.csv",
+        "customer_requests.csv",
+        "inbound_review.csv",
+    ):
+        for r in _read(out, name):
+            if r.get("reason_code") == "owner_segment_mismatch":
+                continue
+            assert r["request_id"] not in got, r["request_id"]
+            got[r["request_id"]] = name.removesuffix(".csv")
+    return got
+
+
+def _base() -> Data:
+    return Data().account("A-0001", owner="AE-1").contact("C-1", "A-0001", "alice@a-0001.example")
+
+
+def _context(out: Path) -> dict[str, dict]:
+    return {r["request_id"]: r for r in _read(out, "request_context.csv")}
+
+
+# --- account status ---------------------------------------------------------------------------------------
+
+
+def test_an_open_opportunity_with_a_future_close_is_an_existing_conversation(tmp_path):
+    folder = _data(tmp_path, _base(), opps=[["A-0001", "Open", "2027-01-29", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "existing_conversations"}
+    row = _read(out, "existing_conversations.csv")[0]
+    assert (row["account_id"], row["owner_id"], row["stated_need"], row["expected_close_date"]) == (
+        "A-0001",
+        "AE-1",
+        "SCIM",
+        "2027-01-29",
+    )
+    assert "expected close 2027-01-29" in row["detail"]
+    assert _read(out, "alerts.csv") == [] and _read(out, "mock_messages.csv") == []
+
+
+def test_an_overdue_open_opportunity_is_still_an_existing_conversation(tmp_path):
+    folder = _data(tmp_path, _base(), opps=[["A-0001", "Open", "2026-10-01", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "existing_conversations"}
+    assert "overdue close 2026-10-01" in _read(out, "existing_conversations.csv")[0]["detail"]
+
+
+def test_an_open_opportunity_comes_before_an_older_closed_won(tmp_path):
+    opps = [["A-0001", "Closed Won", "2025-05-01", ""], ["A-0001", "Open", "2027-02-01", ""]]
+    out = _route(tmp_path, _data(tmp_path, _base(), opps=opps), [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "existing_conversations"}
+
+
+def test_won_plus_lost_is_an_enterprise_customer_and_shows_the_loss(tmp_path):
+    data = _base().assign("A-0001", "CSM-1", 200, role="cs")
+    opps = [["A-0001", "Closed Lost", "2024-03-01", "Timing"], ["A-0001", "Closed Won", "2025-05-01", ""]]
+    out = _route(tmp_path, _data(tmp_path, data, opps=opps), [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "customer_requests"}
+    row = _read(out, "customer_requests.csv")[0]
+    assert (row["cs_owner_id"], row["owner_id"], row["won_date"], row["stated_need"]) == (
+        "CSM-1",
+        "AE-1",
+        "2025-05-01",
+        "SCIM",
+    )
+    assert _context(out)["R1"]["last_closed_lost"] == "2024-03-01, Timing"
+    assert _read(out, "alerts.csv") == [] and _read(out, "mock_messages.csv") == []
+
+
+def test_lost_only_still_routes_and_shows_the_latest_loss(tmp_path):
+    opps = [
+        ["A-0001", "Closed Lost", "2026-08-14", "Budget"],
+        ["A-0001", "Closed Lost", "2025-02-01", "Timing"],
+    ]
+    out = _route(tmp_path, _data(tmp_path, _base(), opps=opps), [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "routed"}
+    assert [a["account_id"] for a in _read(out, "alerts.csv")] == ["A-0001"]  # SCIM still alerts
+    assert _context(out)["R1"]["last_closed_lost"] == "2026-08-14, Budget"
+    assert "Last closed lost: 2026-08-14, Budget" in _read(out, "mock_messages.csv")[0]["message"]
+
+
+def test_without_an_opportunities_file_routing_is_as_before(tmp_path):
+    out = _route(tmp_path, _data(tmp_path, _base()), [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "routed"}
+    assert _context(out)["R1"]["last_closed_lost"] == "none"
+    assert _context(out)["R1"]["account_status"] == "can be sold to"
+
+
+# --- bad data stops the run ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (["A-0001", "Closed Won", "2026-12-16", ""], "after as-of"),
+        (["A-0001", "Closed Lost", "2027-01-02", "Budget"], "after as-of"),
+        (["A-0001", "Closed Lost", "2026-08-14", ""], "needs a loss_reason"),
+        (["A-0001", "Closed Lost", "2026-08-14", "Too pricey"], "needs a loss_reason"),
+        (["A-0001", "Closed Won", "2026-08-14", "Budget"], "must be blank"),
+        (["A-0001", "Won", "2026-08-14", ""], "outcome must be one of"),
+        (["A-9999", "Open", "2027-01-01", ""], "A-9999"),
+    ],
+)
+def test_bad_opportunities_stop_the_run_and_write_nothing(tmp_path, capsys, row, message):
+    folder = _data(tmp_path, _base(), opps=[row])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")], code=2)
+    assert message in capsys.readouterr().err and not out.exists()
+
+
+def test_an_unknown_plan_stops_the_run(tmp_path, capsys):
+    folder = _data(tmp_path, _base(), plans=[["C-1", "Platinum"]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")], code=2)
+    assert "plan must be one of" in capsys.readouterr().err and not out.exists()
+
+
+def test_a_contact_with_no_plan_stops_the_run(tmp_path, capsys):
+    data = _base().contact("C-2", "A-0001", "bob@a-0001.example")
+    out = _route(tmp_path, _data(tmp_path, data, plans=[["C-1", "Pro"]]), [_live("R1", "alice@a-0001.example")], code=2)
+    assert "no plan for 1 contact" in capsys.readouterr().err and not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("company_size", "50-100"), ("number_of_users", "lots"), ("role", "CEO"), ("help_topic", "Other")],
+)
+def test_an_unknown_form_option_stops_the_run(tmp_path, capsys, column, value):
+    row = _live("R1", "alice@a-0001.example")
+    row[LIVE.index(column)] = value
+    out = _route(tmp_path, _data(tmp_path, _base()), [row], code=2)
+    err = capsys.readouterr().err
+    assert f"{column} {value!r} is not an option on the form" in err and "requests.csv:2" in err
+    assert not out.exists()
+
+
+def test_enrichment_links_must_be_on_example_hosts(tmp_path, capsys):
+    bad = _write_csv(
+        tmp_path / "enr" / "enrichment.csv",
+        ctx.ENRICHMENT_COLUMNS,
+        [["R1", "IT Manager", "IT", "Software", "Spain", "https://www.linkedin.com/in/someone", ""]],
+    )
+    out = _route(tmp_path, _data(tmp_path, _base()), [_live("R1", "alice@a-0001.example")], enrichment=bad, code=2)
+    assert ".example host" in capsys.readouterr().err and not out.exists()
+
+
+# --- expansion ------------------------------------------------------------------------------------------------
+
+
+def _customer(tmp_path: Path, rows, owner="AE-1", opps=None) -> Path:
+    """A-0001 is an Enterprise customer (Closed Won), with CSM-1 as its customer engagement manager."""
+    data = Data().account("A-0001", owner=owner).contact("C-1", "A-0001", "alice@a-0001.example")
+    data.assign("A-0001", "CSM-1", 200, role="cs")
+    folder = _data(tmp_path, data, opps=opps or [["A-0001", "Closed Won", "2025-05-01", ""]])
+    return _route(tmp_path, folder, rows)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _live("R1", "alice@a-0001.example", topic="Inquire about enterprise pricing"),
+        _live("R1", "alice@a-0001.example", need="Other", other="We want to add seats for finance"),
+        _live("R1", "alice@a-0001.example", anything="Another team wants it too"),
+        _live("R1", "alice@a-0001.example", need="SCIM; More users"),  # an unlisted part, read for the keyword
+    ],
+    ids=["help topic", "other text", "anything else", "stated need"],
+)
+def test_each_expansion_trigger_routes_an_enterprise_customer_to_its_ae(tmp_path, row):
+    out = _customer(tmp_path, [row])
+    assert _where(out) == {"R1": "routed"}
+    message = _read(out, "mock_messages.csv")[0]
+    assert message["label"] == "Expansion" and message["message"].split("\n")[0].count("Expansion: ") == 1
+    assert "expansion request" in _read(out, "routed.csv")[0]["reason"]
+    assert _read(out, "alerts.csv") == []  # no stated-need alert, though SCIM would alert for SMB
+
+
+def test_a_non_expansion_request_from_an_enterprise_customer_goes_to_customer_engagement(tmp_path):
+    out = _customer(tmp_path, [_live("R1", "alice@a-0001.example", anything="Please expedite")])
+    assert _where(out) == {"R1": "customer_requests"}
+
+
+def test_expansion_plus_another_need_is_expansion(tmp_path):
+    row = _live("R1", "alice@a-0001.example", need="Audit logs; SCIM", anything="We need more licenses as well")
+    out = _customer(tmp_path, [row])
+    assert _where(out) == {"R1": "routed"} and _read(out, "alerts.csv") == []
+
+
+def test_a_billing_question_alone_is_not_expansion(tmp_path):
+    row = _live("R1", "alice@a-0001.example", need="Other", other="Question about our invoice", topic="Billing issue")
+    out = _customer(tmp_path, [row])
+    assert _where(out) == {"R1": "customer_requests"}
+
+
+def test_expansion_with_an_open_opportunity_is_an_existing_conversation(tmp_path):
+    opps = [["A-0001", "Closed Won", "2025-05-01", ""], ["A-0001", "Open", "2027-03-01", ""]]
+    out = _customer(
+        tmp_path, [_live("R1", "alice@a-0001.example", topic="Inquire about enterprise pricing")], opps=opps
+    )
+    assert _where(out) == {"R1": "existing_conversations"}
+
+
+def test_expansion_with_no_ae_uses_round_robin(tmp_path):
+    out = _customer(tmp_path, [_live("R1", "alice@a-0001.example", topic="Inquire about enterprise pricing")], owner="")
+    assert _where(out) == {"R1": "routed"}
+    routed = _read(out, "routed.csv")[0]
+    assert routed["owner_id"] in ("AE-1", "AE-2", "AE-3") and "round robin" in routed["reason"]
+    assert _read(out, "mock_messages.csv")[0]["label"] == "Expansion"
+
+
+def test_expansion_is_only_for_enterprise_customers(tmp_path):
+    out = _route(
+        tmp_path,
+        _data(tmp_path, _base()),
+        [_live("R1", "alice@a-0001.example", topic="Inquire about enterprise pricing")],
+    )
+    assert _where(out) == {"R1": "routed"} and _read(out, "mock_messages.csv")[0]["label"] == ""
+    assert len(_read(out, "alerts.csv")) == 1  # a sellable account's SCIM still alerts
+
+
+# --- Support, and requests that already have an owner but nobody assigned -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "opps",
+    [[["A-0001", "Open", "2027-01-29", ""]], [["A-0001", "Closed Won", "2025-05-01", ""]], []],
+    ids=["open opportunity", "enterprise customer", "sellable"],
+)
+def test_a_support_request_goes_to_support_whatever_the_status(tmp_path, opps):
+    row = _live("R1", "alice@a-0001.example", need="Other", other="Our support ticket about a crash")
+    out = _route(tmp_path, _data(tmp_path, _base(), opps=opps), [row])
+    assert _where(out) == {"R1": "support"}
+
+
+def test_an_existing_conversation_with_no_ae_has_a_blank_owner(tmp_path):
+    data = Data().account("A-0001", owner="").contact("C-1", "A-0001", "alice@a-0001.example")
+    out = _route(
+        tmp_path,
+        _data(tmp_path, data, opps=[["A-0001", "Open", "2027-01-29", ""]]),
+        [_live("R1", "alice@a-0001.example")],
+    )
+    assert _where(out) == {"R1": "existing_conversations"}
+    assert _read(out, "existing_conversations.csv")[0]["owner_id"] == ""
+    assert _read(out, "routed.csv") == []  # no round robin
+
+
+def test_a_customer_request_with_no_owners_has_blank_owners(tmp_path):
+    data = Data().account("A-0001", owner="").contact("C-1", "A-0001", "alice@a-0001.example")
+    out = _route(
+        tmp_path,
+        _data(tmp_path, data, opps=[["A-0001", "Closed Won", "2025-05-01", ""]]),
+        [_live("R1", "alice@a-0001.example")],
+    )
+    row = _read(out, "customer_requests.csv")[0]
+    assert (row["cs_owner_id"], row["owner_id"]) == ("", "")
+    assert _read(out, "routed.csv") == []
+
+
+# --- display only: the form, the lookup, the plans ---------------------------------------------------------------
+
+
+def _plans_data(tmp_path: Path) -> Path:
+    """Three domains, one per plan mix, plus a domain nobody signed up on."""
+    data = Data()
+    for aid in ("A-0001", "A-0002", "A-0003", "A-0004"):
+        data.account(aid, owner="AE-1")
+    plans = []
+    mixes = {
+        "A-0001": ["Growth Full"] * 3,
+        "A-0002": ["Growth Limited", "Free", "Free"],
+        "A-0003": ["Pro"] + ["Free"] * 4,
+    }
+    n = 0
+    for aid, mix in mixes.items():
+        for plan in mix:
+            n += 1
+            data.contact(f"C-{n}", aid, f"user{n}@{aid.lower()}.example")
+            plans.append([f"C-{n}", plan])
+    return _data(tmp_path, data, plans=plans)
+
+
+def test_each_plan_mix_is_shown_in_the_config_order(tmp_path):
+    rows = [
+        _live("R1", "user1@a-0001.example"),
+        _live("R2", "user4@a-0002.example"),
+        _live("R3", "user7@a-0003.example"),
+        _live("R4", "new@a-0004.example"),  # a domain match on an account with nobody signed up
+        _live("R5", "someone@gmail.com"),
+        _live("R6", "bad@@a-0001.example"),
+    ]
+    got = {rid: r["plans_on_domain"] for rid, r in _context(_route(tmp_path, _plans_data(tmp_path), rows)).items()}
+    assert got == {
+        "R1": "Growth Full - 3 users",
+        "R2": "Growth Limited - 1 user, Free - 2 users",
+        "R3": "Pro - 1 user, Free - 4 users",
+        "R4": "none",
+        "R5": "not available",
+        "R6": "not available",
+    }
+
+
+def test_missing_enrichment_shows_not_found_and_no_file_shows_not_looked_up(tmp_path):
+    enrichment = _write_csv(
+        tmp_path / "enr" / "enrichment.csv",
+        ctx.ENRICHMENT_COLUMNS,
+        [["R1", "CISO", "Security", "Software", "Spain", "https://linkedin.example/in/a", "https://a-0001.example"]],
+    )
+    rows = [_live("R1", "alice@a-0001.example"), _live("R2", "alice@a-0001.example")]
+    found = _context(_route(tmp_path / "a", _data(tmp_path / "a", _base()), rows, enrichment=enrichment))
+    assert (found["R1"]["lookup"], found["R1"]["job_title"], found["R2"]["lookup"]) == ("found", "CISO", "not found")
+    none = _context(_route(tmp_path / "b", _data(tmp_path / "b", _base()), rows))
+    assert {r["lookup"] for r in none.values()} == {"not looked up"}
+    message = _read(tmp_path / "a" / "out", "mock_messages.csv")
+    assert "https://linkedin.example/in/a" in message[0]["message"]
+
+
+def test_a_form_size_that_disagrees_with_the_count_shows_both(tmp_path):
+    row = _live("R1", "alice@a-0001.example", size="500-2499")  # the helper's accounts have 400 employees
+    got = _context(_route(tmp_path, _data(tmp_path, _base()), [row]))["R1"]
+    assert (got["company_size"], got["company_size_check"]) == ("500-2499", "differs: 400 employees in our data")
+
+
+def test_every_request_header_still_loads(tmp_path):
+    for i, (header, row) in enumerate(
+        [
+            (inbound.REQUEST_COLUMNS, ["R1", _day(1), "alice@a-0001.example", "", "SCIM"]),
+            (inbound.FORM_COLUMNS, ["R1", _day(1), "alice@a-0001.example", "", "Pat", "CISO", "IT", "SCIM", ""]),
+            (LIVE, _live("R1", "alice@a-0001.example")),
+        ]
+    ):
+        out = _route(tmp_path / str(i), _data(tmp_path / str(i), _base()), [row], header=header)
+        assert _where(out) == {"R1": "routed"}
+    older = _context(tmp_path / "1" / "out")["R1"]
+    assert (older["lookup"], older["job_title"]) == ("from the request", "CISO")
+
+
+ROUTING_FILES = [
+    "routed.csv",
+    "inbound_review.csv",
+    "alerts.csv",
+    "support.csv",
+    "existing_conversations.csv",
+    "customer_requests.csv",
+]
+
+
+@pytest.fixture(scope="module")
+def demo_data(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("demo") / "data"
+    assert main(["generate-v2-data", "--demo", "--out", str(folder), "--config", str(REPO_CONFIG)]) == 0
+    return folder
+
+
+def _strip_display(src: Path, dst: Path) -> Path:
+    """The demo requests with the display-only form fields blanked (help_topic and anything_else stay: they can
+    change routing, but only for an Enterprise customer; requester_name stays: it is written to the outcome files)."""
+    with src.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        for key in ("company_size", "number_of_users", "role"):  # requester_name is in support.csv and the rest
+            r[key] = ""
+    return _write_csv(dst, LIVE, [[r[k] for k in LIVE] for r in rows])
+
+
+def test_display_fields_change_no_routing_alert_or_warm_outbound_list(tmp_path, demo_data):
+    """With and without the plans file, the lookup and the display-only form fields: the same routing, the same
+    alerts, the same review and the same warm outbound list."""
+    bare = tmp_path / "bare-data"
+    shutil.copytree(demo_data, bare)
+    (bare / PLANS).unlink()
+    runs = {}
+    for name, data, requests, enrichment in (
+        ("full", demo_data, DEMO_REQUESTS, DEMO_ENRICHMENT),
+        ("bare", bare, _strip_display(DEMO_REQUESTS, tmp_path / "bare-req" / "requests.csv"), None),
+    ):
+        out = tmp_path / name
+        args = ["route-inbound-v2", "--data", str(data), "--requests", str(requests), "--as-of", AS_OF.isoformat()]
+        args += ["--enrichment", str(enrichment)] if enrichment else []
+        assert main([*args, "--out", str(out / "inbound"), "--config", str(REPO_CONFIG)]) == 0
+        assert (
+            main(["evaluate-v2", "--data", str(data), "--out", str(out / "evaluate"), "--config", str(REPO_CONFIG)])
+            == 0
+        )
+        growth = ["growth-list-v2", "--data", str(data), "--inbound", str(out / "inbound")]
+        assert main([*growth, "--out", str(out / "growth"), "--config", str(REPO_CONFIG)]) == 0
+        runs[name] = out
+    for name in ROUTING_FILES:
+        assert (runs["full"] / "inbound" / name).read_bytes() == (runs["bare"] / "inbound" / name).read_bytes(), name
+    for name in ("alerts.csv", "review_queue.csv"):
+        assert (runs["full"] / "evaluate" / name).read_bytes() == (runs["bare"] / "evaluate" / name).read_bytes()
+    for name in ("growth_list.csv", "left_off.csv"):
+        assert (runs["full"] / "growth" / name).read_bytes() == (runs["bare"] / "growth" / name).read_bytes()
+    full = {m["request_id"]: m["owner_id"] for m in _read(runs["full"] / "inbound", "mock_messages.csv")}
+    bare_ = {m["request_id"]: m["owner_id"] for m in _read(runs["bare"] / "inbound", "mock_messages.csv")}
+    assert full == bare_  # the same messages to the same AEs; only their context lines differ
+
+
+def test_the_demo_opportunities_set_each_status(demo_data):
+    rows = _read(demo_data, OPPS)
+    assert {(r["account_id"], r["outcome"], r["close_date"], r["loss_reason"]) for r in rows} >= {
+        ("A-2002", "Open", "2027-01-29", ""),
+        ("A-2004", "Closed Won", "2026-03-16", ""),
+        ("A-0004", "Closed Lost", "2026-08-14", "Budget"),
+    }
+    crm = {r["account_id"]: r["signed_date"] for r in _read(demo_data, "mock_salesforce_accounts.csv")}
+    dunlin_won = next(r["close_date"] for r in rows if r["account_id"] == "A-0003")
+    assert crm["A-0003"] == dunlin_won and crm["A-2004"] == "2026-03-16" and crm["A-0002"] == ""
+    oak = sorted((r["close_date"], r["loss_reason"]) for r in rows if r["account_id"] == "A-2006")
+    assert len(oak) == 2 and oak[0][1] != oak[1][1]
+    cs = {(r["account_id"], r["owner_id"]) for r in _read(demo_data, "owner_assignments.csv") if r["role"] == "cs"}
+    assert ("A-2004", "CSM-1") in cs and ("A-0002", "CSM-1") not in cs
+
+
+def test_adoption_is_held_and_the_list_leaves_off_open_and_enterprise_accounts(tmp_path, demo_data):
+    out = tmp_path / "evaluate"
+    assert main(["evaluate-v2", "--data", str(demo_data), "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    alerted = {a["account_id"] for a in _read(out, "alerts.csv")}
+    assert not alerted & {"A-2002", "A-2004"} and len(alerted) == 6
+    held = {
+        r["subject"]: r["detail"] for r in _read(out, "review_queue.csv") if r["reason_code"] == "adoption_alert_held"
+    }
+    assert held["A-2002"].startswith("adoption alert held, not routed (open opportunity)")
+    assert held["A-2004"].startswith("adoption alert held, not routed (Enterprise customer)")
+    growth = tmp_path / "growth"
+    assert main(["growth-list-v2", "--data", str(demo_data), "--out", str(growth), "--config", str(REPO_CONFIG)]) == 0
+    left = {r["account_id"]: r["reason"].split(";") for r in _read(growth, "left_off.csv")}
+    assert "open_opportunity" in left["A-2002"] and "enterprise_customer" in left["A-2004"]
+    assert "A-0003" not in left  # Dunlin isn't growing: reasons are named only for growing accounts (as before)
+
+
+def test_the_demo_plans_follow_the_users_list(demo_data):
+    contacts = {c["contact_id"]: c["email"].lower().rpartition("@")[2] for c in _read(demo_data, "contacts.csv")}
+    by_domain: dict[str, set[str]] = {}
+    for r in _read(demo_data, PLANS):
+        by_domain.setdefault(contacts[r["contact_id"]], set()).add(r["plan"])
+    assert by_domain["dunlin.example"] == by_domain["maple.example"] == {"Enterprise"}
+    assert by_domain["birch.example"] == {"Growth Full"}
+    assert by_domain["elm.example"] == {"Pro", "Free"}
+    assert by_domain["violet.example"] == {"Growth Limited", "Free"}
+    others = {d for d, plans in by_domain.items() if "Enterprise" in plans}
+    assert others == {"dunlin.example", "maple.example"}  # no other domain has Enterprise
+
+
+def test_data_without_demo_has_no_opportunities_or_plans(tmp_path):
+    folder = tmp_path / "base"
+    assert main(["generate-v2-data", "--out", str(folder), "--config", str(REPO_CONFIG)]) == 0
+    assert sorted(p.name for p in folder.iterdir()) == sorted(gen.FILES)

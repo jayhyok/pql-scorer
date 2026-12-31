@@ -1,0 +1,18 @@
+request_id,job_title,department,industry,country,linkedin_url,company_website
+D01,IT Director,IT,Professional services,United States,https://linkedin.example/in/maria-lopez,https://elm.example
+D02,Head of IT,IT,Manufacturing,United States,https://linkedin.example/in/chris-young,https://acme.example
+D03,Systems Administrator,IT,Financial services,United Kingdom,https://linkedin.example/in/dana-kim,https://dunlin.example
+D04,Operations Lead,Operations,Retail,Canada,https://linkedin.example/in/jamie-fox,https://birch.example
+D05,Finance Manager,Finance,Software,United States,https://linkedin.example/in/omar-haddad,https://hazel.example
+D06,IT Security Lead,IT,Healthcare,United States,https://linkedin.example/in/priya-shah,https://kestrel.example
+D07,CISO,Security,Logistics,Germany,https://linkedin.example/in/li-wei,https://oak.example
+D08,Office Manager,Operations,Healthcare,United States,https://linkedin.example/in/sam-rivera,https://violet.example
+D09,Procurement Manager,Procurement,Financial services,United States,https://linkedin.example/in/ana-costa,https://maple.example
+D10,Controller,Finance,Biotechnology,United States,https://linkedin.example/in/ben-okafor,https://juniper.example
+D11,IT Manager,IT,Media,Spain,https://linkedin.example/in/eva-novak,https://quince.example
+D12,Software Engineer,Engineering,Banking,United States,https://linkedin.example/in/tom-baker,https://rowan.example
+D14,Finance Lead,Finance,Wholesale,United States,https://linkedin.example/in/riley-grant,https://northwind.example
+D15,IT Manager,IT,Wholesale,United States,https://linkedin.example/in/casey-morgan,https://northwind.example
+D17,Communications Manager,Marketing,Energy,Australia,https://linkedin.example/in/mia-chen,https://spruce.example
+D18,Office Administrator,Legal,Legal services,United States,https://linkedin.example/in/alex-moore,https://wren.example
+D19,IT Lead,IT,Research,United States,https://linkedin.example/in/jo-park,https://xylem.example

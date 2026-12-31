@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO_CONFIG = ROOT / "config.yaml"
 DEMO_REQUESTS = ROOT / "demo" / "v2_requests" / "requests.csv"
 HEADER = ["request_id", "received_date", "email", "company_name", "stated_need"]
-CHECK_COUNT = 14  # 9 until the demo feedback (2026-12-30) added 10-14
+CHECK_COUNT = 16  # 9 until the demo feedback (2026-12-30) added 10-14; 15-16 the same day, later
+DEMO_ENRICHMENT = ROOT / "demo" / "v2_requests" / "enrichment.csv"
 
 
 def _read(path: Path) -> list[dict]:
@@ -54,11 +55,15 @@ def _requests(folder: Path, rows: list[list[str]]) -> Path:
     return folder / "requests.csv"
 
 
-def _run_all(root: Path, data: Path, requests: Path, config: Path = REPO_CONFIG) -> dict[str, Path]:
+def _run_all(
+    root: Path, data: Path, requests: Path, config: Path = REPO_CONFIG, enrichment: Path | None = None
+) -> dict[str, Path]:
     paths = {"data": data, "config": config, "requests": requests}
+    inbound = ["route-inbound-v2", "--data", str(data), "--requests", str(requests), "--as-of", "2026-12-15"]
+    inbound += ["--enrichment", str(enrichment)] if enrichment else []
     for name, args in (
         ("evaluate", ["evaluate-v2", "--data", str(data)]),
-        ("inbound", ["route-inbound-v2", "--data", str(data), "--requests", str(requests), "--as-of", "2026-12-15"]),
+        ("inbound", inbound),
         ("growth", ["growth-list-v2", "--data", str(data), "--inbound", str(root / "inbound")]),  # as the demo does
     ):
         paths[name] = root / name
@@ -109,7 +114,7 @@ def demo_data(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def run(tmp_path_factory, demo_data):
-    paths = _run_all(tmp_path_factory.mktemp("run"), demo_data, DEMO_REQUESTS)
+    paths = _run_all(tmp_path_factory.mktemp("run"), demo_data, DEMO_REQUESTS, enrichment=DEMO_ENRICHMENT)
     return {**paths, "require-needs": True}  # every demo request names a need (check 14)
 
 
@@ -141,7 +146,8 @@ def reseg(tmp_path_factory, generated):
 
 
 def test_the_demo_requests_end_as_planned(run):
-    """The 20 demo requests (2026-12-30): every listed need, Other three ways, domain routing, round robin."""
+    """The 20 demo requests (2026-12-30): every listed need, Other three ways, domain routing, round robin, and
+    (later the same day) an existing conversation, a customer request and an expansion request."""
     requests = _read(DEMO_REQUESTS)
     assert len(requests) == 20 and all(r["stated_need"].strip() for r in requests)
     needs = {p.strip() for r in requests for p in r["stated_need"].split(";")}
@@ -151,17 +157,25 @@ def test_the_demo_requests_end_as_planned(run):
     assert routed == {
         "D01": ("A-0004", "AE-8"),
         "D02": ("A-0001", "AE-1"),
-        "D03": ("A-0003", "AE-4"),
         "D04": ("A-0002", "AE-2"),  # new.person@birch.example: a domain match, not a known contact
         "D05": ("A-0007", "AE-5"),
-        "D06": ("A-2002", "AE-4"),
         "D07": ("A-2006", "AE-10"),
         "D08": ("A-2013", "AE-1"),  # no Sales owner: round robin among SMB AEs
-        "D09": ("A-2004", "AE-7"),  # Other: pricing (sales-facing), no alert
+        "D09": ("A-2004", "AE-7"),  # Maple, an Enterprise customer: an expansion request, no alert
         "D10": ("A-2001", "AE-2"),  # Other: billing (sales-facing), no alert
         "D11": ("A-2008", "AE-5"),
     }
     assert [r["request_id"] for r in _read(run["inbound"] / "support.csv")] == ["D12"]  # an old support ticket
+    existing = [
+        (r["request_id"], r["account_id"], r["owner_id"], r["expected_close_date"])
+        for r in _read(run["inbound"] / "existing_conversations.csv")
+    ]
+    assert existing == [("D06", "A-2002", "AE-4", "2027-01-29")]  # Kestrel: an open opportunity
+    customer = [
+        (r["request_id"], r["account_id"], r["cs_owner_id"], r["owner_id"])
+        for r in _read(run["inbound"] / "customer_requests.csv")
+    ]
+    assert customer == [("D03", "A-0003", "CSM-1", "AE-4")]  # Dunlin, an Enterprise customer: not expansion
     review = {r["request_id"]: r["reason_code"] for r in _read(run["inbound"] / "inbound_review.csv")}
     assert review == {
         "D13": "personal_domain",
@@ -178,14 +192,18 @@ def test_the_demo_requests_end_as_planned(run):
     d11 = next(a for a in _read(run["inbound"] / "alerts.csv") if a["request_ids"] == "D11")
     assert "also stated, sales-facing: Other (We also need a quote for the enterprise plan) (D11)" in d11["reason"]
     alerts = {a["request_ids"]: a["owner_id"] for a in _read(run["inbound"] / "alerts.csv")}
-    assert alerts == {
-        f"D0{i}": o for i, o in enumerate(["AE-8", "AE-1", "AE-4", "AE-2", "AE-5", "AE-4", "AE-10", "AE-1"], 1)
-    } | {"D11": "AE-5"}
+    assert alerts == {"D01": "AE-8", "D02": "AE-1", "D04": "AE-2", "D05": "AE-5", "D07": "AE-10", "D08": "AE-1"} | {
+        "D11": "AE-5"
+    }  # no alert for D03 (Dunlin) or D06 (Kestrel) since their opportunities (2026-12-30)
     messages = _read(run["inbound"] / "mock_messages.csv")
     assert [m["request_id"] for m in messages] == sorted(routed)
     assert {(m["channels"], m["sent"]) for m in messages} == {("email; Slack", "no")}
+    assert {m["request_id"]: m["label"] for m in messages if m["label"]} == {"D09": "Expansion"}
     adoption = [(a["account_id"], a["segment"]) for a in _read(run["evaluate"] / "alerts.csv")]
-    assert Counter(seg for _, seg in adoption) == {"SMB": 2, "MM": 2, "Enterprise": 2, "Strategic": 2}
+    assert Counter(seg for _, seg in adoption) == {"SMB": 2, "MM": 1, "Enterprise": 1, "Strategic": 2}
+    held = {r["subject"]: r["detail"] for r in _read(run["evaluate"] / "review_queue.csv")}
+    assert held["A-2002"].startswith("adoption alert held, not routed (open opportunity)")  # Kestrel
+    assert held["A-2004"].startswith("adoption alert held, not routed (Enterprise customer)")  # Maple
     listed = [(r["owner_id"], r["account_id"], r["change"]) for r in _read(run["growth"] / "growth_list.csv")]
     assert listed == [
         ("AE-5", "A-2009", "12"),  # Rowan: its request went to Support (no alert), so it stays
@@ -494,6 +512,87 @@ BREAKS = {
         lambda p: _edit(p["inbound"] / "alerts.csv", lambda rows: []),
         {9: ["D1", "A-0004", "SCIM"]},
     ),
+    # 2026-12-30 (later): the form, lookup, plans and opportunities
+    "plans_miscounted": (  # Acme has 81 users signed up, all Growth Full
+        lambda p: _edit(
+            p["inbound"] / "request_context.csv",
+            lambda rows: [
+                {**r, "plans_on_domain": "Growth Full - 80 users"} if r["request_id"] == "D02" else r for r in rows
+            ],
+        ),
+        {15: ["D02", "add up to 80", "81 users are signed up"]},
+    ),
+    "plans_for_a_personal_domain": (
+        lambda p: _edit(
+            p["inbound"] / "request_context.csv",
+            lambda rows: [{**r, "plans_on_domain": "none"} if r["request_id"] == "D13" else r for r in rows],
+        ),
+        {15: ["D13", "expected 'not available'"]},
+    ),
+    "last_closed_lost_wrong": (
+        lambda p: _edit(
+            p["inbound"] / "request_context.csv",
+            lambda rows: [{**r, "last_closed_lost": "none"} if r["request_id"] == "D01" else r for r in rows],
+        ),
+        {10: ["D01", "2026-08-14, Budget"]},
+    ),
+    "context_row_missing": (
+        lambda p: _edit(
+            p["inbound"] / "request_context.csv", lambda rows: [r for r in rows if r["request_id"] != "D05"]
+        ),
+        {10: ["D05", "no row in request_context.csv"]},
+    ),
+    "message_without_a_context_line": (
+        lambda p: _edit(
+            p["inbound"] / "mock_messages.csv",
+            lambda rows: [
+                {**r, "message": r["message"].replace("Plans on this domain:", "Plans:")}
+                if r["request_id"] == "D01"
+                else r
+                for r in rows
+            ],
+        ),
+        {10: ["D01", "Plans on this domain:"]},
+    ),
+    "open_opportunity_alerted": (  # Kestrel has an open opportunity
+        lambda p: _edit(p["inbound"] / "alerts.csv", lambda rows: rows + [{**rows[0], "account_id": "A-2002"}]),
+        {16: ["A-2002", "an open opportunity"]},
+    ),
+    "enterprise_customer_listed": (  # Maple is an Enterprise customer
+        lambda p: _edit(
+            p["growth"] / "growth_list.csv",
+            lambda rows: rows + [{**rows[0], "owner_id": "AE-7", "account_id": "A-2004", "segment": "Enterprise"}],
+        ),
+        {16: ["A-2004", "warm outbound list"]},
+    ),
+    "enterprise_customer_routed_without_expansion": (  # D03 (Dunlin) moved from customer engagement to an AE
+        lambda p: (
+            _edit(p["inbound"] / "customer_requests.csv", lambda rows: []),
+            _edit(
+                p["inbound"] / "routed.csv",
+                lambda rows: (
+                    rows
+                    + [
+                        {
+                            **rows[0],
+                            "request_id": "D03",
+                            "email": "dana.kim@dunlin.example",
+                            "contact_id": "",
+                            "account_id": "A-0003",
+                        }
+                    ]
+                ),
+            ),
+        ),
+        {16: ["D03", "isn't an expansion request"]},
+    ),
+    "expansion_sent_to_customer_engagement": (
+        lambda p: _edit(
+            p["inbound"] / "customer_requests.csv",
+            lambda rows: rows + [{**rows[0], "request_id": "D09", "account_id": "A-2004"}],
+        ),
+        {16: ["D09", "expansion request sent to customer engagement"]},
+    ),
 }
 
 
@@ -679,16 +778,22 @@ def _pauses(tmp_path: Path) -> list[str]:
     return log.read_text().split() if log.exists() else []
 
 
-def test_the_short_demo_fits_120_columns_and_pauses_eight_times(tmp_path):
+def test_the_short_demo_fits_120_columns_and_pauses_nine_times(tmp_path):
     """DEMO_SHORT=1 (2026-12-30): for a two-minute recording."""
     out, run = _demo(tmp_path, short=True)
     lines = out.splitlines()
     assert max(len(line) for line in lines) <= 120, max(lines, key=len)
-    assert _pauses(tmp_path) == ["7"] * 8  # steps 1-5, routed table, three messages, Support + RevOps review
+    # steps 1-5, then in step 2 (2026-12-30, later) the form table, the lookup table, routed, three messages
+    assert _pauses(tmp_path) == ["7"] * 9
     assert "Mock message (email + Slack, not sent)" not in out  # no message column in short mode
-    for rid in ("D01", "D04", "D08"):
+    for rid in ("D01", "D08", "D09"):  # closed lost, round robin, expansion
         assert f"{rid} to AE-" in out
     assert "D02 to AE-" not in out
+    for text in ("Submitted on the form:", "Looked up (synthetic", "Already have an owner", "Held, not sent"):
+        assert text in out, text
+    assert "Expansion: Talk to Sales request D09" in out and "Last closed lost: 2026-08-14, Budget" in out
+    assert "(differs: 400" in out  # D02 Acme: the form's 500-2499 and our 400, both shown
+    assert "linkedin.example" not in out.split("Mock messages")[0]  # links only in the messages and the CSV
     assert "The other routed requests' mock messages are in mock_messages.csv." in out
     assert "Left off the list, by reason (one account can have more than one reason):" in out
     assert "adoption_alert_sent" in out and "A-2012" not in out  # counts, not the account table
@@ -718,7 +823,11 @@ def test_the_demo_runs_end_to_end(tmp_path):
     assert "32 accounts, 11 AEs, 4 segments" in out  # 30 + A-2016, A-2017 (2026-12-30)
     for text in (
         "Maria Lopez, IT Director, IT",  # requester fields shown directly
-        "Other (Pricing for 300 more seats on an annual contract)",
+        "Pricing for 300 more seats",  # Other's text (the form table names only the need since 2026-12-30, later)
+        "Submitted on the form:",
+        "Looked up (synthetic",
+        "Already have an owner",
+        "Held, not sent",
         "Mock message (email + Slack, not sent)",
         "Sent to Support (not Sales):",
         "Sent to RevOps for review:",

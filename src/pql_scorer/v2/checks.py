@@ -26,6 +26,14 @@ robin AE (one who covers the account's segment) for an account with no current S
 config's ``round_robin_unowned`` is on; check 3 counts Support as an outcome; check 4 accepts a domain only
 the alert's account claims, when ``route_unique_domain`` is on.
 
+Checks 15-16 (2026-12-30, later) and the extended check 10 cover the form, lookup, plan and opportunity context:
+check 10 also wants every context field in the message and one ``request_context.csv`` row per request; check 15
+adds up each request's plans on its email domain from ``contact_plans.csv`` and ``contacts.csv``; check 16 works
+out each account's status from ``mock_salesforce_opportunities.csv`` (an Open one first, then a Closed Won) and
+the expansion rule from the config, and finds open-opportunity and Enterprise-customer accounts where they must
+not be. Without those optional data files there are no plans to add up and no statuses to check. Check 3 also
+counts existing conversations and customer requests as outcomes.
+
 Check 2 is per run: one run's files. The matcher keeps no history between runs, so separate runs (say, one
 a day) are checked separately; a request repeated a month later alerts again in that later run.
 """
@@ -48,7 +56,8 @@ CHECKS = {
     # 1: blank segment only for an invalid count in review; round robin only with no current Sales owner
     1: "every alert has its one current Sales owner (or a round-robin AE from its segment), a segment and a reason",
     2: "no account has two alerts of the same type in one run",
-    3: "every request has exactly one outcome: routed, Support or RevOps review",
+    3: "every request has exactly one outcome: routed, Support, an existing conversation, customer engagement or "
+    "RevOps review",
     4: "every stated-need alert comes from a known contact of its account or a domain only that account claims",
     5: "no adoption alert is below its segment's threshold",
     6: "growth alone made no alert",
@@ -63,10 +72,38 @@ CHECKS = {
     12: "every routed request goes to its known contact's account or the one account that claims its domain",
     13: "no account on the warm outbound list has an adoption or a stated-need alert this run",
     14: "every request names a stated need",
+    15: "every request's plans on its email domain add up to the users signed up on that domain",
+    16: "no account with an open opportunity is routed, alerted, messaged or on the warm outbound list; an Enterprise "
+    "customer is routed and messaged only for an expansion request, and is never alerted or listed",
 }
 # checks that need an optional output (or flag)
 NEEDS = {3: "requests", 4: "inbound", 7: "growth", 10: "inbound", 11: "inbound", 12: "inbound", 13: "growth"}
 NEEDS[14] = "require_needs"
+NEEDS[15] = NEEDS[16] = "inbound"
+CONTEXT_FIELDS = [  # request_context.csv: what the message must also say, when not blank
+    "role",
+    "company_size",
+    "number_of_users",
+    "help_topic",
+    "anything_else",
+    "job_title",
+    "department",
+    "industry",
+    "country",
+    "linkedin_url",
+    "company_website",
+]
+MESSAGE_LABELS = [
+    "Why you:",
+    "Need:",
+    "Requester:",
+    "Form answers:",
+    "Company:",
+    "Usage:",
+    "Plans on this domain:",
+    "Last closed lost:",
+]
+_PLAN_PART = re.compile(r"(.+) - ([0-9][0-9,]*) users?")
 HELD = {"adoption_alert_held", "possible_adoption_held"}
 MISMATCH = "owner_segment_mismatch"
 
@@ -132,6 +169,9 @@ class Config:
             words = v2["other_need_keywords"]
             self.sales_words = [" ".join(str(w).split()).casefold() for w in words["sales"]]
             self.support_words = [" ".join(str(w).split()).casefold() for w in words["support"]]
+            self.expansion_topics = {str(x) for x in v2["expansion_help_topics"]}
+            self.expansion_words = [" ".join(str(w).split()).casefold() for w in v2["expansion_keywords"]]
+            self.plan_names = [str(x) for x in v2["plan_names"]]
             self.personal = {str(d).strip().lower() for d in yaml.safe_load(path.read_text())["personal_domains"]}
         except (KeyError, TypeError, ValueError) as exc:
             raise InputProblem(f"{path}: can't read v2 setting {exc}") from exc
@@ -182,6 +222,16 @@ def _other_kind(text: str, cfg: Config) -> str:
     return "sales" if sales and not support else "support" if support and not sales else "unclear"
 
 
+def _whole_word(words: list[str], text: str) -> str:
+    folded = " ".join(text.split()).casefold()
+    return next((w for w in words if re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", folded)), "")
+
+
+def _optional(folder: Path, name: str, columns: list[str]) -> list[dict] | None:
+    """An optional data file (written with --demo only): None when it isn't there."""
+    return _table(folder, name, columns) if (folder / name).exists() else None
+
+
 def _min_employees(g: dict) -> int | None:
     """The warm outbound list's size minimum, worked out here from the YAML: ceil(share x the segment's max)."""
     share = g["growth_list"]["min_share_of_segment_max"]  # the key must be there; null means no minimum
@@ -207,6 +257,21 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         if a["role"] == "sales" and start <= as_of and (end is None or end >= as_of):
             current[a["account_id"]].add(a["owner_id"])
 
+    opportunities = _optional(data, "mock_salesforce_opportunities.csv", ["account_id", "outcome", "close_date"])
+    plans_rows = _optional(data, "contact_plans.csv", ["contact_id", "plan"])
+    status: dict[str, str] = {}  # worked out here: "open" first, then "won"; others are absent
+    for o in opportunities or []:
+        if o["outcome"] == "Open":
+            status[o["account_id"]] = "open"
+        elif o["outcome"] == "Closed Won":
+            status.setdefault(o["account_id"], "won")
+        elif o["outcome"] != "Closed Lost":
+            raise InputProblem(f"mock_salesforce_opportunities.csv: outcome {o['outcome']!r}")
+    last_lost: dict[str, str] = {}
+    for o in sorted(opportunities or [], key=lambda o: o.get("close_date", "")):
+        if o["outcome"] == "Closed Lost":
+            last_lost[o["account_id"]] = f"{o['close_date']}, {o.get('loss_reason', '').strip()}"
+
     alerts = _table(ev, "alerts.csv", ["account_id", "alert", "owner_id", "segment", "reason"])
     review = _table(ev, "review_queue.csv", ["subject", "reason_code"])
     metrics = {m["account_id"]: m for m in _table(ev, "account_metrics.csv", ["account_id", "daily_contacts_window"])}
@@ -231,11 +296,18 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
             ["alert_type", "account_id", "owner_id", "segment", "stated_needs", "request_ids", "reason"],
         )
         support = _table(args.inbound, "support.csv", ["request_id"])
+        existing = _table(args.inbound, "existing_conversations.csv", ["request_id", "account_id", "owner_id"])
+        customer = _table(args.inbound, "customer_requests.csv", ["request_id", "account_id", "cs_owner_id"])
+        context = _table(
+            args.inbound,
+            "request_context.csv",
+            ["request_id", "email", "account_id", "plans_on_domain", "last_closed_lost", *CONTEXT_FIELDS],
+        )
         messages = _table(
             args.inbound, "mock_messages.csv", ["request_id", "owner_id", "account_id", "channels", "sent", "message"]
         )
     else:
-        support, messages = [], []
+        support, messages, existing, customer, context = [], [], [], [], []
     claims: dict[str, set[str]] = defaultdict(set)  # normalized domain -> accounts claiming it
     for d in _table(data, "account_domains.csv", ["account_id", "domain"]):
         claims[d["domain"].strip().lower()].add(d["account_id"])
@@ -291,13 +363,16 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
     if args.requests or args.inbound:
         routed_n = Counter(r["request_id"] for r in routed)
         review_n = Counter(r["request_id"] for r in in_review if r["reason_code"] != MISMATCH)
-        support_n = Counter(r["request_id"] for r in support)
+        support_n = Counter(r["request_id"] for r in support + existing + customer)  # 2026-12-30: one each
         for rid in sorted(set(requests) | set(routed_n) | set(review_n) | set(support_n)):
             r, v, sup = routed_n[rid], review_n[rid], support_n[rid]
             if rid not in requests:
                 fails[3].append(f"{rid}: an outcome for a request that isn't in the requests file")
             elif sup and (r or v or sup > 1):
-                fails[3].append(f"{rid}: sent to Support and also {'routed' if r else 'in review' if v else 'again'}")
+                fails[3].append(
+                    f"{rid}: sent to Support, an existing conversation or customer engagement, and also "
+                    f"{'routed' if r else 'in review' if v else 'one of those again'}"
+                )
             elif sup:
                 continue
             elif r and v:
@@ -425,7 +500,7 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         alert_ids[a["account_id"]] |= set(a["request_ids"].split(";"))
     for r in routed:
         req, aid = requests.get(r["request_id"]), r["account_id"]
-        if req is None or aid not in accounts:
+        if req is None or aid not in accounts or status.get(aid) == "won":  # an Enterprise customer: no alert
             continue
         parts = [p.strip() for p in req["stated_need"].split(";") if p.strip()]
         listed = {cfg.need_list.get(p.casefold()) for p in parts} - {None, cfg.other}
@@ -433,7 +508,20 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         if wanted and r["request_id"] not in alert_ids[aid]:
             fails[9].append(f"{r['request_id']} on {aid}: asked for {', '.join(wanted)}, but no stated-need alert")
 
-    # 10. one mock message per routed request, never sent, with everything the AE needs
+    # 10. one mock message per routed request, never sent, with everything the AE needs; one context row each
+    context_by_id: dict[str, dict] = {}
+    for c in context:
+        if c["request_id"] in context_by_id:
+            fails[10].append(f"{c['request_id']}: two rows in request_context.csv")
+        context_by_id[c["request_id"]] = c
+    if args.inbound:
+        for rid in sorted(set(requests) - set(context_by_id)):
+            fails[10].append(f"{rid}: no row in request_context.csv")
+        for rid, c in sorted(context_by_id.items()):
+            aid = c["account_id"].strip()
+            want = last_lost.get(aid, "none") if aid else "not available"
+            if c["last_closed_lost"] != want:
+                fails[10].append(f"{rid}: last closed lost {c['last_closed_lost']!r}, expected {want!r}")
     by_request = defaultdict(list)
     for m in messages:
         by_request[m["request_id"]].append(m)
@@ -451,8 +539,17 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         if m["channels"] != "email; Slack" or m["sent"] != "no":
             fails[10].append(f"{rid}: channels {m['channels']!r}, sent {m['sent']!r}; expected email; Slack, not sent")
         text = m["message"]
-        wanted = ["Mock, not sent", r["owner_id"], r["email"].strip().lower(), "Stated need:", "signed up", "active in"]
-        wanted += [req.get(k, "").strip() for k in ("requester_name", "job_title", "department")]
+        wanted = [
+            "Mock, not sent",
+            r["owner_id"],
+            r["email"].strip().lower(),
+            *MESSAGE_LABELS,
+            "signed up",
+            "active in",
+        ]
+        wanted += [req.get("requester_name", "").strip()]
+        row = context_by_id.get(rid, {})
+        wanted += [row.get(k, "").strip() for k in [*CONTEXT_FIELDS, "plans_on_domain", "last_closed_lost"]]
         missing = [w for w in wanted if w and w not in text]
         if missing:
             fails[10].append(f"{rid}: the message doesn't say {', '.join(repr(w) for w in missing)}")
@@ -491,6 +588,85 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         for rid, req in sorted(requests.items()):
             if not req["stated_need"].strip():
                 fails[14].append(f"{rid}: no stated need")
+
+    # 15. each request's plans on its email domain add up to the users signed up there, plan by plan
+    plan_of = {p["contact_id"]: p["plan"] for p in plans_rows or []}
+    if plans_rows is not None:
+        for p in plans_rows:
+            if p["plan"] not in cfg.plan_names:
+                fails[15].append(f"{p['contact_id']}: plan {p['plan']!r} is not in the config's plan_names")
+        for cid in sorted(set(contacts) - set(plan_of)):
+            fails[15].append(f"{cid}: no plan in contact_plans.csv")
+    for rid, c in sorted(context_by_id.items()):
+        email, shown = c["email"].strip().lower(), c["plans_on_domain"]
+        domain = email.rpartition("@")[2]
+        if email.count("@") != 1 or domain in cfg.personal or plans_rows is None:
+            if shown != "not available":
+                fails[15].append(f"{rid}: plans {shown!r}, expected 'not available' ({domain or email})")
+            continue
+        on_domain = [cid for cid, x in contacts.items() if x["email"].strip().lower().rpartition("@")[2] == domain]
+        want = Counter(plan_of.get(cid, "?") for cid in on_domain)
+        if not on_domain:
+            if shown != "none":
+                fails[15].append(f"{rid}: plans {shown!r}, but nobody is signed up on {domain}")
+            continue
+        got: Counter = Counter()
+        for part in shown.split(", "):
+            match = _PLAN_PART.fullmatch(part)
+            if match is None:
+                fails[15].append(f"{rid}: can't read plan part {part!r}")
+                break
+            got[match.group(1)] += int(match.group(2).replace(",", ""))
+        else:
+            if got != want:
+                fails[15].append(
+                    f"{rid}: plans on {domain} add up to {sum(got.values())} ({dict(got)}), "
+                    f"but {len(on_domain)} users are signed up there ({dict(want)})"
+                )
+
+    # 16. open opportunities and Enterprise customers, worked out here from the opportunities file
+    def expansion(req: dict) -> bool:
+        if req.get("help_topic", "").strip() in cfg.expansion_topics:
+            return True
+        return any(
+            _whole_word(cfg.expansion_words, req.get(k, "")) for k in ("stated_need", "other_text", "anything_else")
+        )
+
+    for r in routed:
+        aid, rid = r["account_id"], r["request_id"]
+        if status.get(aid) == "open":
+            fails[16].append(f"{rid}: routed on {aid}, which has an open opportunity")
+        elif status.get(aid) == "won" and not expansion(requests.get(rid, {})):
+            fails[16].append(f"{rid}: routed on Enterprise customer {aid}, but it isn't an expansion request")
+    for m in messages:
+        aid, rid = m["account_id"], m["request_id"]
+        if status.get(aid) == "open":
+            fails[16].append(f"{rid}: a mock message on {aid}, which has an open opportunity")
+        elif status.get(aid) == "won" and not expansion(requests.get(rid, {})):
+            fails[16].append(f"{rid}: a mock message on Enterprise customer {aid}, not an expansion request")
+    for aid, kind, _ in every_alert:
+        if aid in status:
+            fails[16].append(
+                f"{aid}: a {kind} alert, but it is "
+                f"{'an open opportunity' if status[aid] == 'open' else 'an Enterprise customer'}"
+            )
+    for row in growth_rows:
+        if row["account_id"] in status:
+            fails[16].append(
+                f"{row['account_id']} ({row['owner_id']}): on the warm outbound list, but it has an opportunity status"
+            )
+    for x in existing:
+        if status.get(x["account_id"]) != "open":
+            fails[16].append(
+                f"{x['request_id']}: an existing conversation on {x['account_id']}, which has no open opportunity"
+            )
+    for x in customer:
+        if status.get(x["account_id"]) != "won":
+            fails[16].append(
+                f"{x['request_id']}: a customer request on {x['account_id']}, which is not an Enterprise customer"
+            )
+        elif expansion(requests.get(x["request_id"], {})):
+            fails[16].append(f"{x['request_id']}: an expansion request sent to customer engagement, not the AE")
 
     na = [n for n, need in NEEDS.items() if not getattr(args, need)]
     if not args.inbound and not args.requests:

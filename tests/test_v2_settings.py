@@ -486,3 +486,34 @@ def test_bad_inbound_routing_settings_are_rejected(change, message):
 def test_keywords_are_folded_to_lower_case():
     s = parse_v2_settings(_edit(lambda v2: v2["other_need_keywords"].update(sales=["Pricing", "Enterprise Plan"])))
     assert s.other_sales_keywords == ("pricing", "enterprise plan")
+
+
+# --- form options, plans, loss reasons, expansion (2026-12-30, later; all placeholders) ---------------------------
+
+
+def test_repo_config_holds_the_form_plan_and_expansion_placeholders(settings):
+    assert settings.form_options["company_size"] == ("1-50", "51-99", "100-499", "500-2499", "2500-9999", "10000+")
+    assert settings.form_options["number_of_users"] == ("1-50", "51-200", "201-500", "500-1000", "1000+")
+    assert "Exec/VP/Director" in settings.form_options["role"] and len(settings.form_options["help_topic"]) == 5
+    assert settings.plan_names == ("Enterprise", "Growth Full", "Growth Limited", "Pro", "Free")
+    assert settings.loss_reasons == ("Budget", "Timing", "Chose a competitor", "No decision", "Missing feature")
+    assert settings.expansion_help_topics == ("Inquire about enterprise pricing",)
+    assert "more seats" in settings.expansion_keywords and "billing" not in settings.expansion_keywords
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda v2: v2.pop("form_options"), "form_options"),
+        (lambda v2: v2["form_options"].pop("role"), "form_options"),
+        (lambda v2: v2["form_options"].update(role=[]), "form_options.role"),
+        (lambda v2: v2["form_options"].update(role=["IT", "IT"]), "form_options.role"),
+        (lambda v2: v2.update(plan_names=[]), "plan_names"),
+        (lambda v2: v2.update(loss_reasons=["Budget", " "]), "loss_reasons"),
+        (lambda v2: v2.update(expansion_keywords="more seats"), "expansion_keywords"),
+        (lambda v2: v2.update(expansion_help_topics=["Pricing please"]), "expansion_help_topics"),
+    ],
+)
+def test_bad_form_plan_and_expansion_settings_are_rejected(change, message):
+    with pytest.raises(ConfigError, match=message):
+        parse_v2_settings(_edit(change))

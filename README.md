@@ -19,7 +19,7 @@ DEMO_INTERNAL=1 ./demo_v2.sh # also shows a change of segment cutoffs (an intern
 DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   # short mode for a two-minute recording, every line within 120 characters
 ```
 
-The demo runs on `generate-v2-data --demo` (the base data plus demo accounts A-2001 up) and 20 made-up Talk to Sales requests in `demo/v2_requests/requests.csv`, in this order: data, inbound requests, adoption alerts, the warm outbound list, quality checks.
+The demo runs on `generate-v2-data --demo` (the base data plus demo accounts A-2001 up, mock opportunities and each contact's plan) and 20 made-up Talk to Sales requests in `demo/v2_requests/requests.csv`, in the live form's fields, with a made-up lookup in `demo/v2_requests/enrichment.csv` (`route-inbound-v2 --enrichment`). The order: data, inbound requests, adoption alerts, the warm outbound list, quality checks.
 
 v2 is a simpler design, built after feedback on v1. It answers one question for each account: does a rep need to act now, and which rep?
 
@@ -29,6 +29,7 @@ This is a prototype on synthetic data. It has no live CRM, enrichment or email. 
 |---|---|
 | **Stated need** (the clearest signal): a known contact, or a sender whose email domain belongs to just one account, asks for something on the need list, such as SCIM or audit logs | Alert to the account's Sales owner (or, with none, an AE picked by round robin from its segment, for a person to confirm), listing every need with its date, plus a mock email and Slack message that is never sent |
 | **"Other" with text:** a sales-facing question such as pricing or billing / a support question such as an open ticket | To the AE with no alert / to Support, not Sales (a keyword list in config, a placeholder) |
+| **Already owned (mock opportunities, `--demo` data):** an account with an Open opportunity (an existing sales conversation) / a Closed Won and no Open one (an Enterprise customer) | `existing_conversations.csv`, for that AE / `customer_requests.csv`, for the customer engagement manager. Neither gets AE routing, round robin, an alert or a message. Only an Enterprise customer's expansion request (the pricing help topic, or a phrase such as "more seats") goes to the AE, labeled "Expansion", with no alert. Support requests still go to Support. Neither kind of account gets an adoption alert (it is held) or a place on the warm outbound list |
 | **Adoption:** daily users reach 20% of employees (never below 50 people, never above 1,000) | Alert to the account's Sales owner |
 | **Growth:** more active people than up to 90 days ago (the most it compares), or since the first snapshot for newer accounts | The **warm outbound list**: accounts growing via self-serve that sales can help convert sooner to the enterprise plan. Accounts with an alert in the same run are left off: an adoption alert, or a stated-need alert when the list is given that run's inbound output (`--inbound`, as the demo does). A request that made no alert doesn't remove an account. Only accounts near the top of their segment's size range, where the estimated contract value should be higher: at least half the segment's max (SMB 250, MM 1,250, Enterprise 5,000; no minimum for Strategic). That half is an untested placeholder. Weekly, up to 20 accounts per AE, worked when an AE has time or needs more pipeline. Optional to work and never an alert |
 | **Unclear:** an unknown sender on a personal, shared or unknown domain, a request whose only need is "Other" with unclear text or isn't on the list, two Sales owners, or an invalid employee count | A review file for RevOps |
@@ -43,7 +44,9 @@ Two cases need care. An account with an invalid employee count can still send an
 - **Simpler data.** Accounts and contacts link by a stable `account_id`. Team is a field on the contact, and there is no department object. An email domain is a clue for a reviewer, except that since 2026-12-30 a domain claimed by exactly one account routes an unknown sender to that account's AE (a placeholder rule in config).
 - **Fewer alerts.** Growth alone doesn't interrupt a rep.
 
-**How it's checked.** The demo ends with 14 quality checks on the output files, such as "every alert has one current Sales owner (or a round-robin AE from its segment)" and "every routed request has one mock message, never sent". They work out segments, thresholds and owners again without using the rule code. They still read the daily-user counts from the rule code's output, so they would miss a mistake in that count.
+**What the AE sees.** Each mock message is labeled lines: why you, the need, the requester (with a made-up lookup of title, department and LinkedIn), the form answers (with the form's company size beside our employee count when they differ), the company, usage, the plans of the users signed up on the email's domain ("Pro - 14 users, Free - 98 users") and the account's last Closed Lost with its reason. `request_context.csv` has the same for every request. The plans, the lookup and the form fields other than the help topic are display only.
+
+**How it's checked.** The demo ends with 16 quality checks on the output files, such as "every alert has one current Sales owner (or a round-robin AE from its segment)" and "every routed request has one mock message, never sent". They work out segments, thresholds and owners again without using the rule code. They still read the daily-user counts from the rule code's output, so they would miss a mistake in that count.
 
 **Known limits**
 - **It keeps no history between runs.** Each new run can alert again on the same request or the same adoption. The next step is a record of alerts already sent.
@@ -51,7 +54,8 @@ Two cases need care. An account with an invalid employee count can still send an
 - **It assumes complete usage data.** A missing day counts as no activity, which is not safe for a real export.
 - **The thresholds are untested.** They need to be checked against accounts that actually upgraded.
 - **Segments don't have different rules yet.** Job titles by segment are the likely first difference.
-- **The need list is not the live form.** The Talk to Sales dropdown values aren't in the repo, so `v2.stated_need_list` stands in for them, unverified.
+- **Stated need is a proposed field.** The form options (company size, number of users, role, help topic) are the live form's as of 2026-12-29, copied by hand from the public form. Stated need, its list and the Other text are not on the live form; `v2.stated_need_list` is unverified.
+- **Opportunities, plans and the lookup are made up.** No churn data: every Closed Won counts as a current Enterprise customer. The loss reasons and the expansion words are placeholders in config.
 
 `PLAN.md` has the full rules, the decisions behind them and the open questions.
 
