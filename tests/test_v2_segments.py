@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 import yaml
+from adoption_on import ADOPTION_CONFIG, RAW_ON, REPO_CONFIG
 
 from pql_scorer.cli import main
 
-REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
-RAW = yaml.safe_load(REPO_CONFIG.read_text())
+RAW = RAW_ON  # the adoption tests; the high-intent ones below use the repo config as it is
 # The six synthetic requests from the CI smoke step: R1 Acme, R2 Birch, R6 Elm asking for SCIM; the rest review.
 REQUESTS = [
     ["request_id", "received_date", "email", "company_name", "stated_need"],
@@ -55,7 +55,7 @@ def data(tmp_path_factory):
 def _run(tmp_path: Path, data, change=None) -> tuple[Path, Path]:
     """Both commands on the shared data with the repo config, or a copy changed by ``change(v2_block)``."""
     data_dir, requests = data
-    config = REPO_CONFIG
+    config = ADOPTION_CONFIG
     if change is not None:
         raw = copy.deepcopy(RAW)
         change(raw["v2"])
@@ -146,8 +146,10 @@ def test_default_config_gives_the_same_alerts_as_before(tmp_path, data):
         ("C-0033", "unassociated_contact"),
     ]
     routed = {r["request_id"]: r["owner_id"] for r in _read(in_out, "routed.csv")}
-    # R5 (new.person@birch.example) routes to Birch's AE as a domain match since 2026-12-30 (route_unique_domain).
-    assert routed == {"R1": "AE-1", "R2": "AE-2", "R5": "AE-2", "R6": "AE-8"}
+    assert routed == {"R1": "AE-1", "R6": "AE-8"}
+    # R2 and R5 are from Birch (60 employees): not to its AE since the small-org rule (2026-12-31).
+    small = {r["request_id"]: (r["account_id"], r["handled_by"]) for r in _read(in_out, "self_serve.csv")}
+    assert small == {"R2": ("A-0002", "self-serve"), "R5": ("A-0002", "self-serve")}
 
 
 # --- a: a stricter adoption rule for one segment changes only that segment -----------------------------
@@ -248,3 +250,89 @@ def test_merging_two_segments_works(tmp_path, data):
     in_alerts = _read(in_out, "alerts.csv")
     assert [(a["account_id"], a["owner_id"], a["segment"]) for a in in_alerts] == [("A-0004", "AE-8", "MM-Ent")]
     assert _inbound_mismatch(in_out) == {"A-0004": "R6"}  # Dunlin and Hazel had no routed request
+
+
+# --- e: the meaningful signals (2026-12-31), on the demo data with the repo config: one segment, one rule ------------
+
+TEN = REPO_CONFIG.parent / "demo" / "v2_requests_10" / "requests.csv"
+SIGNAL_ALERTS = {
+    ("A-0001", "AE-1", "SMB"),  # Acme: 2 workspaces
+    ("A-2001", "AE-2", "SMB"),  # Juniper: admin clicks
+    ("A-2003", "AE-7", "MM"),  # Larch: 3 workspaces
+    ("A-2005", "AE-9", "Enterprise"),  # Nettle: admin clicks
+    ("A-2006", "AE-11", "Strategic"),  # Oak: 4 workspaces
+    ("A-2007", "AE-11", "Strategic"),  # Pine: both
+    ("A-2043", "AE-3", "SMB"),  # adoption_spread, champion_move and usage_dip (2026-12-31)
+    ("A-2070", "AE-5", "MM"),
+    ("A-2078", "AE-9", "Enterprise"),
+}
+
+
+@pytest.fixture(scope="module")
+def demo(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("segments-demo") / "data"
+    assert main(["generate-v2-data", "--demo", "--out", str(folder), "--config", str(REPO_CONFIG)]) == 0
+    return folder
+
+
+def _signals(tmp_path: Path, demo: Path, change=None) -> Path:
+    raw = yaml.safe_load(REPO_CONFIG.read_text())
+    if change:
+        change(raw["v2"])
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config, out = tmp_path / "config.yaml", tmp_path / "evaluate"
+    config.write_text(yaml.safe_dump(raw, sort_keys=False))
+    args = ["evaluate-v2", "--data", str(demo), "--requests", str(TEN), "--config", str(config), "--out", str(out)]
+    assert main(args) == 0
+    return out
+
+
+def _alerts(out: Path) -> set[tuple[str, str, str]]:
+    rows = _read(out, "alerts.csv")
+    assert {r["alert"] for r in rows} <= {"meaningful_signal"}
+    return {(r["account_id"], r["owner_id"], r["segment"]) for r in rows}
+
+
+def test_raising_smbs_workspace_minimum_stops_acme_and_changes_no_other_segment(tmp_path, demo):
+    base = _signals(tmp_path / "base", demo)
+    assert _alerts(base) == SIGNAL_ALERTS
+
+    def three(v2):
+        _seg(v2, "SMB")["meaningful_signal"]["workspaces"]["min_workspaces"] = 3
+
+    changed = _signals(tmp_path / "three", demo, three)
+    assert _alerts(changed) == SIGNAL_ALERTS - {("A-0001", "AE-1", "SMB")}
+    for name in ("alerts.csv", "signals.csv"):  # every other row is the same, word for word
+        assert [r for r in _read(base, name) if r["account_id"] != "A-0001"] == _read(changed, name), name
+    assert _read(base, "review_queue.csv") == _read(changed, "review_queue.csv")
+
+
+def test_a_moved_band_applies_the_new_segments_signal_rules(tmp_path, demo):
+    def move(v2):
+        _seg(v2, "SMB")["max"], _seg(v2, "MM")["min"] = 249, 250
+        _seg(v2, "MM")["meaningful_signal"]["workspaces"]["min_workspaces"] = 3
+
+    alerts = _alerts(_signals(tmp_path, demo, move))
+    assert ("A-2001", "AE-2", "MM") in alerts  # Juniper (300) is MM now, and an admin click still counts
+    assert "A-0001" not in {a for a, _, _ in alerts}  # Acme (400) is MM now, and MM asks for 3 workspaces
+    assert ("A-2003", "AE-7", "MM") in alerts  # Larch has 3
+
+
+def test_a_fifth_segment_and_a_merge_work_for_the_signals(tmp_path, demo):
+    def fifth(v2):
+        large = copy.deepcopy(_seg(v2, "Enterprise"))
+        large.update(label="Large", min=3000)
+        large["meaningful_signal"]["admin_clicks"]["features"] = ["SCIM"]  # Nettle's admin clicked two others
+        _seg(v2, "Enterprise")["max"] = 2999
+        v2["segments"].insert(3, large)
+
+    enterprise = {("A-2005", "AE-9", "Enterprise"), ("A-2078", "AE-9", "Enterprise")}
+    large = {("A-2078", "AE-9", "Large")}  # Brantmoor's usage dip: the same rules under the new label
+    assert _alerts(_signals(tmp_path / "fifth", demo, fifth)) == (SIGNAL_ALERTS - enterprise) | large
+
+    def merge(v2):
+        _seg(v2, "MM").update(label="MM-Ent", max=9999)
+        v2["segments"] = [g for g in v2["segments"] if g["label"] != "Enterprise"]
+
+    merged = {(a, o, "MM-Ent" if seg in ("MM", "Enterprise") else seg) for a, o, seg in SIGNAL_ALERTS}
+    assert _alerts(_signals(tmp_path / "merge", demo, merge)) == merged

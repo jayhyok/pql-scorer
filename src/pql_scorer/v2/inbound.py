@@ -107,7 +107,14 @@ separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchan
   (``need_unclear``). Personal, shared, unlinked, duplicate and malformed addresses still go to RevOps.
 * *Closed lost pause* (``evaluate.closed_lost_pause``). A request from a paused account routes as usual, and a
   listed need still makes a stated-need alert; its message adds a "Closed lost recently" line with the date and
-  reason. The pause itself (no adoption alert, no warm outbound) is not lifted.
+  reason. The pause itself (no high-intent or high-fit alert) is not lifted.
+* *Small orgs* (``v2.small_orgs``). A request from an org under 100 employees in SMB goes to ``self_serve.csv``: the
+  automated sales agent (proposed, not built) when it names a listed or sales-facing need, else self-serve. No rep, no
+  round-robin turn, no alert, no message, whoever owns the account. The size is the account's count, or for a new
+  company the high end of its ``company_size`` ("51-99" is small, "100-499" isn't); missing or invalid is not small.
+  Support, an open opportunity and a Closed Won deal come first.
+* *Example requests* (``MULTI_PAGE_COLUMNS``): an email, a request type, and the company, its size or
+  details where given. The deck's form (work email first, then only what is missing) and its workflow are not built.
 * *Department.* The matched contact's own ``department`` when it has one, otherwise the lookup's, with
   ``department_source`` in ``request_context.csv`` and the source in the message. Display only.
 
@@ -128,7 +135,7 @@ from pathlib import Path
 
 from pql_scorer.v2 import context as ctx
 from pql_scorer.v2 import evaluate as ev
-from pql_scorer.v2.settings import V2Settings, segment_for
+from pql_scorer.v2.settings import SIZE_OK, V2Settings, segment_for
 
 REQUEST_COLUMNS = ["request_id", "received_date", "email", "company_name", "stated_need"]
 FORM_COLUMNS = [  # 2026-12-30: the Talk to Sales form's fields, as synthetic data
@@ -161,7 +168,21 @@ LIVE_FORM_COLUMNS = [
     "stated_need",
     "other_text",
 ]
-REQUEST_HEADERS = (REQUEST_COLUMNS, FORM_COLUMNS, LIVE_FORM_COLUMNS)  # every one still loads
+# 2026-12-31: example requests with an email and a request type; company_name, company_size and details are blank when
+# not given. The deck's form, which asks for the work email first, is not built. stated_need and other_text are taken
+# from the answers, as in LIVE_FORM_COLUMNS.
+MULTI_PAGE_COLUMNS = [
+    "request_id",
+    "received_date",
+    "email",
+    "request_type",
+    "company_name",
+    "company_size",
+    "details",
+    "stated_need",
+    "other_text",
+]
+REQUEST_HEADERS = (REQUEST_COLUMNS, FORM_COLUMNS, LIVE_FORM_COLUMNS, MULTI_PAGE_COLUMNS)  # every one still loads
 ROUTED_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "contact_id", "account_id", "owner_id", "reason"]
 REVIEW_COLUMNS = ["request_id", "lines", "duplicate_count", "email", "reason_code", "detail", "candidate_accounts"]
 ALERT_COLUMNS = [
@@ -197,7 +218,7 @@ MESSAGE_COLUMNS = [
     "message",
 ]
 # 2026-12-30: requests from accounts that already have an owner for this conversation. No AE routing, round robin,
-# stated-need alert or mock message: the open opportunity's AE, or the customer engagement manager, has them.
+# stated-need alert or mock message: the open opportunity's AE, or the CSM, has them.
 EXISTING_COLUMNS = [
     "request_id",
     "lines",
@@ -225,6 +246,21 @@ CUSTOMER_COLUMNS = [
     "won_date",
     "detail",
 ]
+# 2026-12-31: small orgs (v2.small_orgs). No rep, no round-robin turn, no stated-need alert, no mock message.
+SELF_SERVE = "self-serve"
+SALES_AGENT = "sales agent"  # an automated agent, not a rep; a proposal, not built
+SELF_SERVE_COLUMNS = [
+    "request_id",
+    "lines",
+    "email",
+    "requester_name",
+    "account_id",
+    "company",
+    "size",
+    "handled_by",
+    "stated_need",
+    "detail",
+]
 OUTPUT_FILES = {
     "routed.csv": ROUTED_COLUMNS,
     "inbound_review.csv": REVIEW_COLUMNS,
@@ -234,6 +270,7 @@ OUTPUT_FILES = {
     "mock_messages.csv": MESSAGE_COLUMNS,
     "existing_conversations.csv": EXISTING_COLUMNS,
     "customer_requests.csv": CUSTOMER_COLUMNS,
+    "self_serve.csv": SELF_SERVE_COLUMNS,
     "request_context.csv": ctx.CONTEXT_COLUMNS,
 }
 EXPANSION = "Expansion"  # the mock message label for an Enterprise customer's expansion request
@@ -264,6 +301,7 @@ class Request:
     role: str = ""
     help_topic: str = ""
     anything_else: str = ""
+    request_type: str = ""  # 2026-12-31; blank in the other files
 
     def need_text(self, s: V2Settings) -> str:
         return need_display(self, s)
@@ -285,6 +323,7 @@ class Request:
             self.role,
             self.help_topic,
             self.anything_else,
+            self.request_type,
         )
 
 
@@ -300,6 +339,7 @@ class InboundResult:
     existing: list[dict] = field(default_factory=list)  # existing_conversations.csv
     customer: list[dict] = field(default_factory=list)  # customer_requests.csv
     context: list[dict] = field(default_factory=list)  # request_context.csv
+    self_serve: list[dict] = field(default_factory=list)  # self_serve.csv
 
 
 # --- reading requests -----------------------------------------------------------------------------
@@ -350,7 +390,8 @@ def load_requests(path: Path | str) -> tuple[list[Request], int]:
             f.get("number_of_users", ""),
             f.get("role", ""),
             f.get("help_topic", ""),
-            f.get("anything_else", ""),
+            f.get("anything_else", f.get("details", "")),
+            f.get("request_type", ""),
         )
         if not request.request_id:
             blank.append(request)  # can't be matched with anything: each goes to review on its own
@@ -372,12 +413,13 @@ def check_form_options(requests: list[Request], path: Path | str, s: V2Settings)
     """Every non-blank form answer must be one of the live form's options in ``v2.form_options``; a blank is
     allowed (older files have none). Raises RequestDataError naming the line, the field and the value."""
     for req in requests:
-        for name, options in s.form_options.items():
+        for name, options in [*s.form_options.items(), ("request_type", s.request_types)]:
             value = getattr(req, name).strip()
             if value and value not in options:
                 raise RequestDataError(
                     f"{path}:{req.lines[0]}: {name} {value!r} is not an option on the form "
-                    f"(v2.form_options.{name}: {', '.join(options)}); nothing written."
+                    f"({'v2.request_types' if name == 'request_type' else 'v2.form_options.' + name}: "
+                    f"{', '.join(options)}); nothing written."
                 )
 
 
@@ -437,6 +479,7 @@ def route_requests(
             by_email.setdefault(email, []).append(cid)
 
     routed, review, support, messages, existing, customer, context = [], [], [], [], [], [], []
+    self_serve: list[dict] = []
     needs_by_account: dict[str, dict] = {}
     routed_by_account: dict[str, dict] = {}  # for the owner_segment_mismatch rows, one per account
     metrics = {m["account_id"]: m for m in ev.evaluate_v2(data, s).metrics}  # account context for messages
@@ -474,6 +517,18 @@ def route_requests(
                 "stated_need": need_display(req, s),
             }
             target.append({k: values[k] for k in columns})
+            continue
+        if outcome["kind"] == "self_serve":
+            aid = outcome["account_id"]
+            values = {
+                **outcome,
+                "request_id": req.request_id,
+                "lines": base["lines"],
+                "requester_name": req.requester_name.strip(),
+                "company": data.accounts[aid]["account_name"] if aid else req.company_name.strip(),
+                "stated_need": need_display(req, s),
+            }
+            self_serve.append({k: values[k] for k in SELF_SERVE_COLUMNS})
             continue
         if outcome["kind"] == "support":
             support.append(
@@ -575,6 +630,8 @@ def route_requests(
         {"metric": "support", "value": str(len(support))},
         {"metric": "existing_conversations", "value": str(len(existing))},
         {"metric": "customer_requests", "value": str(len(customer))},
+        {"metric": "self_serve", "value": str(sum(1 for r in self_serve if r["handled_by"] == SELF_SERVE))},
+        {"metric": "sales_agent", "value": str(sum(1 for r in self_serve if r["handled_by"] == SALES_AGENT))},
         {"metric": "new_companies", "value": str(sum(1 for r in routed if not r["account_id"]))},
     ] + [{"metric": f"review:{code}", "value": str(n)} for code, n in sorted(counts.items())]
     support.sort(key=lambda r: r["request_id"])
@@ -582,7 +639,10 @@ def route_requests(
     existing.sort(key=lambda r: r["request_id"])
     customer.sort(key=lambda r: r["request_id"])
     context.sort(key=lambda r: r["request_id"])
-    return InboundResult(as_of, routed, review, alerts, summary, support, messages, existing, customer, context)
+    self_serve.sort(key=lambda r: r["request_id"])
+    return InboundResult(
+        as_of, routed, review, alerts, summary, support, messages, existing, customer, context, self_serve
+    )
 
 
 def _outcome_text(outcome: dict) -> str:
@@ -595,11 +655,29 @@ def _outcome_text(outcome: dict) -> str:
         return f"{label}routed to {outcome['owner_id']}{how}"
     if kind == "support":
         return "Support"
+    if kind == "self_serve":
+        return f"small org: {outcome['handled_by']}, no rep"
     if kind == "existing_conversation":
         return f"existing conversation: {outcome['owner_id'] or 'no current AE'}"
     if kind == "customer_request":
-        return f"customer engagement: {outcome['cs_owner_id'] or 'no customer engagement manager'}"
+        return f"CSM: {outcome['cs_owner_id'] or 'none assigned'}"
     return f"RevOps review: {outcome['reason_code']}"
+
+
+def request_dates(requests: list[Request], data: ev.V2Data, s: V2Settings) -> dict[str, list[date]]:
+    """account_id -> the dates of its Talk to Sales requests (2026-12-31, for the ``admin_clicks`` signal), matched by
+    this matcher: a known contact, or a domain only one account claims. What was asked doesn't matter here, so the
+    need is left out; a request the matcher can't match to one account counts for nobody. It routes nothing."""
+    by_email: dict[str, list[str]] = {}
+    for cid, contact in data.contacts.items():
+        if email := contact["email"].strip().lower():
+            by_email.setdefault(email, []).append(cid)
+    out: dict[str, list[date]] = {}
+    for req in requests:
+        aid = _outcome(replace(req, stated_need="", other_text=""), s.as_of, data, s, by_email, {}).get("matched", "")
+        if aid:
+            out.setdefault(aid, []).append(date.fromisoformat(req.received_date.strip()))
+    return out
 
 
 def is_expansion(req: Request, s: V2Settings) -> str:
@@ -618,7 +696,7 @@ def is_expansion(req: Request, s: V2Settings) -> str:
 
 
 def cs_owner_on(assignments: list[dict], account_id: str, as_of: date) -> str:
-    """The account's current cs owner (the customer engagement manager), "" for none, or several joined by ";"."""
+    """The account's current cs owner (the CSM), "" for none, or several joined by ";"."""
     return ";".join(
         sorted(
             {
@@ -709,15 +787,24 @@ def _message(
             f"Usage: a new company, none in the data: 0 users signed up, 0 active in the last "
             f"{s.active_window_days} days; company size {answer(context['company_size'])} on the form"
         )
+    if req.request_type.strip():  # the newer request files (2026-12-31)
+        later = [f"company {req.company_name.strip()}"] if req.company_name.strip() else []
+        later += [f"company size {form_size}"] if context["company_size"] else []
+        later += [f"details {context['anything_else']}"] if context["anything_else"] else []
+        form = "; ".join([f"request type {req.request_type.strip()}", *later])
+    else:
+        form = (
+            f"role {answer(context['role'])}; company size {form_size}; number of users "
+            f"{answer(context['number_of_users'])}; help topic {answer(context['help_topic'])}; anything else "
+            f"{answer(context['anything_else'])}"
+        )
     lines = [
         f"[Mock, not sent: {CHANNELS} to {owner}] {label}Talk to Sales request {req.request_id} from "
         f"{account['account_name']} ({aid or 'no CRM account'}, {_segment_name(outcome['segment'])})",
         f"Why you: {outcome['why']}",
         f"Need: {need}{' (stated-need alert)' if alert == 'yes' else ''}",
         f"Requester: {name}, {title if found else 'title ' + lookup}, {dept}, {outcome['email']} ({who}){linkedin}",
-        f"Form answers: role {answer(context['role'])}; company size {form_size}; number of users "
-        f"{answer(context['number_of_users'])}; help topic {answer(context['help_topic'])}; anything else "
-        f"{answer(context['anything_else'])}",
+        f"Form answers: {form}",
         f"Company: {company}",
         usage,
         f"Plans on this domain: {context['plans_on_domain']}",
@@ -727,8 +814,8 @@ def _message(
     if pause:  # 2026-12-31: the closed lost pause; this request still comes to the AE
         lines.append(
             f"Closed lost recently: {pause['close'].isoformat()}, {pause['loss_reason']} "
-            f"({(s.as_of - pause['close']).days} days ago, within the {_pause_window(pause)}: no adoption alert or "
-            f"warm outbound until {pause['until'].isoformat()}; this request still comes to you)"
+            f"({(s.as_of - pause['close']).days} days ago, within the {_pause_window(pause)}: no high-intent or "
+            f"high-fit alert until {pause['until'].isoformat()}; this request still comes to you)"
         )
     return {
         "request_id": req.request_id,
@@ -852,6 +939,8 @@ def _new_company_domain(req: Request, data: ev.V2Data, s: V2Settings, by_email: 
     domain = email.rpartition("@")[2]
     if domain in s.personal_domains or data.domains.get(domain):
         return ""
+    if is_small(size_high_end(req.company_size), s):
+        return ""  # 2026-12-31: a small org goes to no AE
     listed, unclear, other_kind = _need_kind(req, s)
     if other_kind == "support" or (unclear and not listed and other_kind != "sales"):
         return ""
@@ -877,6 +966,39 @@ def _new_company_firsts(
 def size_low_end(option: str) -> str:
     """The low end of a company_size option, as an employee count: "51-99" -> "51", "10000+" -> "10000", "" -> ""."""
     return option.strip().rstrip("+").partition("-")[0]
+
+
+def size_high_end(option: str) -> str:
+    """The high end of a company_size option: "51-99" -> "99"; "10000+" (no high end) -> "10000"; "" -> ""."""
+    low, _, high = option.strip().rstrip("+").partition("-")
+    return high or low
+
+
+def is_small(employees: str, s: V2Settings) -> bool:
+    """``v2.small_orgs`` (2026-12-31, a placeholder): a valid count, in that segment, under the limit. A missing or an
+    invalid count is not small: nobody is turned away on a guess."""
+    if not s.small_org_segment:
+        return False
+    size, _ = segment_for(employees, s)
+    return size.status == SIZE_OK and size.band == s.small_org_segment and size.employees < s.small_org_under
+
+
+def _small_org(req: Request, email: str, cid: str, aid: str, size: str, match: str, s: V2Settings) -> dict:
+    """A small org's request: a listed or a sales-facing need goes to the automated sales agent, anything else to
+    self-serve. (Support requests went to Support before this.)"""
+    listed, _, other_kind = _need_kind(req, s)
+    agent = bool(listed) or other_kind == "sales"
+    why = "it names a sales need" if agent else "no sales need named"
+    return {
+        "kind": "self_serve",
+        "email": email,
+        "contact_id": cid,
+        "account_id": aid,
+        "size": size,
+        "handled_by": SALES_AGENT if agent else SELF_SERVE,
+        "detail": f"{match}; {size} employees, under {s.small_org_under} in {s.small_org_segment}: no rep, to protect "
+        f"AE time; {SALES_AGENT + ' (automated, proposed)' if agent else SELF_SERVE}, because {why}",
+    }
 
 
 def _route_new_company(
@@ -1052,6 +1174,9 @@ def _outcome(
         return _review(
             email, "unique_domain_only", f"no contact has this email; {_domain_note(domain, claimed)}", claimed
         )
+    if s.route_new_company and is_small(size_high_end(req.company_size), s):  # 2026-12-31: before any AE or review
+        match = f"new company, no CRM account: no account claims {domain}"
+        return _small_org(req, email, "", "", req.company_size.strip(), match, s)
     if s.route_new_company and unclear and not listed and other_kind != "sales":  # a new company, need unclear
         return _review(
             email,
@@ -1082,7 +1207,7 @@ def _route_to(
 ) -> dict:
     """A request matched to one account (a known contact, or a domain match). First the account's status from
     the mock opportunities (2026-12-30): an Open opportunity is an existing conversation, and an Enterprise
-    customer's request is for its customer engagement manager unless it is an expansion request. Otherwise
+    customer's request is for its CSM unless it is an expansion request. Otherwise
     route to the account's Sales owner, or a round-robin AE when it has none; review when the owner or the
     need is unclear."""
     result = _route_or_review(req, received, email, cid, aid, match, data, s, listed, unclear, other_kind, turns)
@@ -1123,10 +1248,13 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
                 "owner_id": current_ae,
                 "won_date": won,
                 "detail": f"{match}; Enterprise customer (Closed Won {won}), not an expansion request: for its "
-                f"customer engagement manager ({cs or 'none assigned'}); {detail}; no AE routing, round robin, "
+                f"CSM ({cs or 'none assigned'}); {detail}; no AE routing, round robin, "
                 "stated-need alert or message",
             }
-    size, rules = segment_for(data.accounts[aid]["employee_count"], s)  # the same lookup as the evaluator
+    employees = data.accounts[aid]["employee_count"]
+    if not expansion and is_small(employees, s):  # 2026-12-31: whoever owns the account
+        return _small_org(req, email, cid, aid, employees.strip(), match, s)
+    size, rules = segment_for(employees, s)  # the same lookup as the evaluator
     pool = []
     if status in ("sales_owner_missing", "sales_owner_gap") and s.round_robin_unowned and size.band:
         pool = [o for o, seg in data.owner_segments.items() if seg == size.band and data.owners.get(o) == "sales"]
@@ -1160,7 +1288,8 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
     if pause:
         reason += (
             f"; closed lost recently ({pause['close']}, {pause['loss_reason']}, within the {_pause_window(pause)}): "
-            f"routed as usual; the adoption alert and the warm outbound list stay paused until {pause['until']}"
+            "routed as usual; the high-intent and high-fit alerts stay paused until "
+            f"{pause['until']}"
         )
     if expansion:  # an Enterprise customer asking for more: the AE, with no stated-need alert
         reason += (
@@ -1199,7 +1328,7 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
 
 
 def _pause_window(pause: dict) -> str:
-    return f"rep's {pause['window']}-day pause" if pause["rep_window"] else f"{pause['window']}-day pause"
+    return f"account owner's {pause['window']}-day pause" if pause["own_window"] else f"{pause['window']}-day pause"
 
 
 def _domain_note(domain: str, claimed: list[str]) -> str:
@@ -1221,6 +1350,7 @@ def write_inbound_outputs(result: InboundResult, out_dir: Path | str, input_dirs
         "mock_messages.csv": (MESSAGE_COLUMNS, result.messages),
         "existing_conversations.csv": (EXISTING_COLUMNS, result.existing),
         "customer_requests.csv": (CUSTOMER_COLUMNS, result.customer),
+        "self_serve.csv": (SELF_SERVE_COLUMNS, result.self_serve),
         "request_context.csv": (ctx.CONTEXT_COLUMNS, result.context),
     }
     return ev.write_new_folder(Path(out_dir), input_dirs, tables, lambda p: _open_new(p))
@@ -1246,6 +1376,10 @@ def run(
     lookup = None
     if enrichment_path is not None:
         lookup = ctx.load_enrichment(enrichment_path, {r.request_id for r in requests})
+        requests = [  # these files have no name: it comes from the lookup
+            replace(r, requester_name=r.requester_name or lookup.get(r.request_id, {}).get("full_name", ""))
+            for r in requests
+        ]
     data = ev.load_v2_data(data_dir, s)
     result = route_requests(requests, rows_read, data, s, lookup)
     dirs = [Path(data_dir), Path(requests_path).parent] + ([Path(enrichment_path).parent] if enrichment_path else [])

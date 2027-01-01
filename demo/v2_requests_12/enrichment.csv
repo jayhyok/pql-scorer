@@ -1,0 +1,9 @@
+request_id,job_title,department,industry,country,linkedin_url,company_website,full_name
+T01,IT Director,IT,Professional services,United States,https://linkedin.example/in/maria-lopez,https://elm.example,Maria Lopez
+T02,Systems Administrator,IT,Financial services,United Kingdom,https://linkedin.example/in/dana-kim,https://dunlin.example,Dana Kim
+T03,Operations Lead,Operations,Retail,Canada,https://linkedin.example/in/jamie-fox,https://birch.example,Jamie Fox
+T04,Finance Manager,Finance,Software,United States,https://linkedin.example/in/omar-haddad,https://hazel.example,Omar Haddad
+T05,IT Security Lead,IT,Healthcare,United States,https://linkedin.example/in/priya-shah,https://kestrel.example,Priya Shah
+T06,Procurement Manager,Procurement,Financial services,United States,https://linkedin.example/in/ana-costa,https://maple.example,Ana Costa
+T07,Software Engineer,Engineering,Banking,United States,https://linkedin.example/in/tom-baker,https://rowan.example,Tom Baker
+T09,IT Manager,IT,Wholesale,United States,https://linkedin.example/in/casey-morgan,https://northwind.example,Casey Morgan

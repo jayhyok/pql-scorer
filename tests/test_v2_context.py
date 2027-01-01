@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from adoption_on import ADOPTION_CONFIG
 from test_v2_inbound import AS_OF, REPO_CONFIG, Data, _day, _read
 
 from pql_scorer.cli import main
@@ -68,6 +69,7 @@ def _where(out: Path) -> dict[str, str]:
         "support.csv",
         "existing_conversations.csv",
         "customer_requests.csv",
+        "self_serve.csv",
         "inbound_review.csv",
     ):
         for r in _read(out, name):
@@ -212,7 +214,7 @@ def test_enrichment_links_must_be_on_example_hosts(tmp_path, capsys):
 
 
 def _customer(tmp_path: Path, rows, owner="AE-1", opps=None) -> Path:
-    """A-0001 is an Enterprise customer (Closed Won), with CSM-1 as its customer engagement manager."""
+    """A-0001 is an Enterprise customer (Closed Won), with CSM-1 as its CSM."""
     data = Data().account("A-0001", owner=owner).contact("C-1", "A-0001", "alice@a-0001.example")
     data.assign("A-0001", "CSM-1", 200, role="cs")
     folder = _data(tmp_path, data, opps=opps or [["A-0001", "Closed Won", "2025-05-01", ""]])
@@ -404,6 +406,7 @@ ROUTING_FILES = [
     "support.csv",
     "existing_conversations.csv",
     "customer_requests.csv",
+    "self_serve.csv",
 ]
 
 
@@ -430,9 +433,9 @@ def _strip_display(src: Path, dst: Path) -> Path:
     return _write_csv(dst, LIVE, [[r[k] for k in LIVE] for r in rows])
 
 
-def test_display_fields_change_no_routing_alert_or_warm_outbound_list(tmp_path, demo_data):
+def test_display_fields_change_no_routing_or_alert(tmp_path, demo_data):
     """With and without the plans file, the lookup and the display-only form fields: the same routing, the same
-    alerts, the same review and the same warm outbound list."""
+    alerts, the same review and the same high-fit alerts."""
     bare = tmp_path / "bare-data"
     shutil.copytree(demo_data, bare)
     (bare / PLANS).unlink()
@@ -449,15 +452,15 @@ def test_display_fields_change_no_routing_alert_or_warm_outbound_list(tmp_path, 
             main(["evaluate-v2", "--data", str(data), "--out", str(out / "evaluate"), "--config", str(REPO_CONFIG)])
             == 0
         )
-        growth = ["growth-list-v2", "--data", str(data), "--inbound", str(out / "inbound")]
-        assert main([*growth, "--out", str(out / "growth"), "--config", str(REPO_CONFIG)]) == 0
+        high_fit = ["high-fit-alerts-v2", "--data", str(data), "--inbound", str(out / "inbound")]
+        assert main([*high_fit, "--out", str(out / "high-fit"), "--config", str(REPO_CONFIG)]) == 0
         runs[name] = out
     for name in ROUTING_FILES:
         assert (runs["full"] / "inbound" / name).read_bytes() == (runs["bare"] / "inbound" / name).read_bytes(), name
     for name in ("alerts.csv", "review_queue.csv"):
         assert (runs["full"] / "evaluate" / name).read_bytes() == (runs["bare"] / "evaluate" / name).read_bytes()
-    for name in ("growth_list.csv", "left_off.csv"):
-        assert (runs["full"] / "growth" / name).read_bytes() == (runs["bare"] / "growth" / name).read_bytes()
+    for name in ("high_fit_alerts.csv", "not_alerted.csv"):
+        assert (runs["full"] / "high-fit" / name).read_bytes() == (runs["bare"] / "high-fit" / name).read_bytes()
     full = {m["request_id"]: m["owner_id"] for m in _read(runs["full"] / "inbound", "mock_messages.csv")}
     bare_ = {m["request_id"]: m["owner_id"] for m in _read(runs["bare"] / "inbound", "mock_messages.csv")}
     assert full == bare_  # the same messages to the same AEs; only their context lines differ
@@ -479,21 +482,41 @@ def test_the_demo_opportunities_set_each_status(demo_data):
     assert ("A-2004", "CSM-1") in cs and ("A-0002", "CSM-1") not in cs
 
 
-def test_adoption_is_held_and_the_list_leaves_off_open_and_enterprise_accounts(tmp_path, demo_data):
+@pytest.mark.parametrize(
+    ("config", "code", "words"),
+    [(ADOPTION_CONFIG, "adoption_alert_held", "adoption"), (REPO_CONFIG, "signal_alert_held", "high-intent")],
+)
+def test_the_secondary_alert_is_held_for_open_and_enterprise_accounts(tmp_path, demo_data, config, code, words):
+    """The adoption alert (off by default since 2026-12-31) and the meaningful signal are held the same way."""
     out = tmp_path / "evaluate"
-    assert main(["evaluate-v2", "--data", str(demo_data), "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    requests = ["--requests", str(DEMO_REQUESTS.parents[1] / "v2_requests_10" / "requests.csv")]
+    args = ["evaluate-v2", "--data", str(demo_data), *requests, "--out", str(out), "--config", str(config)]
+    assert main(args) == 0
     alerted = {a["account_id"] for a in _read(out, "alerts.csv")}
-    assert not alerted & {"A-2002", "A-2004"} and len(alerted) == 6
-    held = {
-        r["subject"]: r["detail"] for r in _read(out, "review_queue.csv") if r["reason_code"] == "adoption_alert_held"
-    }
-    assert held["A-2002"].startswith("adoption alert held, not routed (open opportunity)")
-    assert held["A-2004"].startswith("adoption alert held, not routed (Enterprise customer)")
-    growth = tmp_path / "growth"
-    assert main(["growth-list-v2", "--data", str(demo_data), "--out", str(growth), "--config", str(REPO_CONFIG)]) == 0
-    left = {r["account_id"]: r["reason"].split(";") for r in _read(growth, "left_off.csv")}
+    extra = {"A-2043", "A-2070", "A-2078"}  # adoption_spread, champion_move and usage_dip (2026-12-31)
+    assert alerted == {"A-0001", "A-2001", "A-2003", "A-2005", "A-2006", "A-2007"} | extra
+    held = {r["subject"]: r["detail"] for r in _read(out, "review_queue.csv") if r["reason_code"] == code}
+    assert held["A-2002"].startswith(f"{words} alert held, not routed (open opportunity)")
+    assert held["A-2004"].startswith(f"{words} alert held, not routed (Enterprise customer)")
+
+
+def test_no_high_fit_alert_for_open_and_enterprise_accounts_with_a_new_high_fit_contact(tmp_path, demo_data):
+    data = Path(shutil.copytree(demo_data, tmp_path / "data"))
+    rows = _read(data, "contacts.csv")
+    for i, aid in enumerate(("A-2002", "A-2004")):  # Kestrel and Maple, each with a VP who signed up today
+        rows.append(dict.fromkeys(rows[0], "") | {"contact_id": f"C-N{i}", "account_id": aid})
+        rows[-1] |= {"email": f"vp@new{i}.example", "title": "VP Operations", "signup_date": _day(0)}
+    _write_csv(data / "contacts.csv", list(rows[0]), [list(r.values()) for r in rows])
+    demo_data = data
+    for name in ("contact_plans.csv", "workspaces.csv", "workspace_admins.csv", "click_events.csv"):
+        (data / name).unlink()  # one row per contact there; not needed here
+    out = tmp_path / "high-fit"
+    args = ["high-fit-alerts-v2", "--data", str(demo_data), "--out", str(out), "--config", str(REPO_CONFIG)]
+    assert main(args) == 0
+    left = {r["account_id"]: r["reason"].split(";") for r in _read(out, "not_alerted.csv")}
+    assert not {"A-2002", "A-2004"} & {r["account_id"] for r in _read(out, "high_fit_alerts.csv")}
     assert "open_opportunity" in left["A-2002"] and "enterprise_customer" in left["A-2004"]
-    assert "A-0003" not in left  # Dunlin isn't growing: reasons are named only for growing accounts (as before)
+    assert "A-0003" not in left  # Dunlin has no sign-up today: reasons are named only for accounts with one
 
 
 def test_the_demo_plans_follow_the_users_list(demo_data):

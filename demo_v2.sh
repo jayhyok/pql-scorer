@@ -2,14 +2,17 @@
 # About two minutes: product signals v2 on synthetic data, with local mock outputs only.
 #   ./demo_v2.sh                       uses `uv run`, like demo.sh
 #   PQL=.venv/bin/pql-scorer PY=.venv/bin/python ./demo_v2.sh     an existing environment, nothing installed
-#   DEMO_PAUSE=3 ./demo_v2.sh          wait 3 seconds before each step (for recording)
+#   In a terminal it is a presentation: it waits for Enter before each step and between the parts of steps 2 to 4
+#   (Ctrl-D shows the rest without stopping, Ctrl-C stops). Piped output, no terminal on input, CI, or a DEMO_PAUSE
+#   value (0 too) runs it unattended.
+#   DEMO_PAUSE=3 ./demo_v2.sh          unattended: wait 3 seconds before each step (for recording)
 #   DEMO_RUNS=<folder>                 parent folder for the run (default: runs)
 #   DEMO_INTERNAL=1 ./demo_v2.sh       also show the re-segmentation (its checks run either way)
-#   DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   short mode for a two-minute recording: every line within 120
-#                                      characters, three example messages, left-off counts by reason, and a
-#                                      pause before each step and each part of step 2
-#   DEMO_REQUESTS=<folder>             the folder with requests.csv and enrichment.csv (default: the 10 in
-#                                      demo/v2_requests_10; demo/v2_requests has all 20)
+#   DEMO_SHORT=1 DEMO_PAUSE=8 ./demo_v2.sh   short mode for a two-minute recording: shorter example messages,
+#                                      and a timed pause before each step and
+#                                      after the main parts of step 2
+#   DEMO_REQUESTS=<folder>             the folder with requests.csv and enrichment.csv (default: the 12 examples
+#                                      in demo/v2_requests_12; demo/v2_requests has 20 with the live form's fields)
 #   DEMO_COLOR=1 or 0                  force color on or off (default: only in a terminal, and not with NO_COLOR)
 # Every run writes to a new folder, runs/demo-v2-<date-time>/, and never replaces one. All rule values are
 # the placeholders in config.yaml, not Wispr policy. No live CRM, enrichment or email.
@@ -20,13 +23,14 @@ PQL="${PQL:-uv run pql-scorer}"
 PY="${PY:-uv run python}"
 PAUSE="${DEMO_PAUSE:-0}"
 SHORT="${DEMO_SHORT:-0}"
-WIDTH=120  # short mode: no printed line is wider than this
+WIDTH=120  # no printed line is wider than this; a narrower terminal gets its own width, down to 80
 RUNS="${DEMO_RUNS:-runs}"
 RUN="$RUNS/demo-v2-$(date +%Y%m%d-%H%M%S)"
-REQUESTS_DIR="${DEMO_REQUESTS:-demo/v2_requests_10}"
+REQUESTS_DIR="${DEMO_REQUESTS:-demo/v2_requests_12}"
 REQUESTS="$REQUESTS_DIR/requests.csv"
 ENRICHMENT="$REQUESTS_DIR/enrichment.csv"  # synthetic lookup (display only)
-EXAMPLES="Elm Partners,UnknownCo,Maple Finance"  # short mode's example messages: T01, T10 and T06
+EXAMPLES="Elm Partners,Harborline Freight"  # the worked messages: T01 and T11
+SIGNAL_EXAMPLE="Brantmoor Grocers"  # step 3's example alert: the usage dip
 AS_OF=2026-12-15
 
 # Color is decided once, here, from this script's own output: the commands below often print into a pipe.
@@ -36,6 +40,17 @@ case "${DEMO_COLOR:-}" in
   *) echo "error: DEMO_COLOR must be 1 or 0, not '$DEMO_COLOR'; nothing written." >&2; exit 2 ;;
 esac
 export DEMO_COLOR  # show.py follows it
+
+# Wait for Enter only when a person is there: a terminal on both ends, not CI, and no timed DEMO_PAUSE asked for.
+INTERACTIVE=0
+if [[ -t 0 && -t 1 && -z "${CI:-}" && -z "${DEMO_PAUSE+set}" ]]; then INTERACTIVE=1; fi
+if [[ -t 1 ]]; then
+  exec 4>&1  # ask the terminal itself: inside $( ) the output is a pipe
+  size="$(stty size <&4 2>/dev/null || echo "0 0")"  # "rows columns"; 0 when it doesn't know
+  exec 4>&-
+  columns="${size##* }"
+  if ((columns > 0 && columns < WIDTH)); then WIDTH=$((columns < 80 ? 80 : columns)); fi
+fi
 
 for file in "$REQUESTS" "$ENRICHMENT"; do
   if [[ ! -f "$file" ]]; then
@@ -51,12 +66,21 @@ mkdir -p "$RUNS"
 mkdir "$RUN"
 
 short() { [[ "$SHORT" == 1 ]]; }
-if short; then
-  show() { $PY -m pql_scorer.v2.show --max-width "$WIDTH" "$@"; }
-else
-  show() { $PY -m pql_scorer.v2.show "$@"; }
-fi
-wrap() { if short; then fold -s -w "$WIDTH" | sed 's/ *$//'; else cat; fi; }  # short mode: break at spaces
+show() { $PY -m pql_scorer.v2.show --max-width "$WIDTH" "$@"; }
+wrap() {  # break long lines at spaces; the rest of a line keeps its indent (two more after "PASS 1." and "  - ")
+  awk -v w="$WIDTH" '{
+    if (length($0) <= w) { print; next }
+    match($0, /^ */); indent = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1)
+    line = indent; hang = indent ((rest ~ /^(PASS|FAIL) |^- /) ? "  " : "")
+    n = split(rest, word, / +/); used = 0
+    for (i = 1; i <= n; i++) {
+      if (used && length(line) + 1 + length(word[i]) > w) { print line; line = hang; used = 0 }
+      line = line (used ? " " : "") word[i]; used = 1
+      while (length(line) > w) { print substr(line, 1, w); line = hang substr(line, w + 1) }
+    }
+    print line
+  }'
+}
 say() { echo "$@" | wrap; }
 # Colors go on last, after any wrapping, so the codes never count towards a line's width. The codes are the ones
 # in src/pql_scorer/v2/color.py, plus bold blue for step headings and bold red for FAIL.
@@ -66,6 +90,7 @@ paint() {  # paint <code>: color every line of the input
 }
 GREEN="38;5;34" AMBER="38;5;172" MAGENTA="38;5;206"
 say_in() { local code="$1"; shift; say "$@" | paint "$code"; }
+closed_won() { sed -e "s/an Enterprise customer/an account with a Closed Won deal/g"; }  # on screen only: any segment
 paint_checks() {  # PASS green, FAIL red; the closing count too
   if [[ "$DEMO_COLOR" == 1 ]]; then
     sed -E -e "s/^(PASS|All [0-9]+ checks passed\.)/${ESC}[${GREEN}m\\1${ESC}[0m/" \
@@ -74,51 +99,66 @@ paint_checks() {  # PASS green, FAIL red; the closing count too
     cat
   fi
 }
-pause() { if short; then sleep "$PAUSE"; fi; }  # extra pauses inside a step, short mode only
+enter() {  # wait for Enter; with no more input (Ctrl-D), show the rest without stopping
+  printf '\n  [Enter: %s] ' "$1"
+  if ! read -r _; then INTERACTIVE=0; echo; fi
+}
+page() { if [[ "$INTERACTIVE" == 1 ]]; then enter "$1"; fi; echo; }  # between the parts of a step
+pause() { if [[ "$INTERACTIVE" == 0 ]] && short; then sleep "$PAUSE"; fi; page "$1"; }  # short mode: a timed pause too
 step() {
-  sleep "$PAUSE"
+  if [[ "$INTERACTIVE" == 1 ]]; then enter "step ${1%%.*}"; else sleep "$PAUSE"; fi
   echo
   say_in "1;38;5;75" "== $1"
   echo
 }
 quiet() { "$@" >> "$RUN/commands.log"; }  # each command's own summary goes to the log
 
-say "Product signals v2 demo: synthetic data, local files only. Run folder: $RUN"
+say "Product signals v2 demo: synthetic data as of $AS_OF, local files only, nothing is sent. Run folder: $RUN"
+if ((WIDTH < 120)); then say "This terminal is $WIDTH columns wide; the tables read best at 120 or more (widen it and start again)."; fi
 
 step "1. Synthetic data: accounts, the AEs who cover each segment, and the segments (placeholders)"
 quiet $PQL generate-v2-data --demo --out "$RUN/data"
 show overview --data "$RUN/data" --config config.yaml
-quiet $PQL evaluate-v2 --data "$RUN/data" --out "$RUN/evaluate"  # adoption, shown in step 3; inbound uses its counts
+say "  The accounts, and how many are in each segment, are made-up fixtures, not market data."
+quiet $PQL evaluate-v2 --data "$RUN/data" --requests "$REQUESTS" --out "$RUN/evaluate"  # shown in step 3
 
-step "2. Primary alert: inbound stated need. Talk to Sales requests ($REQUESTS): the form options match the live form as of 2026-12-29; the stated need is taken from the form's answers (in this data, already matched to a placeholder list)"
+step "2. Clear inbound signals: stated needs on Talk to Sales"
 quiet $PQL route-inbound-v2 --data "$RUN/data" --requests "$REQUESTS" --enrichment "$ENRICHMENT" --as-of "$AS_OF" \
   --out "$RUN/inbound"
-say "  Submitted on the form:"
-show context --inbound "$RUN/inbound" --part form
-pause
+if head -n 1 "$REQUESTS" | grep -q request_type; then PART=pages; else PART=form; fi  # two file shapes
+say "  Examples of accounts that came in through Talk to Sales, all made up: $REQUESTS"
+say "  The form and its workflow are in the deck, not built here. The stated need is already matched to a placeholder list."
+say "  Lookups: synthetic, from a local file. No real lookup runs."
 echo
+say "  Where every request went:"
+show outcomes --inbound "$RUN/inbound"
+pause "small orgs"
+say "  Small orgs: SMB under 100 employees (a placeholder) never reach a rep, to protect AE time. The sales agent is automated and proposed, not built:"
+show small-orgs --inbound "$RUN/inbound"
+pause "what came with each request"
+say "  What came with each request:"
+show context --inbound "$RUN/inbound" --part "$PART"
+pause "what was looked up"
 say "  Looked up (synthetic, no real lookups; links are in the mock messages and request_context.csv):"
 show context --inbound "$RUN/inbound" --part lookup
-pause
-echo
+pause "worked messages"
+say "  Mock messages (email + Slack, not sent), two examples: a known contact (closed lost before) and a new company:"
 if short; then
-  say "  Routed to an AE (known contact, a domain only one account claims, round robin, or a new company):"
-  show inbound --inbound "$RUN/inbound" --no-message
-  pause
-  echo
-  say "  Mock messages (email + Slack, not sent), three examples: closed lost before, new company, expansion:"
   echo
   show messages --inbound "$RUN/inbound" --accounts "$EXAMPLES"
-  echo
-  say "  The full message for every routed request, with the form answers, is in mock_messages.csv."
-  pause
 else
-  say "  Routed to an AE (known contact, a domain only one account claims, round robin, or a new company), with the mock message:"
-  show inbound --inbound "$RUN/inbound"
+  IFS=, read -r -a names <<< "$EXAMPLES"
+  for i in "${!names[@]}"; do
+    if ((i)); then page "next message, ${names[$i]}"; else echo; fi
+    show messages --inbound "$RUN/inbound" --accounts "${names[$i]}" --full
+  done
 fi
 echo
+say "  The full message for every routed request, with the form answers, is in mock_messages.csv."
+pause "requests that went elsewhere"
 say "  Already have an owner (no AE routing, round robin, alert or mock message):"
 show owned --inbound "$RUN/inbound"
+say "  The messages and saved files call any account with a Closed Won deal an \"Enterprise customer\", whatever its segment."
 echo
 say "  Sent to Support (not Sales):"
 show table "$RUN/inbound/support.csv" --cols request_id,requester_name,email,other_text \
@@ -128,39 +168,59 @@ say_in "$MAGENTA" "  Sent to RevOps for review:"
 show table "$RUN/inbound/inbound_review.csv" --cols request_id,email,reason_code,detail --labels Request,From,Why,Detail \
   --color Why=revops
 
-step "3. Secondary alert: meaningful adoption: daily users at or above the segment's threshold (placeholders)"
-say "  Thresholds by segment:"
-show thresholds --config config.yaml
+step "3. High-intent signals: existing workspaces and users (placeholders)"
+say "  One alert per account, to its AE, naming every signal found. The rules, set per segment in config.yaml:"
 echo
-say_in "$GREEN" "  Adoption alerts sent:"
-show adoption --evaluate "$RUN/evaluate" --config config.yaml
+show signal-rules --config config.yaml
 echo
-say_in "$AMBER" "  Held, not sent (an open opportunity, an Enterprise customer, or closed lost recently: the pause, a placeholder):"
+say "  Synthetic clicks: that Wispr logs admin clicks this way is an assumption."
+say "  Only admin_clicks looks at requests: it needs no Talk to Sales request from the account since the click. There are dates but no times, so a request on the same day counts as since."
+say "  The other signals are independent of requests."
+say "  These signals are alerts only: no opportunity is created unless the rep accepts. Creating opportunities is in the deck, not built here; only a verified inbound request would create one directly."
+say "  champion_move assumes Wispr can link a person's old and new work email. usage_dip compares one week with the week before, so a holiday can look like a dip."
+page "the alerts"
+say_in "$GREEN" "  Alerts for AEs (mock: written to a local file, not sent):"
+show signals --evaluate "$RUN/evaluate" --config config.yaml
+page "one alert in full, $SIGNAL_EXAMPLE"
+say "  One of them, as its AE would read it (the next step is a suggestion, not a rule):"
+echo
+show signal-example --evaluate "$RUN/evaluate" --account "$SIGNAL_EXAMPLE"
+page "the held alerts"
+say_in "$AMBER" "  Held, not sent (an open opportunity, an account with a Closed Won deal, or closed lost recently: the pause, 30 days in every segment for now, a placeholder):"
 show held --evaluate "$RUN/evaluate"
+echo
+say "  Bayberry's account owner set a 90-day pause and a manager approved it (mock data). Without approval, the segment's 30 days applies."
+echo
+say "  Closed Won deal: any account with one in its history, in any segment. A paid self-serve plan alone doesn't hold an alert."
+echo
+say "  Limit: no history is kept between runs, so the same click alerts again in every later run until it is outside the window or someone from the account asks for Sales, and the same workspaces for as long as they stay active."
 
-step "4. Warm outbound: high-fit accounts (at least half of their segment's top size; Strategic has no minimum) growing via self-serve, that sales can help convert sooner to enterprise plan (never an alert)"
-quiet $PQL growth-list-v2 --data "$RUN/data" --inbound "$RUN/inbound" --out "$RUN/growth"
-say "  High-fit size minimums by segment (half the segment's top size, a placeholder; Strategic has no top size):"
-show sizes --config config.yaml
+step "4. High-fit signals: new users and workspaces today"
+quiet $PQL high-fit-alerts-v2 --data "$RUN/data" --inbound "$RUN/inbound" --requests "$REQUESTS" --out "$RUN/high_fit"
+say "  A real-time alert to the account's AE when a new user or workspace signs up at a high-fit account, or a high-fit contact signs up at any account but a small org. There is no list to work through. It is an alert only: no opportunity is created unless the rep accepts (not built)."
+say "  This run plays one day, $AS_OF, as today: earlier sign-ups would have alerted on their own day. The data has dates, no times, and a person starts the run; a live version would run on each sign-up."
 echo
-say "  This week's list (growth compared over the last 90 days at most; accounts with an alert in the same run are left off):"
-show growth --growth "$RUN/growth" --data "$RUN/data"
+say "  High-fit account: the top 20% of each segment's own accounts by employee count (a placeholder), rounded up. Industry is in the proposal, but not in this data."
+show sizes --config config.yaml --data "$RUN/data"
 echo
-if short; then
-  say "  Left off the list, by reason (one account can have more than one reason):"
-  show reasons "$RUN/growth/left_off.csv"
-else
-  say "  Left off the list:"
-  show table "$RUN/growth/left_off.csv" --cols account_id,owner_id,segment,reason --labels Account,AE,Segment,Why
-fi
+say "  High-fit contact: a title with chief, VP, vice president, SVP, EVP, CEO, CFO, CIO, CISO, COO, CRO, CTO, head, director, IT, procurement or security (a placeholder)."
+page "today's alerts"
+say_in "$GREEN" "  Today's alerts (mock: written to a local file, not sent):"
+echo
+show high-fit --high-fit "$RUN/high_fit"
+page "a sign-up that stays quiet"
+say_in "$AMBER" "  Signed up today, but no alert:"
+show no-high-fit --high-fit "$RUN/high_fit"
+echo
+say "  Also never alerted: a small org (SMB under 100 employees), no single clear AE, a duplicate identity, an invalid count, an open opportunity, an account with a Closed Won deal, closed lost recently, or another alert in this run."
 
 # Re-segmentation: an internal check, shown only with DEMO_INTERNAL=1; its quality checks always run.
 mkdir "$RUN/reseg"
 show set-bands --config config.yaml --out "$RUN/reseg/config.yaml" SMB=1-249 MM=250-2499
-quiet $PQL evaluate-v2 --data "$RUN/data" --config "$RUN/reseg/config.yaml" --out "$RUN/reseg/evaluate"
+quiet $PQL evaluate-v2 --data "$RUN/data" --requests "$REQUESTS" --config "$RUN/reseg/config.yaml" --out "$RUN/reseg/evaluate"
 if [[ "${DEMO_INTERNAL:-0}" == 1 ]]; then
   step "Internal: re-segmentation, SMB up to 249 and MM from 250, on the same data (config copy in the run folder)"
-  show adoption --evaluate "$RUN/reseg/evaluate" --config "$RUN/reseg/config.yaml"
+  show signals --evaluate "$RUN/reseg/evaluate" --config "$RUN/reseg/config.yaml"
   echo
   say_in "$MAGENTA" "  For RevOps (the AE covers another segment; nothing is reassigned):"
   show table "$RUN/reseg/evaluate/review_queue.csv" --where reason_code=owner_segment_mismatch \
@@ -169,16 +229,16 @@ fi
 
 step "5. Quality checks on the outputs"
 $PY -m pql_scorer.v2.checks --data "$RUN/data" --config config.yaml --evaluate "$RUN/evaluate" \
-  --requests "$REQUESTS" --inbound "$RUN/inbound" --growth "$RUN/growth" --as-of "$AS_OF" --require-needs \
-  | tee "$RUN/checks.txt" | wrap | paint_checks  # the saved file stays plain
+  --requests "$REQUESTS" --inbound "$RUN/inbound" --high-fit "$RUN/high_fit" --as-of "$AS_OF" --require-needs \
+  | tee "$RUN/checks.txt" | closed_won | wrap | paint_checks  # the saved file stays plain
 echo "Re-segmented config:" >> "$RUN/checks.txt"
 if [[ "${DEMO_INTERNAL:-0}" == 1 ]]; then
   echo
   echo "  Re-segmented config:"
-  $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" \
-    --evaluate "$RUN/reseg/evaluate" | tee -a "$RUN/checks.txt" | wrap | paint_checks
+  $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" --requests "$REQUESTS" \
+    --evaluate "$RUN/reseg/evaluate" | tee -a "$RUN/checks.txt" | closed_won | wrap | paint_checks
 else
-  $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" \
+  $PY -m pql_scorer.v2.checks --data "$RUN/data" --config "$RUN/reseg/config.yaml" --requests "$REQUESTS" \
     --evaluate "$RUN/reseg/evaluate" >> "$RUN/checks.txt"
 fi
 echo

@@ -19,7 +19,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-import yaml
+from adoption_on import RAW_ON
 
 from pql_scorer import alerts_data
 from pql_scorer.cli import main
@@ -245,7 +245,8 @@ def _check_ownership(folder: Path, as_of: date) -> None:
 
 
 # The made-up AE split (2026-12-29): each AE covers exactly one segment; a segment can have several AEs.
-# Renumbered 2026-12-31: a fourth SMB AE, and two Enterprise AEs instead of three. No default account is mismatched.
+# Renumbered 2026-12-31: a fourth SMB AE, and later that day AE-10 moved from Strategic to Enterprise. No default
+# account is mismatched.
 AE_SEGMENTS = {
     "AE-1": "SMB",
     "AE-2": "SMB",
@@ -256,7 +257,7 @@ AE_SEGMENTS = {
     "AE-7": "MM",
     "AE-8": "Enterprise",
     "AE-9": "Enterprise",
-    "AE-10": "Strategic",
+    "AE-10": "Enterprise",
     "AE-11": "Strategic",
 }
 
@@ -392,7 +393,7 @@ def test_expected_outcomes_are_labelled_as_expectations(default_dir, settings):
         "A-0001",
         "sales_owner",
         "AE-1",
-        "adoption (exactly one)",
+        "none (the adoption alert is off in config)",  # since 2026-12-31
     )
     assert acme["expected_reason"].startswith("80 distinct daily users: 20.0% of 400 employees (SMB threshold 20%)")
     assert "10+ distinct dates in the 14 days to 2026-12-15" in acme["expected_reason"]
@@ -457,13 +458,14 @@ def test_different_seeds_change_only_filler(tmp_path, settings):
 # --- other settings: supported ones keep the expectations true, others are refused --------------
 
 
-RAW = yaml.safe_load(REPO_CONFIG.read_text())
+RAW = RAW_ON  # the adoption alert on: these settings tests are about its thresholds (off by default)
 
 
 def _variant(settings, change=None, **fields):
     """Settings from the repo config with ``change(v2_block)`` applied (rules change in config only), plus
     plain field changes for the measuring settings (as-of, window, days)."""
     raw = copy.deepcopy(RAW)
+    raw["v2"]["small_orgs"] = None  # a Talk to Sales rule: it names a segment, and these variants rename them
     if change:
         change(raw["v2"])
     return dataclasses.replace(parse_v2_settings(raw), **fields)
@@ -493,7 +495,6 @@ def _other_bands(v2):
         {"label": "mid", "min": 50, "max": 999, **copy.deepcopy(template)},
         {"label": "large", "min": 1000, "max": None, **copy.deepcopy(template)},
     ]
-    v2["segments"][-1]["growth_list"]["min_share_of_segment_max"] = None  # an open-ended segment has no minimum
     v2["missing_employee_segment"] = "small"
 
 
@@ -771,17 +772,18 @@ def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
     """Every base row is kept, except Birch's two (2026-12-30, the user's demo list, --demo only): its mock CRM
     signed_date is cleared and its CSM-1 assignment is gone; and (2026-12-31) the department cell of D01's and D02's
     contacts, set to IT; and Acme's snapshots, 2 higher at every date (its 2 extra daily users, 2026-12-31), so its
-    change over the 90 days is the same; and Gorse's employee count, 120 instead of -20 (2026-12-31), without its
-    size_invalid expectation, which is about the base data."""
+    change over the 90 days is the same; Quarry's, 1 higher (its new decision maker, 2026-12-31); and Gorse's
+    employee count, 120 instead of -20 (2026-12-31), without its size_invalid expectation (the base data's)."""
     for name in v2.FILES:
         base = (default_dir / name).read_text().splitlines()
         demo = (demo_dir / name).read_text().splitlines()
         if name == "mock_salesforce_accounts.csv":
-            # --demo adds a last column (2026-12-31): a rep's closed lost pause window, set only for Bayberry
+            # --demo adds two last columns (2026-12-31): an account owner's pause window and a manager's approval of it,
+            # set only for Bayberry
             assert demo[0] == ",".join(v2.CRM_DEMO_COLUMNS)
-            windows = {row.split(",")[0]: row.rpartition(",")[2] for row in demo[1:]}
-            assert {a: w for a, w in windows.items() if w} == {"A-2019": "90"}
-            demo = [row.rpartition(",")[0] for row in demo]
+            windows = {row.split(",")[0]: row.split(",")[-2:] for row in demo[1:]}
+            assert {a: w for a, w in windows.items() if any(w)} == {"A-2019": ["90", "yes"]}
+            demo = [row.rsplit(",", 2)[0] for row in demo]
             birch = next(i for i, row in enumerate(base) if row.startswith("A-0002,"))
             assert base[birch] != BIRCH_CRM_DEMO and demo[birch] == BIRCH_CRM_DEMO
             base[birch] = BIRCH_CRM_DEMO
@@ -804,9 +806,10 @@ def test_demo_data_keeps_every_base_row_and_only_adds(default_dir, demo_dir):
             base.remove(gone[0])
             assert demo == base
         if name == "account_snapshots.csv":
-            extra = v2.DEMO_EXTRA_DAILY["A-0001"]
+            # Quarry (A-1006) has one more active person: the decision maker who signed up (2026-12-31)
+            more = {"A-0001": v2.DEMO_EXTRA_DAILY["A-0001"], "A-1006": 1}
             rows = [row.rpartition(",") for row in base]
-            base = [f"{k},{int(n) + extra}" if k.startswith("A-0001,") else f"{k},{n}" for k, _, n in rows]
+            base = [f"{k},{int(n) + more.get(k[:6], 0)}" if n.isdigit() else f"{k},{n}" for k, _, n in rows]
         if name == "owner_assignments.csv":
             gone = [row for row in base if row.startswith("A-0002,CSM-1,")]
             assert len(gone) == 1 and gone[0] not in demo

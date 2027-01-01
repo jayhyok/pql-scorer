@@ -13,13 +13,13 @@ from pathlib import Path
 
 import pytest
 import yaml
+from adoption_on import ADOPTION_CONFIG
 
 from pql_scorer.cli import main
 from pql_scorer.v2 import evaluate as ev
 from pql_scorer.v2 import generate as gen
 from pql_scorer.v2.settings import load_v2_settings, parse_v2_settings
 
-REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
 AS_OF = date(2026, 12, 15)
 # Hot (placeholder rule, 2026-12-28; per segment since 2026-12-29): daily users >= the segment's share of the
 # employee count (20% in every segment of config.yaml), never below its floor (50) nor above its cap (1,000).
@@ -41,12 +41,12 @@ ACME_LAST_SIGNAL = (
 
 @pytest.fixture(scope="module")
 def settings():
-    s = load_v2_settings(REPO_CONFIG)
+    s = load_v2_settings(ADOPTION_CONFIG)
     assert s.as_of == AS_OF  # every concrete date below assumes the placeholder as-of
     return s
 
 
-RAW = yaml.safe_load(REPO_CONFIG.read_text())
+RAW = yaml.safe_load(ADOPTION_CONFIG.read_text())
 
 
 def _seg(v2: dict, label: str) -> dict:
@@ -80,9 +80,9 @@ def _day(offset: int) -> str:
 def fixture_run(tmp_path_factory, settings):
     root = tmp_path_factory.mktemp("day4")
     data, out = root / "data", root / "out"
-    assert main(["generate-v2-data", "--out", str(data), "--config", str(REPO_CONFIG)]) == 0
+    assert main(["generate-v2-data", "--out", str(data), "--config", str(ADOPTION_CONFIG)]) == 0
     before = _snapshot(data)
-    assert main(["evaluate-v2", "--data", str(data), "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    assert main(["evaluate-v2", "--data", str(data), "--out", str(out), "--config", str(ADOPTION_CONFIG)]) == 0
     assert _snapshot(data) == before  # inputs untouched
     return data, out
 
@@ -243,7 +243,8 @@ def test_filler_and_other_fixtures_raise_nothing(fixture_run):
 def test_same_input_gives_identical_outputs(fixture_run, tmp_path):
     data, out = fixture_run
     assert (
-        main(["evaluate-v2", "--data", str(data), "--out", str(tmp_path / "again"), "--config", str(REPO_CONFIG)]) == 0
+        main(["evaluate-v2", "--data", str(data), "--out", str(tmp_path / "again"), "--config", str(ADOPTION_CONFIG)])
+        == 0
     )
     assert _snapshot(tmp_path / "again") == _snapshot(out)
 
@@ -799,12 +800,13 @@ def test_an_output_appearing_midway_is_not_truncated(tmp_path, settings, monkeyp
 def test_cli_exit_codes(tmp_path, capsys):
     folder = _mutate("usage.csv", lambda r: r.append(list(r[0])))(_valid()).write(tmp_path / "bad")
     assert (
-        main(["evaluate-v2", "--data", str(folder), "--out", str(tmp_path / "o1"), "--config", str(REPO_CONFIG)]) == 2
+        main(["evaluate-v2", "--data", str(folder), "--out", str(tmp_path / "o1"), "--config", str(ADOPTION_CONFIG)])
+        == 2
     )
     assert "duplicate usage row" in capsys.readouterr().err
     assert not (tmp_path / "o1").exists()
     good = _valid().write(tmp_path / "good")
-    args = ["evaluate-v2", "--data", str(good), "--out", str(tmp_path / "o2"), "--config", str(REPO_CONFIG)]
+    args = ["evaluate-v2", "--data", str(good), "--out", str(tmp_path / "o2"), "--config", str(ADOPTION_CONFIG)]
     assert main(args) == 0
     assert main(args) == 2  # never replaces an existing output
 
@@ -822,7 +824,7 @@ def test_acme_last_signal_names_the_distinct_date_proxy(fixture_run):
 def _cli_run(tmp_path, b):
     folder = b.write(tmp_path / "in")
     out = tmp_path / "out"
-    assert main(["evaluate-v2", "--data", str(folder), "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    assert main(["evaluate-v2", "--data", str(folder), "--out", str(out), "--config", str(ADOPTION_CONFIG)]) == 0
     return out
 
 
@@ -1072,7 +1074,7 @@ def _cli(builder: Builder, tmp_path: Path) -> Path:
     folder = builder.write(tmp_path / "in")
     before = _snapshot(folder)
     out = tmp_path / "out"
-    assert main(["evaluate-v2", "--data", str(folder), "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
+    assert main(["evaluate-v2", "--data", str(folder), "--out", str(out), "--config", str(ADOPTION_CONFIG)]) == 0
     assert _snapshot(folder) == before  # inputs untouched
     return out
 

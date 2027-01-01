@@ -2,8 +2,9 @@
 
 Every rule here is a placeholder in config.yaml, not verified Wispr policy. Synthetic data only.
 
-* Closed lost pause: an account whose latest Closed Lost is 0 to ``v2.closed_lost_pause_days`` (30) days before
-  as-of, or within a rep's window in the mock CRM, gets no adoption alert and no place on the warm outbound list.
+* Closed lost pause: an account whose latest Closed Lost is 0 to its segment's ``closed_lost_pause_days`` (30)
+  days before as-of, or within the account owner's own window in the mock CRM, once a manager approved it,
+  gets no high-intent, high-fit or adoption alert.
   A new inbound request still routes to the AE (with a stated-need alert for a listed need), and the pause holds.
 * New companies: an unknown sender whose domain no account claims routes by the form's company size to a
   round-robin AE of that segment; a second request from the domain gets the same AE. No account is created.
@@ -16,6 +17,7 @@ import csv
 from pathlib import Path
 
 import pytest
+from adoption_on import ADOPTION_CONFIG
 from test_v2_context import _base, _context, _data, _live, _route, _where, _write_csv
 from test_v2_evaluate import Builder
 from test_v2_inbound import REPO_CONFIG, Data, _config_file, _day, _read
@@ -23,35 +25,36 @@ from test_v2_inbound import REPO_CONFIG, Data, _config_file, _day, _read
 from pql_scorer.cli import main
 from pql_scorer.v2 import evaluate as ev
 from pql_scorer.v2 import generate as gen
-from pql_scorer.v2 import growth as gr
+from pql_scorer.v2 import high_fit as hf
 from pql_scorer.v2 import inbound
 from pql_scorer.v2.settings import ConfigError, load_v2_settings
 
 OPPS = ev.OPPORTUNITIES_FILE
 CRM = "mock_salesforce_accounts.csv"
 SETTINGS = load_v2_settings(REPO_CONFIG)
+ADOPTION_ON = load_v2_settings(ADOPTION_CONFIG)  # the adoption alert is off by default since 2026-12-31
 
 
 # --- the closed lost pause ------------------------------------------------------------------------------------
 
 
-def _hot_account(tmp_path: Path, opps: list[list[str]], window: str | None = None) -> Path:
+def _hot_account(
+    tmp_path: Path, opps: list[list[str]], window: str | None = None, approved: str | None = "yes"
+) -> Path:
     """A-0001: 100 employees (SMB, floor 50) and 50 contacts active every day: an adoption alert unless held."""
     folder = Builder().account(employees="100").contacts(50).write(tmp_path / "data")
     _write_csv(folder / OPPS, ev.OPPORTUNITY_COLUMNS, opps)
-    if window is not None:  # a rep's window: the optional last column of the mock CRM
+    if window is not None:  # the account owner's window and its approval: optional last columns of the mock CRM
         rows = _read(folder, CRM)
-        _write_csv(
-            folder / CRM,
-            [*gen.CRM_COLUMNS, ev.PAUSE_COLUMN],
-            [[r[c] for c in gen.CRM_COLUMNS] + [window] for r in rows],
-        )
+        more = [ev.PAUSE_COLUMN] if approved is None else [ev.PAUSE_COLUMN, ev.PAUSE_APPROVED_COLUMN]
+        values = [window] if approved is None else [window, approved]
+        _write_csv(folder / CRM, [*gen.CRM_COLUMNS, *more], [[r[c] for c in gen.CRM_COLUMNS] + values for r in rows])
     return folder
 
 
 def _adoption(folder: Path) -> tuple[list[dict], dict[str, str]]:
     """(adoption alerts sent, account -> held detail)."""
-    result = ev.evaluate_v2(ev.load_v2_data(folder, SETTINGS), SETTINGS)
+    result = ev.evaluate_v2(ev.load_v2_data(folder, ADOPTION_ON), ADOPTION_ON)
     held = {r["subject"]: r["detail"] for r in result.review if r["reason_code"] == "adoption_alert_held"}
     return result.alerts, held
 
@@ -73,7 +76,7 @@ def test_the_default_pause_is_0_to_30_days_inclusive(tmp_path, days_ago, paused)
 @pytest.mark.parametrize(
     ("days_ago", "window", "paused"),
     [
-        (14, "10", False),  # the rep's window is shorter than the default 30
+        (14, "10", False),  # the owner's window is shorter than the default 30
         (14, "", True),  # blank: the default
         (60, "90", True),  # longer than the default
         (60, "", False),
@@ -83,10 +86,55 @@ def test_the_default_pause_is_0_to_30_days_inclusive(tmp_path, days_ago, paused)
         (5, "0", False),
     ],
 )
-def test_a_reps_window_replaces_the_default(tmp_path, days_ago, window, paused):
+def test_an_owners_approved_window_replaces_the_default(tmp_path, days_ago, window, paused):
     alerts, held = _adoption(_hot_account(tmp_path, [_lost(days_ago)], window=window))
     assert (alerts == [] and "A-0001" in held) is paused
     assert (len(alerts) == 1 and held == {}) is not paused
+
+
+@pytest.mark.parametrize("approved", ["", None], ids=["blank", "no-column"])
+@pytest.mark.parametrize(
+    ("days_ago", "window", "paused"),
+    [(14, "10", True), (5, "0", True), (60, "90", False)],  # as with no window: the segment's 30 days
+)
+def test_a_window_no_manager_approved_is_ignored_and_goes_to_review(tmp_path, days_ago, window, paused, approved):
+    folder = _hot_account(tmp_path, [_lost(days_ago)], window=window, approved=approved)
+    result = ev.evaluate_v2(ev.load_v2_data(folder, ADOPTION_ON), ADOPTION_ON)
+    assert bool(result.alerts) is not paused
+    (row,) = [r for r in result.review if r["reason_code"] == "pause_window_not_approved"]
+    assert (row["queue"], row["subject"]) == ("account_review", "A-0001")
+    assert f"{window}-day closed-lost pause" in row["detail"] and "30 days applies" in row["detail"]
+
+
+def test_an_approved_or_blank_window_makes_no_review_row(tmp_path):
+    for name, window in (("a", "90"), ("b", "")):
+        folder = _hot_account(tmp_path / name, [_lost(5)], window=window)
+        result = ev.evaluate_v2(ev.load_v2_data(folder, ADOPTION_ON), ADOPTION_ON)
+        assert "pause_window_not_approved" not in {r["reason_code"] for r in result.review}
+
+
+@pytest.mark.parametrize("bad", ["no", "true", "Dana"])
+def test_an_approval_is_yes_or_blank(tmp_path, bad):
+    folder = _hot_account(tmp_path, [_lost(5)], window="90", approved=bad)
+    with pytest.raises(ev.V2DataError, match="closed_lost_pause_approved must be yes or blank"):
+        ev.load_v2_data(folder, SETTINGS)
+
+
+def test_the_default_comes_from_the_accounts_segment(tmp_path):
+    def change(v2):
+        v2["adoption_alert"] = True
+        for g, days in zip(v2["segments"], (10, 20, 40, 60), strict=True):
+            g["closed_lost_pause_days"] = days
+
+    settings = load_v2_settings(_config_file(tmp_path / "cfg", change))
+    for n, (employees, days) in enumerate(
+        (("100", 10), ("", 10), ("900", 20), ("3000", 40), ("20000", 60), ("-5", 30))
+    ):
+        for ago, paused in ((days, True), (days + 1, False)):
+            folder = Builder().account(employees=employees).contacts(1).write(tmp_path / f"d{n}-{ago}")
+            _write_csv(folder / OPPS, ev.OPPORTUNITY_COLUMNS, [_lost(ago)])
+            data = ev.load_v2_data(folder, settings)
+            assert (ev.closed_lost_pause(data, "A-0001", settings) is not None) is paused, (employees, ago)
 
 
 @pytest.mark.parametrize("bad", ["abc", "-5", "1.5", "30 days", "+3", "٣"])
@@ -132,6 +180,7 @@ def test_a_paused_account_that_sends_a_listed_need_routes_with_an_alert_and_says
     message = _read(out, "mock_messages.csv")[0]["message"]
     assert f"Closed lost recently: {_day(10)}, Budget" in message
     assert "within the 30-day pause" in message and "this request still comes to you" in message
+    assert "no high-intent or high-fit alert until" in message and "adoption" not in message
 
 
 def test_a_paused_accounts_support_request_still_goes_to_support(tmp_path):
@@ -147,15 +196,24 @@ def demo(tmp_path_factory):
     return folder
 
 
-def test_the_demo_holds_both_paused_accounts_and_leaves_them_off_the_list(tmp_path, demo):
+def test_the_demo_holds_both_paused_accounts_and_sends_no_high_fit_alert(tmp_path, demo):
     alerts, held = _adoption(demo)
     assert not {"A-2018", "A-2019"} & {a["account_id"] for a in alerts}
     assert "(closed lost recently: 2026-12-01, Budget)" in held["A-2018"]  # 14 days: the default 30
     assert "(closed lost recently: 2026-10-16, Timing)" in held["A-2019"]  # 60 days: its rep's 90
-    result = gr.growth_list(ev.load_v2_data(demo, SETTINGS), SETTINGS)
-    left = {r["account_id"]: r["reason"] for r in result.left_off}
-    assert (left["A-2018"], left["A-2019"]) == ("closed_lost_recently", "closed_lost_recently")
-    assert not {"A-2018", "A-2019"} & {r["account_id"] for r in result.listed}
+    data = ev.load_v2_data(demo, SETTINGS)
+    result = ev.evaluate_v2(data, SETTINGS, {})  # the high-intent signals (2026-12-31), nobody having asked
+    held = {r["subject"]: r["detail"] for r in result.review if r["reason_code"] == "signal_alert_held"}
+    assert "(closed lost recently: 2026-12-01, Budget)" in held["A-2018"]
+    assert "(closed lost recently: 2026-10-16, Timing)" in held["A-2019"]
+    assert not {"A-2018", "A-2019"} & {a["account_id"] for a in result.alerts}
+    for aid in ("A-2018", "A-2019"):  # give each a high-fit contact today, so only the pause stops the alert
+        cid = next(c for c, row in data.contacts.items() if row["account_id"] == aid)
+        data.contacts[cid] = {**data.contacts[cid], "title": "VP Operations", "signup": SETTINGS.as_of}
+    result = hf.high_fit_alerts(data, SETTINGS)
+    left = {r["account_id"]: r["reason"].split(";") for r in result.not_alerted}
+    assert "closed_lost_recently" in left["A-2018"] and "closed_lost_recently" in left["A-2019"]
+    assert not {"A-2018", "A-2019"} & {r["account_id"] for r in result.alerts}
 
 
 def test_a_request_from_a_paused_account_does_not_lift_the_pause(tmp_path, demo):
@@ -163,10 +221,12 @@ def test_a_request_from_a_paused_account_does_not_lift_the_pause(tmp_path, demo)
     out = _route(tmp_path, demo, [_live("R1", email, need="SCIM", size="100-499")])
     assert [(r["account_id"], r["owner_id"]) for r in _read(out, "routed.csv")] == [("A-2018", "AE-1")]
     assert [a["account_id"] for a in _read(out, "alerts.csv")] == ["A-2018"]
-    growth = tmp_path / "growth"
-    assert main(["growth-list-v2", "--data", str(demo), "--inbound", str(out), "--out", str(growth)]) == 0
-    left = {r["account_id"]: r["reason"] for r in _read(growth, "left_off.csv")}
-    assert left["A-2018"] == "closed_lost_recently;stated_need_alert_sent"
+    data = ev.load_v2_data(demo, SETTINGS)
+    cid = next(c for c, row in data.contacts.items() if row["account_id"] == "A-2018")
+    data.contacts[cid] = {**data.contacts[cid], "title": "VP Operations", "signup": SETTINGS.as_of}
+    stated = hf.load_stated_need_alerts(out, data)
+    left = {r["account_id"]: r["reason"].split(";") for r in hf.high_fit_alerts(data, SETTINGS, stated).not_alerted}
+    assert left["A-2018"][:2] == ["closed_lost_recently", "stated_need_alert_sent"]
     _, held = _adoption(demo)
     assert "A-2018" in held
 
@@ -192,11 +252,10 @@ def _new(rid, email, size="", need="SCIM", received=1, other=""):
 @pytest.mark.parametrize(
     ("size", "segment", "owner"),
     [
-        ("1-50", "SMB", "AE-1"),
         ("100-499", "SMB", "AE-1"),
         ("500-2499", "MM", "AE-5"),
         ("2500-9999", "Enterprise", "AE-8"),
-        ("10000+", "Strategic", "AE-10"),
+        ("10000+", "Strategic", "AE-11"),
         ("", "SMB", "AE-1"),  # blank: the default segment
     ],
 )
@@ -224,15 +283,15 @@ def test_a_new_company_goes_to_its_segments_round_robin_ae(tmp_path, size, segme
 def test_no_account_is_created_for_a_new_company(tmp_path):
     folder = _data(tmp_path, _segments())
     before = {p.name: p.read_bytes() for p in folder.iterdir()}
-    _route(tmp_path, folder, [_new("R1", "pat@newco.example", size="1-50")])
+    _route(tmp_path, folder, [_new("R1", "pat@newco.example", size="100-499")])
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
 
 
 def test_the_same_new_domain_twice_gets_the_same_ae_and_one_alert(tmp_path):
     rows = [
-        _new("R1", "pat@newco.example", size="1-50", need="SCIM"),
-        _new("R2", "sam@newco.example", size="1-50", need="MDM"),
-        _new("R3", "kim@other-new.example", size="1-50"),  # another new company: the next SMB turn
+        _new("R1", "pat@newco.example", size="100-499", need="SCIM"),
+        _new("R2", "sam@newco.example", size="100-499", need="MDM"),
+        _new("R3", "kim@other-new.example", size="100-499"),  # another new company: the next SMB turn
     ]
     out = _route(tmp_path, _data(tmp_path, _segments()), rows)
     owners = {r["request_id"]: r["owner_id"] for r in _read(out, "routed.csv")}
@@ -244,12 +303,12 @@ def test_the_same_new_domain_twice_gets_the_same_ae_and_one_alert(tmp_path):
 def test_different_sizes_from_one_domain_use_the_earliest_request_and_say_so(tmp_path):
     rows = [
         _new("R1", "pat@newco.example", size="500-2499", received=1),  # MM, but later
-        _new("R2", "sam@newco.example", size="1-50", received=3),  # SMB, the earliest: it decides
+        _new("R2", "sam@newco.example", size="100-499", received=3),  # SMB, the earliest: it decides
     ]
     out = _route(tmp_path, _data(tmp_path, _segments()), rows)
     routed = {r["request_id"]: r for r in _read(out, "routed.csv")}
     assert {rid: r["owner_id"] for rid, r in routed.items()} == {"R1": "AE-1", "R2": "AE-1"}
-    assert "company size 500-2499 here differs from R2's 1-50" in routed["R1"]["reason"]
+    assert "company size 500-2499 here differs from R2's 100-499" in routed["R1"]["reason"]
     assert "the segment and AE come from the earliest request, R2" in routed["R1"]["reason"]
     assert "differs" not in routed["R2"]["reason"]
     assert [a["segment"] for a in _read(out, "alerts.csv")] == ["SMB"]
@@ -305,17 +364,17 @@ def test_new_company_routing_can_be_turned_off(tmp_path):
     assert {r["request_id"]: r["reason_code"] for r in _read(out, "inbound_review.csv")} == {"R1": "no_match"}
 
 
-def test_growth_reads_new_company_alerts_and_the_older_alerts_header(tmp_path, demo):
-    out = _route(tmp_path, demo, [_new("R1", "pat@newco.example", size="1-50")])
-    assert main(["growth-list-v2", "--data", str(demo), "--inbound", str(out), "--out", str(tmp_path / "g")]) == 0
+def test_the_high_fit_command_reads_new_company_alerts_and_the_older_alerts_header(tmp_path, demo):
+    out = _route(tmp_path, demo, [_new("R1", "pat@newco.example", size="100-499")])
+    assert main(["high-fit-alerts-v2", "--data", str(demo), "--inbound", str(out), "--out", str(tmp_path / "g")]) == 0
     old = tmp_path / "old-inbound"
     old.mkdir()
     _write_csv(old / "alerts.csv", inbound.ALERT_COLUMNS_BEFORE_NEW_COMPANIES, [])
-    assert main(["growth-list-v2", "--data", str(demo), "--inbound", str(old), "--out", str(tmp_path / "g2")]) == 0
+    assert main(["high-fit-alerts-v2", "--data", str(demo), "--inbound", str(old), "--out", str(tmp_path / "g2")]) == 0
     bad = tmp_path / "bad-inbound"
     bad.mkdir()
     _write_csv(bad / "alerts.csv", inbound.ALERT_COLUMNS, [["stated_need", "", "AE-1", "SMB", "", "", "R1", "x", ""]])
-    assert main(["growth-list-v2", "--data", str(demo), "--inbound", str(bad), "--out", str(tmp_path / "g3")]) == 2
+    assert main(["high-fit-alerts-v2", "--data", str(demo), "--inbound", str(bad), "--out", str(tmp_path / "g3")]) == 2
 
 
 # --- department ----------------------------------------------------------------------------------------------
@@ -384,15 +443,19 @@ def test_contacts_with_and_without_the_department_column_both_load(tmp_path):
 
 
 def test_the_repo_config_holds_the_new_placeholders():
-    assert (SETTINGS.closed_lost_pause_days, SETTINGS.route_new_company) == (30, True)
+    assert SETTINGS.route_new_company
+    rules = [g.rules for g in SETTINGS.segments] + [SETTINGS.invalid_count_rules]
+    assert [r.closed_lost_pause_days for r in rules] == [30] * 5
 
 
 @pytest.mark.parametrize(
     ("change", "words"),
     [
-        (lambda v2: v2.pop("closed_lost_pause_days"), "closed_lost_pause_days"),
-        (lambda v2: v2.update(closed_lost_pause_days=-1), "closed_lost_pause_days"),
-        (lambda v2: v2.update(closed_lost_pause_days="30"), "closed_lost_pause_days"),
+        (lambda v2: v2["segments"][0].pop("closed_lost_pause_days"), "SMB.*closed_lost_pause_days"),
+        (lambda v2: v2["segments"][1].update(closed_lost_pause_days=-1), "MM.*closed_lost_pause_days"),
+        (lambda v2: v2["segments"][2].update(closed_lost_pause_days="30"), "Enterprise.*closed_lost_pause_days"),
+        (lambda v2: v2["invalid_count_rules"].pop("closed_lost_pause_days"), "invalid_count_rules"),
+        (lambda v2: v2.update(closed_lost_pause_days=30), "closed_lost_pause_days.*replaced"),  # one for all
         (lambda v2: v2.pop("route_new_company"), "route_new_company"),
         (lambda v2: v2.update(route_new_company="yes"), "route_new_company"),
     ],

@@ -6,17 +6,18 @@ missing count were chosen so the fixtures are deterministic and their boundaries
 particular the segment cutoffs are not verified Wispr territories.
 
 **Segments (2026-12-29).** Every v2 alert rule belongs to a segment in ``v2.segments``: a label, an
-employee range, an adoption rule (share, floor, cap), a week-over-week growth signal, and the listed
-needs that make a stated_need alert, plus ``growth_list.max_accounts`` and ``min_share_of_segment_max``
-for the weekly growth list, the warm outbound list (never an alert; ``growth_lookback_days`` is shared). No
-segment name is written in the rule code: ``segment_for`` looks up an account's segment and returns that
-segment's rules, and the evaluator and the inbound matcher both use it. So rules, and the segments
-themselves, change by editing config only.
+employee range, an adoption rule (share, floor, cap; used only when ``adoption_alert`` is true), a
+week-over-week growth signal, the listed needs that make a stated_need alert, and the ``meaningful_signal``
+rules behind the high-intent alert (2026-12-31). ``high_fit`` has each segment's share of high-fit accounts
+and says whether any new sign-up there alerts; the high-fit contact titles are shared. No segment name is written in the
+rule code: ``segment_for`` looks up
+an account's segment and returns that segment's rules, and the evaluator and the inbound matcher both use
+it. So rules, and the segments themselves, change by editing config only.
 
 Employee counts come in as raw text, so they can be missing or invalid. ``classify_employee_count``
 says which. A missing count takes the configured default segment (``missing_employee_segment``) and
 all its rules, but keeps the status "missing" and no employee number. An invalid count never gets a
-segment; it gets ``invalid_count_rules`` (an adoption cap, a growth signal and its alert needs).
+segment; it gets ``invalid_count_rules`` (an adoption cap, a growth signal, its alert needs and signals).
 """
 
 from __future__ import annotations
@@ -45,6 +46,9 @@ REPLACED_KEYS = {  # v2 keys from before the segments list; a config that still 
     "hot_any_size_min_daily_users": "each segment's adoption.cap and invalid_count_rules.adoption.cap",
     "signal_min_wow_growth": "each segment's growth.min_wow_growth and invalid_count_rules.growth",
     "stated_needs": "stated_need_list (the master list) and each segment's stated_need_alerts",
+    "closed_lost_pause_days": "each segment's (and invalid_count_rules') closed_lost_pause_days",
+    "growth_lookback_days": "high_fit_contact_titles and each segment's high_fit (sign-ups, not 90-day growth, alert)",
+    "warm_outbound": "high_fit_contact_titles and each segment's high_fit (real-time alerts, not a list)",
     "hot_small_org_under_employees": "the 50 floor (each segment's adoption.floor)",
     "hot_small_org_min_daily_users": "the 50 floor (each segment's adoption.floor)",
     "hot_min_daily_active_one_team": "the adoption rule (each segment's adoption block)",
@@ -71,10 +75,19 @@ class SegmentRules:
     cap: int  # adoption: never more than this; this many daily users is hot whatever the size
     min_wow_growth: float  # growth signal: words up at least this much week over week (never an alert)
     stated_need_alerts: tuple[str, ...]  # listed needs that make a stated_need alert in this segment
-    growth_list_max: int | None = None  # accounts per AE on the weekly growth list; None: invalid_count_rules
-    # The warm outbound list's size filter (2026-12-29, a placeholder): listed only at or above this many employees,
-    # ceil(min_share_of_segment_max x the segment's max). None: no minimum (or invalid_count_rules).
-    growth_list_min_employees: int | None = None
+    # The high-intent signals (2026-12-31, placeholders).
+    click_window_days: int = 0  # admin_clicks: clicks in this many days, inclusive, ending on as-of
+    click_features: tuple[str, ...] = ()  # admin_clicks: the Enterprise features that count
+    min_workspaces: int = 0  # workspaces: at least this many ...
+    min_active_people: int = 0  # ... each with at least this many people active in the active window
+    spread_window_days: int = 0  # adoption_spread: sign-ups in this many days, inclusive, ending on as-of
+    min_new_people: int = 0  # adoption_spread: at least this many of them outside the first workspace
+    move_window_days: int = 0  # champion_move: the new sign-up is in this many days
+    min_drop: Fraction = Fraction(1)  # usage_dip: this share fewer words than the week before, or more
+    dip_min_people: int = 0  # usage_dip: the workspace had at least this many active people the week before
+    high_fit_share: Fraction | None = None  # high-fit accounts: the top share by employee count; None: invalid count
+    account_signups: bool = False  # any new user or workspace at a high-fit account alerts, not only a contact
+    closed_lost_pause_days: int = 0  # a Closed Lost this many days before as-of, or fewer, pauses the account
 
 
 @dataclass(frozen=True)
@@ -109,7 +122,6 @@ class V2Settings:
     active_window_days: int
     daily_active_min_days: int
     wow_interval_days: int
-    growth_lookback_days: int  # growth list: compare with the newest snapshot at least this old (placeholder)
     segments: tuple[Segment, ...]  # placeholders; upward from 1, no gaps or overlaps, the last open-ended
     invalid_count_rules: SegmentRules  # for an invalid count, which has no segment
     missing_employee_segment: str  # placeholder default segment for a blank count; one of the labels
@@ -129,8 +141,12 @@ class V2Settings:
     expansion_help_topics: tuple[str, ...] = ()
     expansion_keywords: tuple[str, ...] = ()  # lower-cased
     # 2026-12-31 (placeholders; see config.yaml).
-    closed_lost_pause_days: int = 0  # a Closed Lost this many days before as-of, or fewer, pauses the account
     route_new_company: bool = False  # an unknown sender on a domain no account claims routes by the form's size
+    adoption_alert: bool = False  # the daily-use alert; off since the high-intent signals replaced it
+    high_fit_titles: tuple[str, ...] = ()  # high-fit contacts: whole words in the title, lower-cased
+    request_types: tuple[str, ...] = ()  # the example requests' allowed request types
+    small_org_segment: str = ""  # "" when the small-org rule is off
+    small_org_under: int = 0  # a Talk to Sales request from fewer employees than this goes to no rep
 
     @property
     def employee_bands(self) -> tuple[EmployeeBand, ...]:
@@ -176,10 +192,15 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         if old in block:
             errors.append(f"v2.{old} was replaced by {now}; remove it.")
     wow = _int(block, "wow_interval_days", errors, 1, 365)
-    lookback = _int(block, "growth_lookback_days", errors, 1, 3650)
+    adoption_alert = _bool(block, "adoption_alert", errors)
+    titles = tuple(
+        dict.fromkeys(" ".join(t.split()).casefold() for t in _text_list(block, "high_fit_contact_titles", errors))
+    )
+    request_types = _text_list(block, "request_types", errors)
     needs, other = _stated_need_list(block.get("stated_need_list"), block.get("stated_need_other"), errors)
     segments = _segments(block.get("segments"), needs, other, errors)
     labels = [g.label for g in segments]
+    small_segment, small_under = _small_orgs(block, labels, errors)
     missing_segment = block.get("missing_employee_segment")
     if not isinstance(missing_segment, str) or missing_segment not in labels:
         errors.append(
@@ -200,7 +221,6 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
     if unknown_topics:
         errors.append(f"v2.expansion_help_topics: {unknown_topics!r} are not form_options.help_topic options.")
     expansion_words = tuple(" ".join(w.split()).casefold() for w in _text_list(block, "expansion_keywords", errors))
-    pause_days = _int(block, "closed_lost_pause_days", errors, 0, 3650)
     new_company = _bool(block, "route_new_company", errors)
 
     personal = raw.get("personal_domains")
@@ -215,7 +235,6 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         active_window_days=window,
         daily_active_min_days=min_days,
         wow_interval_days=wow,
-        growth_lookback_days=lookback,
         segments=segments,
         invalid_count_rules=invalid_rules,
         missing_employee_segment=missing_segment,
@@ -232,8 +251,12 @@ def parse_v2_settings(raw: object, source: str = "config") -> V2Settings:
         loss_reasons=loss_reasons,
         expansion_help_topics=expansion_topics,
         expansion_keywords=expansion_words,
-        closed_lost_pause_days=pause_days,
         route_new_company=new_company,
+        adoption_alert=adoption_alert,
+        high_fit_titles=titles,
+        request_types=request_types,
+        small_org_segment=small_segment,
+        small_org_under=small_under,
     )
 
 
@@ -260,6 +283,20 @@ def _form_options(raw: object, errors: list[str]) -> dict:
         errors.append(f"v2.form_options: expected exactly {', '.join(FORM_FIELDS)}, got {raw!r}.")
         return {}
     return {key: _text_list(raw, key, errors, f"v2.form_options.{key}") for key in FORM_FIELDS}
+
+
+def _small_orgs(block: dict, labels: list[str], errors: list[str]) -> tuple[str, int]:
+    """(segment, under_employees) for the small-org rule on Talk to Sales requests; null turns it off."""
+    where = "v2.small_orgs"
+    raw = block.get("small_orgs", "")
+    if raw is None:
+        return "", 0
+    if not isinstance(raw, dict) or set(raw) != {"segment", "under_employees"}:
+        errors.append(f"{where}: expected exactly segment and under_employees, or null, got {raw!r}.")
+        return "", 0
+    if raw["segment"] not in labels:
+        errors.append(f"{where}.segment: expected one of the segment labels {labels}, got {raw['segment']!r}.")
+    return str(raw["segment"]), _int(raw, "under_employees", errors, 2, 1_000_000, where)
 
 
 def _bool(block: dict, key: str, errors: list[str]) -> bool:
@@ -317,7 +354,17 @@ def _segments(raw: object, needs: tuple[str, ...], other: str, errors: list[str]
     if not isinstance(raw, list) or not raw:
         errors.append(f"{where}: expected a non-empty list of segments.")
         return ()
-    keys = {"label", "min", "max", "adoption", "growth", "stated_need_alerts", "growth_list"}
+    keys = {
+        "label",
+        "min",
+        "max",
+        "adoption",
+        "growth",
+        "stated_need_alerts",
+        "meaningful_signal",
+        "high_fit",
+        "closed_lost_pause_days",
+    }
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
             errors.append(f"{where}[{i}]: expected a mapping.")
@@ -332,7 +379,7 @@ def _segments(raw: object, needs: tuple[str, ...], other: str, errors: list[str]
         return ()
     segments = []
     for band, item in zip(bands, raw, strict=True):
-        rules = _rule_block(item, f"{where}[{band.label}]", band.label, needs, other, errors, band.max_employees)
+        rules = _rule_block(item, f"{where}[{band.label}]", band.label, needs, other, errors)
         segments.append(Segment(band, rules))
     return tuple(segments)
 
@@ -344,19 +391,19 @@ def _rule_block(
     needs: tuple[str, ...],
     other: str,
     errors: list[str],
-    segment_max: int | None = None,
 ) -> SegmentRules:
     """A segment's rules (``label`` set: adoption share, floor and cap) or invalid_count_rules (``label`` None:
     adoption cap only, since an invalid count has no size to take a share of)."""
     empty = SegmentRules(label, None, None, 0, 0.0, ())
     if not isinstance(raw, dict):
-        errors.append(f"{where}: expected adoption, growth and stated_need_alerts.")
+        errors.append(f"{where}: expected adoption, growth, stated_need_alerts and meaningful_signal.")
         return empty
-    for block in ("adoption", "growth", "stated_need_alerts"):
+    blocks = ("adoption", "growth", "stated_need_alerts", "meaningful_signal", "closed_lost_pause_days")
+    for block in blocks:
         if block not in raw:
             errors.append(f"{where}: missing {block}.")
-    if label is None and set(raw) != {"adoption", "growth", "stated_need_alerts"}:
-        errors.append(f"{where}: expected exactly adoption, growth and stated_need_alerts.")
+    if label is None and set(raw) != set(blocks):
+        errors.append(f"{where}: expected exactly {', '.join(blocks)}.")
     adoption = raw.get("adoption")
     want = {"share", "floor", "cap"} if label is not None else {"cap"}
     share = floor = None
@@ -400,32 +447,75 @@ def _rule_block(
         if len(set(folded)) != len(folded):
             errors.append(f"{where}.stated_need_alerts: needs must be unique; got {alert_needs!r}.")
         chosen = tuple(n for n in alert_needs if isinstance(n, str))
-    growth_list_max = min_employees = None
-    if label is not None:  # invalid_count_rules has none: an invalid count is left off the growth list
-        listing = raw.get("growth_list")
-        want = {"max_accounts", "min_share_of_segment_max"}
-        if not isinstance(listing, dict) or set(listing) != want:
-            errors.append(f"{where}.growth_list: expected exactly {sorted(want)}, got {listing!r}.")
+    signal_rules = _signal_rules(raw.get("meaningful_signal"), f"{where}.meaningful_signal", errors)
+    high_fit, any_signup = None, False
+    if label is not None:  # invalid_count_rules has none: an invalid count makes no high-fit alert
+        raw_fit = raw.get("high_fit")
+        if not isinstance(raw_fit, dict) or set(raw_fit) != {"account_share", "account_signups"}:
+            errors.append(f"{where}.high_fit: expected exactly account_share and account_signups, got {raw_fit!r}.")
         else:
-            growth_list_max = _int(listing, "max_accounts", errors, 1, 10_000, f"{where}.growth_list")
-            min_employees = _min_employees(listing["min_share_of_segment_max"], segment_max, where, errors)
-    return SegmentRules(label, share, floor, cap, min_growth, chosen, growth_list_max, min_employees)
+            high_fit = _share(raw_fit["account_share"], f"{where}.high_fit.account_share", errors)
+            any_signup = raw_fit["account_signups"]
+            if not isinstance(any_signup, bool):
+                errors.append(f"{where}.high_fit.account_signups: expected true or false, got {any_signup!r}.")
+    pause_days = _int(raw, "closed_lost_pause_days", errors, 0, 3650, where) if "closed_lost_pause_days" in raw else 0
+    return SegmentRules(
+        label,
+        share,
+        floor,
+        cap,
+        min_growth,
+        chosen,
+        *signal_rules,
+        high_fit_share=high_fit,
+        account_signups=any_signup,
+        closed_lost_pause_days=pause_days,
+    )
 
 
-def _min_employees(value: object, segment_max: int | None, where: str, errors: list[str]) -> int | None:
-    """The warm outbound list's size minimum: ceil(share x the segment's max), worked out exactly (0.5 of 499 is
-    250). None (null) means no minimum; a segment with no max can only have none."""
-    key = f"{where}.growth_list.min_share_of_segment_max"
-    if value is None:
-        return None
+def _share(value: object, where: str, errors: list[str]) -> Fraction:
+    """A share above 0 and at most 1, exactly as configured."""
     ok = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
     if not ok or not 0 < value <= 1:
-        errors.append(f"{key}: expected null or a number above 0 and at most 1, got {value!r}.")
-        return None
-    if segment_max is None:
-        errors.append(f"{key}: this segment has no max to take a share of; use null (no minimum).")
-        return None
-    return math.ceil(Fraction(str(value)) * segment_max)
+        errors.append(f"{where}: expected a number above 0 and at most 1, got {value!r}.")
+        return Fraction(1)
+    return Fraction(str(value))
+
+
+SIGNAL_KEYS = {  # each segment's meaningful_signal block: every signal and its settings
+    "admin_clicks": {"window_days", "features"},
+    "workspaces": {"min_workspaces", "min_active_people"},
+    "adoption_spread": {"window_days", "min_new_people"},
+    "champion_move": {"window_days"},
+    "usage_dip": {"min_drop", "min_active_people"},
+}
+
+
+def _signal_rules(raw: object, where: str, errors: list[str]) -> tuple:
+    """The values of a rule block's ``meaningful_signal``, in ``SegmentRules`` order (2026-12-31, placeholders)."""
+    empty = (0, (), 0, 0, 0, 0, 0, Fraction(1), 0)
+    if not isinstance(raw, dict) or set(raw) != set(SIGNAL_KEYS):
+        errors.append(f"{where}: expected exactly {sorted(SIGNAL_KEYS)}, got {raw!r}.")
+        return empty
+    for name, keys in SIGNAL_KEYS.items():
+        if not isinstance(raw[name], dict) or set(raw[name]) != keys:
+            errors.append(f"{where}.{name}: expected exactly {sorted(keys)}, got {raw[name]!r}.")
+            return empty
+
+    def whole(name: str, key: str, high: int) -> int:
+        return _int(raw[name], key, errors, 1, high, f"{where}.{name}")
+
+    return (
+        whole("admin_clicks", "window_days", 365),
+        _text_list(raw["admin_clicks"], "features", errors, f"{where}.admin_clicks.features"),
+        whole("workspaces", "min_workspaces", 10_000),
+        whole("workspaces", "min_active_people", 1_000_000),
+        whole("adoption_spread", "window_days", 365),
+        whole("adoption_spread", "min_new_people", 1_000_000),
+        whole("champion_move", "window_days", 365),
+        _share(raw["usage_dip"]["min_drop"], f"{where}.usage_dip.min_drop", errors),
+        whole("usage_dip", "min_active_people", 1_000_000),
+    )
 
 
 def segment_for(value: object, s: V2Settings) -> tuple[SizeCheck, SegmentRules]:

@@ -12,7 +12,16 @@ the input files are never modified, and no existing output is replaced.
   looked up with ``settings.segment_for`` (the same lookup the inbound matcher uses); no segment name is
   written here. A missing count takes the default segment and all its rules; an invalid count has no
   segment and gets ``v2.invalid_count_rules``.
-* **Adoption ("hot" in the code; placeholder rule from 2026-12-28).** Count the account's distinct known
+* **High-intent signals, the secondary alert (``meaningful_signal`` in the files; 2026-12-31, placeholders).** See
+  ``signals.py``: an admin clicked an Enterprise feature and nobody has asked for Sales since, several active
+  workspaces, sign-ups past the first workspace, a heavy user or admin who moved here, or a usage dip. One alert per
+  account names every signal with its evidence and dates, and
+  goes to the account's AE. Everything that holds an adoption alert holds it (an open opportunity, a Closed Won, the
+  closed lost pause, owner and identity problems), and so does any invalid size. ``signals.csv`` has one row per
+  signal, sent or held. It needs the optional workspace, admin and click files, and the requests for ``admin_clicks``.
+* **Adoption ("hot" in the code; placeholder rule from 2026-12-28; off by default since 2026-12-31).** It runs only
+  with ``v2.adoption_alert: true``. Off, daily users are still counted as context, and the adoption columns of
+  ``account_metrics.csv`` say "off". On, count the account's distinct known
   contacts each active on at least ``daily_active_min_days`` (10) distinct dates in the inclusive ``active_window_days``
   (14) days ending on as-of, across every team (a blank team counts). The account is hot when that count
   is at least its segment's ``adoption.share`` of the employee count (20% in every segment in config),
@@ -26,15 +35,16 @@ the input files are never modified, and no existing output is replaced.
   the reason name the segment. Output text says "adoption" everywhere (review codes ``adoption_alert_held``
   and ``possible_adoption_held``, metrics ``adoption_rule``, ``adoption_threshold`` and ``adoption``, and
   the mock CRM last signal); internal code names still say "hot".
-* **Snapshots (2026-12-29).** ``account_snapshots.csv`` holds weekly active people per account, for the
-  growth list (``growth.py``). The loader checks it; an as-of snapshot must equal the account's active
+* **Snapshots (2026-12-29).** ``account_snapshots.csv`` holds weekly active people per account, for a
+  growth rule that is gone. The loader checks it; an as-of snapshot must equal the account's active
   contacts. The evaluator itself never reads it: growth makes no alert.
 * **Signal (no alert).** Words in the trailing ``wow_interval_days`` (7) days up at least the segment's
   ``growth.min_wow_growth`` (20%) on the 7 days before. A zero earlier interval means "no baseline",
   never growth. A signal parks size tier, last signal and date in the mock CRM output.
 * **Closed lost pause (2026-12-31, a placeholder).** An account that can be sold to whose latest Closed Lost is 0
-  to ``v2.closed_lost_pause_days`` (30) days before as-of, or within a rep's window (the mock CRM's optional
-  ``closed_lost_pause_days``; 0 means no pause), has its adoption alert held ("closed lost recently: date,
+  to its segment's ``closed_lost_pause_days`` (30) days before as-of, or within the account owner's own window (the
+  mock CRM's optional ``closed_lost_pause_days``; 0 means no pause) once a manager approved it
+  (``closed_lost_pause_approved``), has its adoption alert held ("closed lost recently: date,
   reason"). See ``closed_lost_pause``.
 * **Owner from another segment (2026-12-29).** Each Sales owner in ``owners.csv`` covers one segment. When
   the account's one current Sales owner covers a different segment (including a label the config no longer
@@ -77,8 +87,8 @@ holds for the synthetic generator, which writes every active day. It is **not** 
 that may be partial (missed days, sampled users, late-arriving rows): there, absence can't prove zero
 activity, so counts and growth could be understated and a zero baseline could be an export gap.
 
-**Output.** Four CSVs in a new folder that this run creates (it must not exist yet) outside the input
-folder and its subfolders. Files are created exclusively. The four files are written one at a time,
+**Output.** Five CSVs in a new folder that this run creates (it must not exist yet) outside the input
+folder and its subfolders. Files are created exclusively. The five files are written one at a time,
 not as one atomic unit: if a write fails partway, the error names every file already created
 (the last may be incomplete) and nothing is deleted.
 """
@@ -93,6 +103,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from pql_scorer.v2 import generate as gen
+from pql_scorer.v2 import signals as sig
 from pql_scorer.v2.settings import (
     HOT_ANY_SIZE,
     HOT_COUNT_ONLY,
@@ -110,11 +121,16 @@ from pql_scorer.v2.settings import (
 
 INPUT_FILES = {name: columns for name, columns in gen.FILES.items() if name != "_expected.csv"}  # never read
 # Other headers that still load (2026-12-31): contacts.csv from before the department column, and the mock CRM with
-# a rep's closed-lost pause window. A column a file doesn't have reads as blank.
+# an account owner's closed-lost pause window and a manager's approval of it. A column a file doesn't have reads as
+# blank.
 PAUSE_COLUMN = "closed_lost_pause_days"
+PAUSE_APPROVED_COLUMN = "closed_lost_pause_approved"  # yes, or blank: the window is ignored and goes to review
 ALSO_ACCEPTED = {
     "contacts.csv": [[c for c in gen.CONTACTS_COLUMNS if c != "department"]],
-    "mock_salesforce_accounts.csv": [[*gen.CRM_COLUMNS, PAUSE_COLUMN]],
+    "mock_salesforce_accounts.csv": [
+        [*gen.CRM_COLUMNS, PAUSE_COLUMN],
+        [*gen.CRM_COLUMNS, PAUSE_COLUMN, PAUSE_APPROVED_COLUMN],
+    ],
 }
 UNTRUSTED = "untrusted"  # a metric that may be inflated by duplicate identities: not a confirmed value
 IDENTITY_DEPENDENT = (  # metrics columns that depend on counting distinct people or their usage
@@ -137,14 +153,28 @@ OPPORTUNITY_COLUMNS = ["account_id", "outcome", "close_date", "loss_reason"]
 OUTCOMES = ("Open", "Closed Won", "Closed Lost")
 PLANS_FILE = "contact_plans.csv"
 PLAN_COLUMNS = ["contact_id", "plan"]
+# Optional inputs for the high-intent signals (2026-12-31, --demo only). A signal whose files are missing does
+# not run. One workspace per contact, because usage.csv doesn't say which workspace it was in.
+WORKSPACES_FILE = "workspaces.csv"
+WORKSPACE_COLUMNS = ["contact_id", "account_id", "workspace_id", "workspace_name"]
+ADMINS_FILE = "workspace_admins.csv"
+ADMIN_COLUMNS = ["workspace_id", "contact_id"]
+CLICKS_FILE = "click_events.csv"
+CLICK_COLUMNS = ["contact_id", "date", "feature"]
+MOVES_FILE = "person_moves.csv"  # the same person's contact at an old and at a new company
+MOVE_COLUMNS = ["old_contact_id", "new_contact_id"]
 # Account status from the opportunities, in this order (2026-12-30, the user's rule; assumptions): any Open
 # opportunity is an existing sales conversation; otherwise any Closed Won is an Enterprise customer, handed to a
-# customer engagement manager (no churn data); otherwise the account can be sold to and every rule works as before.
+# CSM (no churn data); otherwise the account can be sold to and every rule works as before.
 OPEN_OPPORTUNITY = "open_opportunity"
 ENTERPRISE_CUSTOMER = "enterprise_customer"
 SELLABLE = "sellable"
 STATUS_LABEL = {OPEN_OPPORTUNITY: "open opportunity", ENTERPRISE_CUSTOMER: "Enterprise customer"}
-CLOSED_LOST_RECENTLY = "closed_lost_recently"  # 2026-12-31: the closed lost pause (warm outbound reason)
+CLOSED_LOST_RECENTLY = "closed_lost_recently"  # 2026-12-31: the closed lost pause (a reason for no high-fit alert)
+
+ADOPTION = "adoption"  # alert values
+MEANINGFUL_SIGNAL = "meaningful_signal"
+OFF = "off"  # the adoption columns in account_metrics.csv while the adoption alert is off
 
 ALERTS_COLUMNS = ["account_id", "account_name", "alert", "owner_id", "segment", "reason", "as_of"]
 REVIEW_COLUMNS = ["queue", "subject", "reason_code", "detail"]
@@ -172,11 +202,24 @@ METRICS_COLUMNS = [
     "signal",
     "identity_status",
 ]
+SIGNALS_COLUMNS = [  # signals.csv (2026-12-31): one row per account and signal found
+    "account_id",
+    "account_name",
+    "segment",
+    "owner_id",
+    "signal",
+    "first_date",
+    "last_date",
+    "evidence",
+    "alert",
+    "held_because",
+]
 OUTPUT_FILES = {
     "alerts.csv": ALERTS_COLUMNS,
     "review_queue.csv": REVIEW_COLUMNS,
     "mock_crm_updates.csv": CRM_OUT_COLUMNS,
     "account_metrics.csv": METRICS_COLUMNS,
+    "signals.csv": SIGNALS_COLUMNS,
 }
 
 
@@ -190,7 +233,7 @@ class V2DataError(ValueError):
 @dataclass
 class V2Data:
     accounts: dict[str, dict]  # account_id -> {account_name, employee_count}
-    contacts: dict[str, dict]  # contact_id -> {account_id, email, team, signup}
+    contacts: dict[str, dict]  # contact_id -> {account_id, email, team, department, title, signup}
     usage: list[tuple[str, date, int]]  # (contact_id, date, words), one row per contact per date
     owners: dict[str, str]  # owner_id -> role
     owner_segments: dict[str, str]  # owner_id -> the one segment a Sales owner covers ("" for CS)
@@ -200,7 +243,13 @@ class V2Data:
     snapshots: dict[str, list[tuple[date, int]]] = field(default_factory=dict)  # account_id -> weekly, oldest first
     opportunities: dict[str, list[dict]] = field(default_factory=dict)  # account_id -> {outcome, close, loss_reason}
     plans: dict[str, str] | None = None  # contact_id -> plan; None: no plans file (display only)
-    pause_windows: dict[str, int] = field(default_factory=dict)  # account_id -> a rep's closed lost pause, in days
+    pause_windows: dict[str, int] = field(default_factory=dict)  # account_id -> its owner's approved pause, in days
+    unapproved_windows: dict[str, int] = field(default_factory=dict)  # the same with no manager approval: ignored
+    # The high-intent signal files (2026-12-31); None: that file isn't in the data.
+    workspaces: dict[str, dict] | None = None  # workspace_id -> {name, account_id, contacts}
+    admins: set[str] | None = None  # contact_ids who are admin of their workspace
+    clicks: list[tuple[str, date, str]] | None = None  # (contact_id, date, feature)
+    moves: list[tuple[str, str]] | None = None  # (old contact_id, new contact_id)
 
 
 def account_status(data: V2Data, account_id: str) -> tuple[str, dict | None]:
@@ -227,18 +276,24 @@ def last_closed_lost(data: V2Data, account_id: str) -> dict | None:
 def closed_lost_pause(data: V2Data, account_id: str, s: V2Settings) -> dict | None:
     """The latest Closed Lost when it pauses the account (2026-12-31, a placeholder rule), else None. Paused: the
     account can be sold to (an Open opportunity or a Closed Won comes first), and its latest Closed Lost is 0 to N
-    days before as-of, where N is the rep's window in the mock CRM (``closed_lost_pause_days``) or else
-    ``v2.closed_lost_pause_days``. A window of 0 means no pause. The result adds ``window`` and ``until``."""
+    days before as-of, where N is the account owner's manager-approved window in the mock CRM
+    (``closed_lost_pause_days``) or else its segment's ``closed_lost_pause_days``. A window of 0
+    means no pause. The result adds ``window`` and ``until``."""
     if account_status(data, account_id)[0] != SELLABLE:
         return None
     lost = last_closed_lost(data, account_id)
     if lost is None:
         return None
-    rep = data.pause_windows.get(account_id)
-    window = s.closed_lost_pause_days if rep is None else rep
+    own = data.pause_windows.get(account_id)
+    window = default_pause_days(data, account_id, s) if own is None else own
     if window <= 0 or not 0 <= (s.as_of - lost["close"]).days <= window:
         return None
-    return {**lost, "window": window, "rep_window": rep is not None, "until": lost["close"] + timedelta(days=window)}
+    return {**lost, "window": window, "own_window": own is not None, "until": lost["close"] + timedelta(days=window)}
+
+
+def default_pause_days(data: V2Data, account_id: str, s: V2Settings) -> int:
+    """The closed-lost pause of the account's segment (a missing count: the default segment's)."""
+    return segment_for(data.accounts[account_id]["employee_count"], s)[1].closed_lost_pause_days
 
 
 def pause_text(pause: dict) -> str:
@@ -299,6 +354,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
 
     crm: dict[str, dict] = {}
     pause_windows: dict[str, int] = {}
+    unapproved_windows: dict[str, int] = {}
     for where, r in rows["mock_salesforce_accounts.csv"]:
         aid = _known(r["account_id"], accounts, where, "account_id")
         if aid in crm:
@@ -307,11 +363,14 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             if r[column].strip() and _date(r[column], where, column) > as_of:
                 raise V2DataError(f"{where}: {column} {r[column].strip()} is after as-of {as_of}.")
         crm[aid] = {k: r[k] for k in ("size_tier", "last_signal", "last_signal_date", "signed_date")}
-        window = r[PAUSE_COLUMN].strip()  # a rep's closed lost pause (2026-12-31); blank: the config's default
+        window = r[PAUSE_COLUMN].strip()  # the account owner's pause (2026-12-31); blank: the segment's default
         if window and not (window.isascii() and window.isdigit()):
             raise V2DataError(f"{where}: {PAUSE_COLUMN} must be blank or a whole number of days, got {window!r}.")
+        approved = r[PAUSE_APPROVED_COLUMN].strip()
+        if approved not in ("", "yes"):
+            raise V2DataError(f"{where}: {PAUSE_APPROVED_COLUMN} must be yes or blank, got {approved!r}.")
         if window:
-            pause_windows[aid] = int(window)
+            (pause_windows if approved else unapproved_windows)[aid] = int(window)
 
     contacts: dict[str, dict] = {}
     for where, r in rows["contacts.csv"]:
@@ -328,6 +387,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             "email": r["email"],
             "team": r["team"].strip(),
             "department": r["department"].strip(),  # 2026-12-31: a field on the contact, display only
+            "title": r["title"].strip(),  # 2026-12-31: read by the high-fit signals only
             "signup": signup,
         }
 
@@ -348,7 +408,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             raise V2DataError(f"{where}: words_dictated must be a whole number of at least 0, got {words!r}.")
         usage.append((cid, day, int(words)))
 
-    # Snapshots (2026-12-29, for the growth list): an as-of row must equal the evaluator's active contacts,
+    # Snapshots (2026-12-29): an as-of row must equal the evaluator's active contacts,
     # counted the same way (known contacts active at least once in the window).
     window_start = as_of - timedelta(days=settings.active_window_days - 1)
     active_now: dict[str, set[str]] = defaultdict(set)
@@ -373,6 +433,7 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
             )
         snapshots[aid].append((day, int(value)))
 
+    workspaces = _workspaces(folder, accounts, contacts)
     return V2Data(
         accounts,
         contacts,
@@ -386,6 +447,11 @@ def load_v2_data(data_dir: Path | str, settings: V2Settings) -> V2Data:
         _opportunities(folder, accounts, as_of, settings),
         _plans(folder, contacts, settings),
         pause_windows,
+        unapproved_windows,
+        workspaces,
+        _admins(folder, workspaces),
+        _clicks(folder, contacts, as_of),
+        _moves(folder, contacts),
     )
 
 
@@ -432,6 +498,82 @@ def _plans(folder: Path, contacts: dict, s: V2Settings) -> dict[str, str] | None
     if missing:
         raise V2DataError(f"{folder / PLANS_FILE}: no plan for {len(missing)} contact(s), such as {missing[0]}.")
     return plans
+
+
+def _workspaces(folder: Path, accounts: dict, contacts: dict) -> dict[str, dict] | None:
+    """The optional workspaces file: one row per contact in a workspace. A workspace has one name and one account,
+    its contacts belong to that account, and a contact is in one workspace only."""
+    if not (folder / WORKSPACES_FILE).exists():
+        return None
+    out: dict[str, dict] = {}
+    placed: set[str] = set()
+    for where, r in _read(folder, WORKSPACES_FILE, WORKSPACE_COLUMNS):
+        cid = _known(r["contact_id"], contacts, where, "contact_id")
+        aid = _known(r["account_id"], accounts, where, "account_id")
+        wid = _required(r["workspace_id"], where, "workspace_id")
+        name = _required(r["workspace_name"], where, "workspace_name")
+        if contacts[cid]["account_id"] != aid:
+            linked = contacts[cid]["account_id"] or "no account"
+            raise V2DataError(f"{where}: {cid} belongs to {linked}, not {aid}.")
+        if cid in placed:
+            raise V2DataError(f"{where}: {cid} is already in a workspace; usage can't be split between two.")
+        placed.add(cid)
+        space = out.setdefault(wid, {"name": name, "account_id": aid, "contacts": []})
+        if (space["name"], space["account_id"]) != (name, aid):
+            raise V2DataError(f"{where}: workspace {wid} is {space['name']!r} on {space['account_id']} above.")
+        space["contacts"].append(cid)
+    return out
+
+
+def _admins(folder: Path, workspaces: dict[str, dict] | None) -> set[str] | None:
+    """The optional admins file: each admin is a contact in that workspace. It needs the workspaces file."""
+    if not (folder / ADMINS_FILE).exists() or workspaces is None:
+        return None
+    out: set[str] = set()
+    for where, r in _read(folder, ADMINS_FILE, ADMIN_COLUMNS):
+        wid = _known(r["workspace_id"], workspaces, where, "workspace_id")
+        cid = r["contact_id"].strip()
+        if cid not in workspaces[wid]["contacts"]:
+            raise V2DataError(f"{where}: contact_id {r['contact_id']!r} is not in workspace {wid}.")
+        if cid in out:
+            raise V2DataError(f"{where}: a second admin row for {cid}.")
+        out.add(cid)
+    return out
+
+
+def _clicks(folder: Path, contacts: dict, as_of: date) -> list[tuple[str, date, str]] | None:
+    """The optional click events: any contact, any feature (only an admin's click on a feature in the segment's
+    list counts). A click after as-of, or before its contact signed up, stops the run."""
+    if not (folder / CLICKS_FILE).exists():
+        return None
+    out = []
+    for where, r in _read(folder, CLICKS_FILE, CLICK_COLUMNS):
+        cid = _known(r["contact_id"], contacts, where, "contact_id")
+        day = _date(r["date"], where, "date")
+        if day > as_of:
+            raise V2DataError(f"{where}: a click dated {day} is after as-of {as_of}.")
+        if day < contacts[cid]["signup"]:
+            raise V2DataError(f"{where}: a click dated {day} is before {cid} signed up ({contacts[cid]['signup']}).")
+        out.append((cid, day, _required(r["feature"], where, "feature")))
+    return out
+
+
+def _moves(folder: Path, contacts: dict) -> list[tuple[str, str]] | None:
+    """The optional person moves: two contacts that are the same person, at two different accounts. Each new contact
+    has one old one."""
+    if not (folder / MOVES_FILE).exists():
+        return None
+    out: list[tuple[str, str]] = []
+    for where, r in _read(folder, MOVES_FILE, MOVE_COLUMNS):
+        old = _known(r["old_contact_id"], contacts, where, "old_contact_id")
+        new = _known(r["new_contact_id"], contacts, where, "new_contact_id")
+        accounts = (contacts[old]["account_id"], contacts[new]["account_id"])
+        if not all(accounts) or accounts[0] == accounts[1]:
+            raise V2DataError(f"{where}: {old} and {new} must belong to two different accounts.")
+        if any(new == n for _, n in out):
+            raise V2DataError(f"{where}: a second move for {new}.")
+        out.append((old, new))
+    return out
 
 
 def _read(folder: Path, name: str, columns: list[str], also: list | tuple = ()) -> list[tuple[str, dict]]:
@@ -488,6 +630,8 @@ class V2Result:
     review: list[dict]
     crm: list[dict]
     metrics: list[dict]
+    signals: list[dict] = field(default_factory=list)  # signals.csv rows
+    not_run: dict[str, str] = field(default_factory=dict)  # signal -> why it did not run
 
 
 def owner_mismatch(
@@ -524,7 +668,10 @@ def current_sales_owner(assignments: list[dict], account_id: str, as_of: date) -
     return current[0], "ok"
 
 
-def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
+def evaluate_v2(data: V2Data, s: V2Settings, requests: dict[str, list[date]] | None = None) -> V2Result:
+    """``requests``: account_id -> the dates of its Talk to Sales requests (``inbound.request_dates``, the inbound
+    matcher's own matching), or None when no requests were given: then ``admin_clicks`` does not run, since nobody
+    can tell whether the account has already asked."""
     as_of = s.as_of
     window_start = as_of - timedelta(days=s.active_window_days - 1)
     last_start = as_of - timedelta(days=s.wow_interval_days - 1)
@@ -533,6 +680,7 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
     days: dict[str, set[date]] = defaultdict(set)
     last_words: Counter[str] = Counter()
     prior_words: Counter[str] = Counter()
+    activity = sig.Activity(days)
     for cid, day, words in data.usage:
         aid = data.contacts[cid]["account_id"]
         if not aid:
@@ -541,10 +689,13 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
             days[cid].add(day)
         if last_start <= day <= as_of:
             last_words[aid] += words
+            activity.last[cid] += words
         elif prior_start <= day < last_start:
             prior_words[aid] += words
+            activity.prior[cid] += words
 
-    alerts, review, crm, metrics = [], [], [], []
+    alerts, review, crm, metrics, signal_rows = [], [], [], [], []
+    not_run = sig.not_run(data, requests)
     by_email: dict[str, list[str]] = defaultdict(list)
     for cid, contact in data.contacts.items():
         if contact["email"].strip():
@@ -581,7 +732,8 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         growth = Fraction(last - prior, prior) if prior > 0 else None  # no baseline is not growth
         signal = growth is not None and growth >= Fraction(str(rules.min_wow_growth))
         need = hot_threshold(size, rules)
-        hot = need.met(len(daily))
+        hot = s.adoption_alert and need.met(len(daily))  # off by default since 2026-12-31
+        found = sig.find(aid, set(active), rules, data, s, requests, not_run, activity)
         penetration = Fraction(len(active), size.employees) if size.status == SIZE_OK else None
         owner, owner_status = current_sales_owner(data.assignments, aid, as_of)
 
@@ -605,18 +757,32 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         # An invalid size holds every alert except an any-size (the 1,000 cap) one, which routes (decided 2026-12-28);
         # the size still goes to review. Owner and identity problems always hold.
         size_waived = hot and need.rule == HOT_ANY_SIZE and size.status == SIZE_INVALID
-        holding = [(code, detail) for code, detail in problems if not (size_waived and code == "size_invalid")]
+        waived = "size_invalid" if size_waived else ""
+        holding = [(code, detail) for code, detail in problems if code != waived]
+        signal_holding = list(problems)  # a meaningful signal is held for an invalid size too
         status, _ = account_status(data, aid)
         if status != SELLABLE:  # 2026-12-30: no adoption alert for an open opportunity or an Enterprise customer
             holding.append((STATUS_LABEL[status], ""))
+            signal_holding.append((STATUS_LABEL[status], ""))
         pause = closed_lost_pause(data, aid, s)
         if pause:  # 2026-12-31: closed lost recently; an inbound request doesn't lift this hold
             holding.append((pause_text(pause), ""))
+            signal_holding.append((pause_text(pause), ""))
         routed_despite_size = size_waived and not holding
         for code, detail in problems:
             if code == "size_invalid" and routed_despite_size:
                 detail += f"; adoption alert routed anyway on the {rules.cap}+ invalid-count cap"
             review.append({"queue": "account_review", "subject": aid, "reason_code": code, "detail": detail})
+        if aid in data.unapproved_windows:  # holds nothing: the segment's default is used instead
+            review.append(
+                {
+                    "queue": "account_review",
+                    "subject": aid,
+                    "reason_code": "pause_window_not_approved",
+                    "detail": f"{data.unapproved_windows[aid]}-day closed-lost pause set with no manager approval: "
+                    f"ignored, so the default of {rules.closed_lost_pause_days} days applies",
+                }
+            )
         mismatch = owner_mismatch(owner, owner_status, size, data.owner_segments)
         if mismatch:  # for RevOps; holds nothing, and the account is never reassigned automatically
             review.append(
@@ -662,11 +828,51 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
                     {
                         "account_id": aid,
                         "account_name": account["account_name"],
-                        "alert": "adoption",
+                        "alert": ADOPTION,
                         "owner_id": owner,
                         "segment": size.band or "",
                         "reason": reason,
                         "as_of": as_of.isoformat(),
+                    }
+                )
+
+        if found:  # 2026-12-31: one alert per account, naming every signal
+            why = ", ".join(code for code, _ in signal_holding)
+            if identity_unsure:  # people may be counted twice: quote no evidence
+                names = ", ".join(f["signal"] for f in found)
+                code, detail = (
+                    "possible_signal_held",
+                    f"possible high-intent alert held, not routed ({why}): {names} unverified until the contact "
+                    "IDs that share an email are resolved",
+                )
+            else:
+                reason = "; ".join(f"{f['signal']}: {f['evidence']}" for f in found)
+                code, detail = "signal_alert_held", f"high-intent alert held, not routed ({why}): {reason}"
+            if signal_holding:
+                review.append({"queue": "account_review", "subject": aid, "reason_code": code, "detail": detail})
+            else:
+                alerts.append(
+                    {
+                        "account_id": aid,
+                        "account_name": account["account_name"],
+                        "alert": MEANINGFUL_SIGNAL,
+                        "owner_id": owner,
+                        "segment": size.band or "",
+                        "reason": reason,
+                        "as_of": as_of.isoformat(),
+                    }
+                )
+            for f in found:
+                signal_rows.append(
+                    {
+                        "account_id": aid,
+                        "account_name": account["account_name"],
+                        "segment": size.band or "",
+                        "owner_id": owner,
+                        **f,
+                        "evidence": UNTRUSTED if identity_unsure else f["evidence"],
+                        "alert": "held" if signal_holding else "sent",
+                        "held_because": why,
                     }
                 )
 
@@ -678,6 +884,11 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         # otherwise (invalid size, or missing with a tier already there): keep whatever tier was there
         if identity_unsure:
             pass  # counts may be inflated: park no signal until a person resolves the identity
+        elif found:  # 2026-12-31: the signals, on their latest date (held ones too, as for adoption)
+            after.update(
+                last_signal="meaningful signal: " + ", ".join(f["signal"] for f in found),
+                last_signal_date=max(f["last_date"] for f in found),
+            )
         elif hot:  # prototype choice: the hot count is the last signal (the brief doesn't specify Acme's)
             after.update(
                 last_signal=(
@@ -719,6 +930,8 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
         metrics[-1] = {k: str(v) for k, v in metrics[-1].items()}
         if identity_unsure:
             metrics[-1].update(dict.fromkeys(IDENTITY_DEPENDENT, UNTRUSTED))
+        if not s.adoption_alert:  # no adoption rule ran; daily_contacts_window stays, as context
+            metrics[-1].update(dict.fromkeys(("adoption_rule", "adoption_threshold", "adoption"), OFF))
 
     for cid in sorted(c for c, contact in data.contacts.items() if not contact["account_id"]):
         domain = data.contacts[cid]["email"].rpartition("@")[2].lower()
@@ -731,26 +944,30 @@ def evaluate_v2(data: V2Data, s: V2Settings) -> V2Result:
             }
         )
     review += identity_review
-    return V2Result(as_of, alerts, review, crm, metrics)
+    return V2Result(as_of, alerts, review, crm, metrics, signal_rows, not_run)
 
 
 # --- output -------------------------------------------------------------------------------------
 
 
-def write_v2_outputs(result: V2Result, out_dir: Path | str, data_dir: Path | str) -> Path:
-    """Write the four mock outputs into a new folder this call creates. Never replaces or deletes a file.
+def write_v2_outputs(
+    result: V2Result, out_dir: Path | str, data_dir: Path | str, requests_path: Path | None = None
+) -> Path:
+    """Write the five mock outputs into a new folder this call creates. Never replaces or deletes a file.
 
-    The folder must not exist yet and must be outside ``data_dir`` and its subfolders. The files are
-    written one at a time, not atomically as a set: on a failure partway, the error names every file
-    already created (the last may be incomplete), and nothing is deleted.
+    The folder must not exist yet and must be outside ``data_dir``, the requests file's folder and their
+    subfolders. The files are written one at a time, not atomically as a set: on a failure partway, the error names
+    every file already created (the last may be incomplete), and nothing is deleted.
     """
     tables = {
         "alerts.csv": (ALERTS_COLUMNS, result.alerts),
         "review_queue.csv": (REVIEW_COLUMNS, result.review),
         "mock_crm_updates.csv": (CRM_OUT_COLUMNS, result.crm),
         "account_metrics.csv": (METRICS_COLUMNS, result.metrics),
+        "signals.csv": (SIGNALS_COLUMNS, result.signals),
     }
-    return write_new_folder(Path(out_dir), [Path(data_dir)], tables, lambda p: _open_new(p))
+    inputs = [Path(data_dir)] + ([Path(requests_path).parent] if requests_path is not None else [])
+    return write_new_folder(Path(out_dir), inputs, tables, lambda p: _open_new(p))
 
 
 def _pct(share: Fraction) -> str:

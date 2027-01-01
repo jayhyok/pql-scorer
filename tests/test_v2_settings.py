@@ -67,7 +67,27 @@ def test_repo_config_holds_the_placeholders(settings):
     assert settings.daily_active_min_days == 10  # same as v1's 5 days a week over 14 days
     assert settings.wow_interval_days == 7
     assert settings.history_days == 14
-    assert settings.growth_lookback_days == 90  # growth list (2026-12-29): compare with ~90 days ago; shared
+    assert settings.adoption_alert is False  # the daily-use alert is off since 2026-12-31 (the user's decision)
+    titles = (
+        "chief",
+        "vp",
+        "vice president",
+        "svp",
+        "evp",
+        "ceo",
+        "cfo",
+        "cio",
+        "ciso",
+        "coo",
+        "cro",
+        "cto",
+        "head",
+        "director",
+        "it",
+        "procurement",
+        "security",
+    )
+    assert settings.high_fit_titles == titles  # lower-cased; whole words
     assert "gmail.com" in settings.personal_domains
     # Segments (2026-12-29): every alert rule belongs to one. All four start with the same values.
     assert [(g.label, g.min_employees, g.max_employees) for g in settings.segments] == [
@@ -81,19 +101,25 @@ def test_repo_config_holds_the_placeholders(settings):
         assert (r.label, r.share, r.floor, r.cap) == (g.label, Fraction(1, 5), 50, 1000)
         assert r.min_wow_growth == pytest.approx(0.20)
         assert r.stated_need_alerts == tuple(ALERT_NEEDS)
-        assert r.growth_list_max == 10  # up to 10 per AE (placeholder; 20 on 2026-12-29, 10 since 2026-12-31)
-    # Warm outbound list size filter (placeholder, 2026-12-29): half the segment's max, rounded up; none for Strategic.
-    assert {g.label: g.rules.growth_list_min_employees for g in settings.segments} == {
-        "SMB": 250,
-        "MM": 1250,
-        "Enterprise": 5000,
-        "Strategic": None,
-    }
+        assert r.high_fit_share == Fraction(1, 5)  # high-fit: the top 20% of the segment by employees
+        assert r.account_signups is (g.label in ("SMB", "MM"))  # the upper market alerts on contacts only
+        assert (r.click_window_days, r.min_workspaces, r.min_active_people) == (14, 2, 3)  # high-intent signals
+        assert (r.spread_window_days, r.min_new_people, r.move_window_days) == (14, 3, 14)
+        assert (r.min_drop, r.dip_min_people) == (Fraction(3, 10), 5)
+        assert r.click_features == ("SCIM", "Audit logs", "MDM", "Usage by person")
     inv = settings.invalid_count_rules  # no segment: the cap, today's growth and every listed need
     assert (inv.label, inv.share, inv.floor, inv.cap) == (None, None, None, 1000)
     assert inv.min_wow_growth == pytest.approx(0.20)
     assert inv.stated_need_alerts == tuple(ALERT_NEEDS)
-    assert inv.growth_list_max is None  # an invalid count is left off the growth list
+    assert inv.high_fit_share is None  # an invalid count is in no segment, so never a high-fit account
+    assert (settings.small_org_segment, settings.small_org_under) == ("SMB", 100)
+    assert settings.request_types == (
+        "Demo request",
+        "Security feature request",
+        "Pricing",
+        "Support",
+        "Something else",
+    )
     assert settings.missing_employee_segment == "SMB"  # placeholder default for a blank count
     assert settings.stated_need_list == (*ALERT_NEEDS, "Other")
     assert settings.stated_need_other == "Other"
@@ -191,8 +217,16 @@ def test_missing_v2_block_is_rejected():
         ({"active_window_days": 0}, "active_window_days"),
         ({"as_of": "15/12/2026"}, "v2.as_of"),
         ({"wow_interval_days": True}, "wow_interval_days"),
-        ({"growth_lookback_days": 0}, "growth_lookback_days"),
-        ({"growth_lookback_days": "90"}, "growth_lookback_days"),
+        ({"adoption_alert": "no"}, "adoption_alert"),
+        ({"adoption_alert": 0}, "adoption_alert"),
+        ({"warm_outbound": {"signup_window_days": 7}}, "replaced"),  # the list is gone (2026-12-31)
+        ({"high_fit_contact_titles": []}, "high_fit_contact_titles"),
+        ({"high_fit_contact_titles": ["VP", " "]}, "high_fit_contact_titles"),
+        ({"request_types": []}, "request_types"),
+        ({"small_orgs": {"segment": "SMB"}}, "small_orgs"),
+        ({"small_orgs": {"segment": "Tiny", "under_employees": 100}}, "small_orgs.segment"),
+        ({"small_orgs": {"segment": "SMB", "under_employees": 0}}, "small_orgs.under_employees"),
+        ({"growth_lookback_days": 90}, "replaced"),  # 90-day growth no longer puts an account on the list
         # Keys replaced by the segments list (2026-12-29) are rejected, not silently ignored.
         ({"employee_bands": []}, "replaced"),
         ({"hot_min_daily_share_by_segment": {}}, "replaced"),
@@ -291,20 +325,35 @@ def _set(path, value, label="MM"):
         (_set(["stated_need_alerts"], ["SCIM", "scim"]), "MM.*unique"),
         (_set(["stated_need_alerts"], "SCIM"), "MM.*stated_need_alerts"),
         (lambda v2: v2.pop("invalid_count_rules"), "invalid_count_rules"),
-        (lambda v2: v2.pop("growth_lookback_days"), "growth_lookback_days"),
-        (_drop(["growth_list"]), "MM.*growth_list"),  # the growth list rule, per segment (2026-12-29)
-        (_drop(["growth_list", "max_accounts"]), "MM.*max_accounts"),
-        (_set(["growth_list", "max_accounts"], 0), "MM.*max_accounts"),
-        (_set(["growth_list", "max_accounts"], 2.5), "MM.*max_accounts"),
-        (_set(["growth_list", "extra"], 1), "MM.*growth_list"),
-        (_drop(["growth_list", "min_share_of_segment_max"]), "MM.*min_share_of_segment_max"),  # size filter
-        (_set(["growth_list", "min_share_of_segment_max"], 0), "MM.*min_share_of_segment_max"),
-        (_set(["growth_list", "min_share_of_segment_max"], -0.5), "MM.*min_share_of_segment_max"),
-        (_set(["growth_list", "min_share_of_segment_max"], 1.5), "MM.*min_share_of_segment_max"),
-        (_set(["growth_list", "min_share_of_segment_max"], True), "MM.*min_share_of_segment_max"),
-        (_set(["growth_list", "min_share_of_segment_max"], "0.5"), "MM.*min_share_of_segment_max"),
-        (_set(["growth_list", "min_share_of_segment_max"], 0.5, label="Strategic"), "Strategic.*no max"),
-        (_set(["growth_list"], {"max_accounts": 5}, label=None), "invalid_count_rules"),  # left off, no list
+        (lambda v2: v2.pop("adoption_alert"), "adoption_alert"),
+        (lambda v2: v2.pop("high_fit_contact_titles"), "high_fit_contact_titles"),
+        (lambda v2: v2.pop("request_types"), "request_types"),
+        (lambda v2: v2.pop("small_orgs"), "small_orgs"),  # null turns it off; a missing key is a mistake
+        (_drop(["high_fit"]), "MM.*high_fit"),  # per segment (2026-12-31)
+        (_drop(["high_fit", "account_share"]), "MM.*account_share"),
+        (_set(["high_fit", "account_share"], 0), "MM.*account_share"),
+        (_set(["high_fit", "account_share"], 1.5), "MM.*account_share"),
+        (_set(["high_fit", "account_share"], True), "MM.*account_share"),
+        (_set(["high_fit", "account_share"], "0.2"), "MM.*account_share"),
+        (_set(["high_fit", "account_signups"], "yes"), "MM.*account_signups"),
+        (_set(["high_fit", "extra"], 1), "MM.*high_fit"),
+        (_set(["growth_list"], {"max_accounts": 10}), "MM.*growth_list"),  # the old key
+        (_drop(["meaningful_signal", "usage_dip"]), "MM.*meaningful_signal"),
+        (_set(["meaningful_signal", "usage_dip", "min_drop"], 0), "MM.*min_drop"),
+        (_set(["meaningful_signal", "usage_dip", "min_active_people"], 0), "MM.*min_active_people"),
+        (_set(["meaningful_signal", "adoption_spread", "min_new_people"], 0), "MM.*min_new_people"),
+        (_set(["meaningful_signal", "champion_move", "window_days"], 0), "MM.*window_days"),
+        (_drop(["meaningful_signal"]), "MM.*meaningful_signal"),
+        (_drop(["meaningful_signal", "workspaces"]), "MM.*meaningful_signal"),
+        (_drop(["meaningful_signal", "workspaces", "min_workspaces"]), "MM.*workspaces"),
+        (_set(["meaningful_signal", "workspaces", "min_workspaces"], 0), "MM.*min_workspaces"),
+        (_set(["meaningful_signal", "workspaces", "min_active_people"], 1.5), "MM.*min_active_people"),
+        (_set(["meaningful_signal", "admin_clicks", "window_days"], 0), "MM.*window_days"),
+        (_set(["meaningful_signal", "admin_clicks", "features"], []), "MM.*features"),
+        (_set(["meaningful_signal", "admin_clicks", "features"], ["SCIM", " "]), "MM.*features"),
+        (_set(["meaningful_signal", "admin_clicks", "extra"], 1), "MM.*admin_clicks"),
+        (_set(["meaningful_signal"], {}, label=None), "invalid_count_rules.*meaningful_signal"),
+        (_set(["high_fit"], {"account_share": 0.2}, label=None), "invalid_count_rules"),  # no segment to rank in
         (_set(["adoption", "cap"], 0, label=None), "invalid_count_rules.*cap"),
         (_set(["adoption", "share"], 0.2, label=None), "invalid_count_rules.*adoption"),  # no share: no size
         (_set(["growth", "min_wow_growth"], "x", label=None), "invalid_count_rules.*min_wow_growth"),
@@ -423,34 +472,14 @@ def test_a_fifth_segment_and_a_merge_both_work():
     assert (segment_for("499", s)[0].band, segment_for("3000", s)[0].band) == ("SMB", "MM-Ent")
 
 
-# --- warm outbound list size filter (2026-12-29): a share of the segment's max, a placeholder -----------------
-
-
-def test_the_size_minimum_follows_a_moved_cutoff():
-    def change(v2):
-        _seg(v2, "SMB")["max"] = 999
-        _seg(v2, "MM")["min"] = 1000
-
-    s = parse_v2_settings(_edit(change))
-    assert s.rules_for("SMB").growth_list_min_employees == 500  # half of 999 is 499.5, rounded up
-    assert s.rules_for("MM").growth_list_min_employees == 1250  # MM's max didn't move
-
-
-def test_a_null_share_means_no_minimum_and_one_rounds_to_the_max():
-    def change(v2):
-        _seg(v2, "MM")["growth_list"]["min_share_of_segment_max"] = None
-        _seg(v2, "SMB")["growth_list"]["min_share_of_segment_max"] = 1
-
-    s = parse_v2_settings(_edit(change))
-    assert (s.rules_for("MM").growth_list_min_employees, s.rules_for("SMB").growth_list_min_employees) == (None, 499)
-    assert s.invalid_count_rules.growth_list_min_employees is None  # never listed anyway
-
-
-def test_the_share_is_exact_not_a_float():
-    def change(v2):
-        _seg(v2, "Enterprise")["growth_list"]["min_share_of_segment_max"] = 0.3  # 0.3 x 9,999 = 2,999.7
-
-    assert parse_v2_settings(_edit(change)).rules_for("Enterprise").growth_list_min_employees == 3000
+def test_the_high_fit_share_is_exact_and_per_segment():
+    s = parse_v2_settings(_edit(_set(["high_fit", "account_share"], 0.3)))
+    assert s.rules_for("MM").high_fit_share == Fraction(3, 10)  # not the float 0.299999...
+    assert {g.label for g in s.segments if g.rules.high_fit_share == Fraction(1, 5)} == {
+        "SMB",
+        "Enterprise",
+        "Strategic",
+    }
 
 
 # --- inbound demo feedback (2026-12-30): domain routing, round robin, Other keywords (all placeholders) ------

@@ -5,15 +5,20 @@
     python -m pql_scorer.v2.show set-bands --config IN --out OUT LABEL=MIN-MAX [LABEL=MIN-MAX ...]
     python -m pql_scorer.v2.show requests FILE                      the form fields, as received
     python -m pql_scorer.v2.show inbound --inbound <route-inbound-v2 out>   routed + alerts + mock messages
+    python -m pql_scorer.v2.show outcomes --inbound <out>          every request on one line: where it went, and why
     python -m pql_scorer.v2.show thresholds --config config.yaml    each segment's adoption rule
     python -m pql_scorer.v2.show adoption --evaluate <evaluate-v2 out> --config config.yaml
-    python -m pql_scorer.v2.show sizes --config config.yaml         the warm outbound list's size minimums
-    python -m pql_scorer.v2.show growth --growth <growth-list-v2 out> --data <v2 data>
-    python -m pql_scorer.v2.show messages --inbound <out> --accounts "Elm Partners,UnknownCo"   example messages
-    python -m pql_scorer.v2.show reasons FILE                       left_off.csv as a count per reason
+    python -m pql_scorer.v2.show signal-rules --config config.yaml  each segment's high-intent rules
+    python -m pql_scorer.v2.show signals --evaluate <evaluate-v2 out> --config config.yaml   the alerts sent
+    python -m pql_scorer.v2.show signal-example --evaluate <evaluate-v2 out> --account "Pine Systems"   one alert
+    python -m pql_scorer.v2.show sizes --config config.yaml --data <v2 data>    each segment's high-fit cutoff
+    python -m pql_scorer.v2.show high-fit --high-fit <high-fit-alerts-v2 out>   today's alerts, as AEs would read them
+    python -m pql_scorer.v2.show no-high-fit --high-fit <out>       today's sign-ups with no alert, and why
+    python -m pql_scorer.v2.show small-orgs --inbound <out>         requests that went to self-serve or the sales agent
+    python -m pql_scorer.v2.show messages --inbound <out> --accounts "Elm Partners" [--full]   example messages
     python -m pql_scorer.v2.show context --inbound <out> --part form|lookup   request_context.csv, two views
     python -m pql_scorer.v2.show owned --inbound <out>              existing conversations and customer requests
-    python -m pql_scorer.v2.show held --evaluate <evaluate-v2 out>  adoption alerts held, and why
+    python -m pql_scorer.v2.show held --evaluate <evaluate-v2 out>  high-intent alerts held, and why
 
 ``--max-width N`` (before the subcommand) keeps every printed line within N characters: the widest columns
 wrap more narrowly until the table fits (the demo's short mode, 2026-12-30).
@@ -38,6 +43,7 @@ from pathlib import Path
 import yaml
 
 from pql_scorer.v2.color import CODES, paint
+from pql_scorer.v2.high_fit import high_fit
 from pql_scorer.v2.settings import SIZE_OK, SizeCheck, hot_threshold, load_v2_settings, segment_for
 
 WIDTH = 64  # longer cells wrap onto more lines
@@ -45,6 +51,17 @@ MAX_WIDTH: int | None = None  # set by --max-width: no printed line is wider tha
 Style = str | Callable[[str], str]  # a column's color: one style, or a function that colors one laid-out line
 MESSAGE_LABELS = re.compile(  # the labels that start a line of a mock message
     r"^(Why you|Need|Requester|Form answers|Company|Usage|Plans on this domain|Last closed lost|Closed lost recently):"
+)
+FULL_LABELS = (  # --full: every line of the message
+    "Why you",
+    "Need",
+    "Requester",
+    "Form answers",
+    "Company",
+    "Usage",
+    "Plans on this domain",
+    "Last closed lost",
+    "Closed lost recently",
 )
 EXAMPLE_LABELS = ("Why you", "Need", "Requester", "Company", "Usage", "Last closed lost")  # after "To"
 
@@ -196,13 +213,72 @@ def inbound(args: argparse.Namespace) -> int:
     return 0
 
 
+def _routed_why(r: dict, message: dict) -> str:
+    """How a routed request found its AE, from its own routed.csv row and mock message."""
+    if message["label"]:  # "New company" or "Expansion"
+        why = message["label"].lower()
+    else:
+        why = "known contact" if r["contact_id"] else "domain only this account claims"
+    return why + (", round robin" if "round robin" in message["why_this_ae"] else "")
+
+
+def outcomes(args: argparse.Namespace) -> int:
+    """Every request on one line, in order: who asked for what, where it went and why, and whether it alerted."""
+    folder = args.inbound
+    alerted = {rid for a in _rows(folder / "alerts.csv") for rid in a["request_ids"].split(";")}
+    message = {m["request_id"]: m for m in _rows(folder / "mock_messages.csv")}
+    went: dict[str, tuple[str, str, str]] = {}  # request -> (kind, goes to, why)
+    company_of: dict[str, str] = {}  # small orgs: a new company has no account name
+    for r in _rows(folder / "routed.csv"):
+        went[r["request_id"]] = ("to an AE", r["owner_id"], _routed_why(r, message[r["request_id"]]))
+    for r in _rows(folder / "existing_conversations.csv"):
+        went[r["request_id"]] = (
+            "already with an AE",
+            f"{r['owner_id'] or 'no current AE'} (has it)",
+            "open opportunity",
+        )
+    for r in _rows(folder / "customer_requests.csv"):
+        who = f"{r['cs_owner_id'] or 'no one assigned'} (CSM)"
+        went[r["request_id"]] = ("to the CSM", who, "Closed Won deal, not an expansion")
+    for r in _rows(folder / "self_serve.csv"):
+        went[r["request_id"]] = ("from small orgs, to no rep", r["handled_by"].capitalize(), f"{r['size']} employees")
+        company_of[r["request_id"]] = r["company"]
+    for r in _rows(folder / "support.csv"):
+        went[r["request_id"]] = ("to Support", "Support", "a support ticket, not Sales")
+    for r in _rows(folder / "inbound_review.csv"):
+        if r["request_id"] not in went:  # a routed request can also have a mismatch row for RevOps
+            went[r["request_id"]] = ("to RevOps", "RevOps review", r["reason_code"].replace("_", " "))
+    rows, kinds = [], Counter()
+    for c in _rows(folder / "request_context.csv"):
+        rid = c["request_id"]
+        kind, to, why = went[rid]
+        kinds[kind] += 1
+        company = c["account_name"] or (message[rid]["account_name"] if rid in message else company_of.get(rid, ""))
+        need = re.sub(r"\bOther \(.*\)$", "Other", c["stated_need"])
+        alert = "stated-need alert" if rid in alerted else "no alert"
+        rows.append([rid, c["requester_name"], company or c["email"].rpartition("@")[2], need, to, why, alert])
+    styles = {"Alert": _paint_alert, "Goes to": lambda text: paint(text, "revops") if "RevOps" in text else text}
+    print_table(
+        ["Req", "Requester", "Company", "Asked about", "Goes to", "Why", "Alert"], rows, width=30, styles=styles
+    )
+    with_alert = sum(1 for row in rows if row[-1] == "stated-need alert")
+    counts = "; ".join(f"{n} {kind}" for kind, n in kinds.items())
+    text = f"{len(rows)} requests: {counts}. {with_alert} of them made a stated-need alert."
+    print()
+    for line in textwrap.wrap(text, (MAX_WIDTH or 120) - 2):
+        print(f"  {line}")
+    return 0
+
+
 def messages(args: argparse.Namespace) -> int:
     """Example mock messages (never sent: a local file only), one for each named account: its first routed request,
-    as an aligned label and value list. The form answers and plans are left out; mock_messages.csv has it all."""
+    as an aligned label and value list. Without ``--full`` the form answers and plans are left out; mock_messages.csv
+    has it all."""
+    labels = FULL_LABELS if args.full else EXAMPLE_LABELS
     found: dict[str, dict] = {}
     for m in _rows(args.inbound / "mock_messages.csv"):
         found.setdefault(m["account_name"], m)
-    pad = max(len(label) for label in EXAMPLE_LABELS) + 2
+    pad = max(len(label) for label in labels) + 2
     width = (MAX_WIDTH or 120) - 4 - pad
     for n, name in enumerate(args.accounts.split(",")):
         if n:
@@ -216,7 +292,9 @@ def messages(args: argparse.Namespace) -> int:
         values["To"] = f"{m['owner_id']} (mock: {m['channels'].replace('; ', ' and ')}, not sent)"
         for line in textwrap.wrap(title.partition("] ")[2], (MAX_WIDTH or 120) - 2):
             print(f"  {paint(line, 'head')}")
-        for label in ("To", *EXAMPLE_LABELS):
+        for label in ("To", *labels):
+            if label == "Closed lost recently" and label not in values:
+                continue  # only a paused account's message has it
             for k, piece in enumerate(textwrap.wrap(values.get(label, ""), width) or [""]):
                 if label == "Need":
                     piece = piece.replace("(stated-need alert)", paint("(stated-need alert)", "alert"))
@@ -226,10 +304,17 @@ def messages(args: argparse.Namespace) -> int:
 
 def context(args: argparse.Namespace) -> int:
     """request_context.csv as two tables: what was submitted on the form, and what was looked up (synthetic).
-    Links are left out here; they are in the mock messages and the CSV. The form table names the stated needs
-    only: the text behind Other is in the routed, Support and review tables."""
+    Links are left out here; they are in the mock messages and the CSV. The stated need isn't a form field, so it is
+    in the outcomes table, not here."""
     rows = _rows(args.inbound / "request_context.csv")
-    if args.part == "form":
+    if args.part == "pages":  # what came with each example request, in the newer file's shape
+        out = []
+        for r in rows:
+            more = [("company size", r["company_size"]), ("details", r["anything_else"])]
+            given = "; ".join(f"{k}: {v}" for k, v in more if v) or "nothing else"
+            out.append([r["request_id"], r["email"], r["request_type"], given])
+        print_table(["Req", "Email", "Request type", "Also given"], out)
+    elif args.part == "form":
         out = []
         for r in rows:
             size = r["company_size"] or "not answered"
@@ -244,10 +329,9 @@ def context(args: argparse.Namespace) -> int:
                     size,
                     r["number_of_users"],
                     r["help_topic"],
-                    re.sub(r"\bOther \(.*\)$", "Other", r["stated_need"]),
                 ]
             )
-        header = ["Req", "Requester", "Email", "Role", "Company size", "Users", "Help topic", "Stated need"]
+        header = ["Req", "Requester", "Email", "Role", "Company size", "Users", "Help topic"]
         print_table(header, out)
     else:
         out = []
@@ -267,41 +351,124 @@ def context(args: argparse.Namespace) -> int:
 
 def owned(args: argparse.Namespace) -> int:
     """Requests from accounts that already have an owner for them: an open opportunity's AE, or an Enterprise
-    customer's customer engagement manager. None of them is routed, alerted or messaged."""
+    customer's CSM. None of them is routed, alerted or messaged."""
     rows = []
     for r in _rows(args.inbound / "existing_conversations.csv"):
         why = f"open opportunity, expected close {r['expected_close_date']}"
         rows.append([r["request_id"], r["account_name"], f"{r['owner_id'] or 'no current AE'} (AE)", why])
     for r in _rows(args.inbound / "customer_requests.csv"):
-        cem = r["cs_owner_id"] or "no one assigned"
-        why = f"Enterprise customer (won {r['won_date']}); not an expansion request"
-        rows.append([r["request_id"], r["account_name"], f"{cem} (customer engagement manager)", why])
+        csm = r["cs_owner_id"] or "no one assigned"
+        why = f"account with a Closed Won deal ({r['won_date']}); not an expansion request"
+        rows.append([r["request_id"], r["account_name"], f"{csm} (CSM)", why])
     print_table(["Request", "Account", "Who has it", "Why"], sorted(rows))
     return 0
 
 
-def held(args: argparse.Namespace) -> int:
-    """Adoption alerts held in review (not sent), with the reason in brackets in the review detail."""
-    metrics = {m["account_id"]: m for m in _rows(args.evaluate / "account_metrics.csv")}
-    rows = []
-    for r in _rows(args.evaluate / "review_queue.csv"):
-        if r["reason_code"] != "adoption_alert_held":
-            continue
-        m = metrics.get(r["subject"], {})
-        why = r["detail"].partition("(")[2].partition(")")[0]
-        rows.append(
-            [m.get("size_tier", "") or "none", m.get("account_name", r["subject"]), m.get("sales_owner", ""), why]
+def _signal_accounts(folder: Path, alert: str) -> list[list[dict]]:
+    """signals.csv rows that were "sent" or "held", grouped by account, in file order."""
+    groups: dict[str, list[dict]] = {}
+    for r in _rows(folder / "signals.csv"):
+        if r["alert"] == alert:
+            groups.setdefault(r["account_id"], []).append(r)
+    return list(groups.values())
+
+
+def signal_rules(args: argparse.Namespace) -> int:
+    """One row per set of rules: segments with the same values share a row."""
+    s = load_v2_settings(args.config)
+    shared: dict[tuple[tuple[str, str], ...], list[str]] = {}
+    for g in s.segments:
+        r = g.rules
+        clicks = (
+            f"an admin clicked {', '.join(r.click_features)} in the last {r.click_window_days} days; no request since"
         )
-    print_table(["Segment", "Account", "AE", "Held because"], rows, styles={"Held because": "held"})
+        people = f"{r.min_active_people}+ people active in {s.active_window_days} days"
+        spread = (
+            f"{r.min_new_people}+ people signed up outside the first workspace in the last {r.spread_window_days} days"
+        )
+        heavy = f"a heavy user ({s.daily_active_min_days}+ dates in {s.active_window_days} days)"
+        move = f"{heavy} or admin of another account"
+        dip = f"a workspace of {r.dip_min_people}+ active people dictated {float(r.min_drop):.0%}+ fewer words"
+        rules = (
+            ("admin_clicks", clicks),
+            ("workspaces", f"{r.min_workspaces}+ workspaces, each with {people}"),
+            ("adoption_spread", spread),
+            ("champion_move", f"{move} signed up here in the last {r.move_window_days} days"),
+            ("usage_dip", f"{dip} than the week before"),
+        )
+        shared.setdefault(rules, []).append(g.label)
+    for rules, labels in shared.items():
+        print(f"  {paint(', '.join(labels), 'head')}")
+        for label, value in rules:
+            for k, piece in enumerate(textwrap.wrap(value, (MAX_WIDTH or 120) - 21)):
+                print(f"    {paint(label.ljust(17), 'label') if k == 0 else ' ' * 17}{piece}")
     return 0
 
 
-def reasons(args: argparse.Namespace) -> int:
-    """A left_off.csv as one row per reason with its account count; an account can have several reasons."""
-    rows = _rows(args.file)
-    counts = Counter(reason for r in rows for reason in r["reason"].split(";") if reason)
-    print_table(["Reason", "Accounts"], [[reason, str(n)] for reason, n in sorted(counts.items())])
-    print(f"\n  {len(rows)} accounts left off in all.")
+def signals(args: argparse.Namespace) -> int:
+    """The high-intent alerts sent: one row per account, every signal with its evidence on its own line."""
+    order = {g.label: i for i, g in enumerate(load_v2_settings(args.config).segments)}
+    groups = sorted(_signal_accounts(args.evaluate, "sent"), key=lambda g: order.get(g[0]["segment"], len(order)))
+    rows = [
+        [
+            g[0]["segment"] or "none",
+            g[0]["account_name"],
+            g[0]["owner_id"],
+            "\n".join(f"{r['signal']}: {r['evidence']}" for r in g),
+        ]
+        for g in groups
+    ]
+    print_table(["Segment", "Account", "AE", "Signals and evidence"], rows, width=76, styles={"Account": "alert"})
+    return 0
+
+
+# A suggested next step per signal, for the example alert only: wording for the demo, not a rule or a tested play.
+NEXT_STEP = {
+    "admin_clicks": "ask the admin what they need from the feature they clicked, and offer an Enterprise walkthrough",
+    "workspaces": "find who runs each workspace, and ask if they want one plan and one set of admin controls",
+    "adoption_spread": "ask the first workspace's admin if they know other teams have started, and offer one rollout",
+    "champion_move": "welcome them at the new company and ask how the team works today; don't quote their old usage",
+    "usage_dip": "ask the admin first if the drop was planned; if not, offer Enterprise usage reporting by person, so "
+    "they can see who stopped and help them",
+}
+
+
+def signal_example(args: argparse.Namespace) -> int:
+    """One alert as its AE would read it. A mock: nothing is sent."""
+    group = next((g for g in _signal_accounts(args.evaluate, "sent") if g[0]["account_name"] == args.account), None)
+    if group is None:
+        print(f"  {args.account}: no high-intent alert")
+        return 0
+    first = group[0]
+    lines = [
+        ("To", f"{first['owner_id']}, the account's current Sales owner (mock: a local file, not sent)"),
+        ("Account", f"{first['account_name']} ({first['account_id']}, {first['segment'] or 'no segment'})"),
+    ]
+    for r in group:
+        dates = r["first_date"] if r["first_date"] == r["last_date"] else f"{r['first_date']} to {r['last_date']}"
+        lines += [("Signal", r["signal"]), ("Dates", dates), ("Evidence", r["evidence"])]
+    lines.append(("Next step", "suggested: " + "; ".join(NEXT_STEP[r["signal"]] for r in group)))
+    pad = max(len(label) for label, _ in lines) + 2
+    for label, value in lines:
+        for k, piece in enumerate(textwrap.wrap(value, (MAX_WIDTH or 120) - 4 - pad)):
+            print(f"    {paint(label.ljust(pad), 'label') if k == 0 else ' ' * pad}{piece}")
+    return 0
+
+
+def held(args: argparse.Namespace) -> int:
+    """High-intent alerts held in review (not sent), with the reason. The files' label for any account with a
+    Closed Won, "Enterprise customer", is shown as "Closed Won deal": it reads as a segment, and it isn't one."""
+    rows = [
+        [
+            g[0]["segment"] or "none",
+            g[0]["account_name"],
+            g[0]["owner_id"] or "none",
+            ", ".join(r["signal"] for r in g),
+            g[0]["held_because"].replace("Enterprise customer", "Closed Won deal"),
+        ]
+        for g in _signal_accounts(args.evaluate, "held")
+    ]
+    print_table(["Segment", "Account", "AE", "Signal", "Held because"], rows, styles={"Held because": "held"})
     return 0
 
 
@@ -361,35 +528,88 @@ def adoption(args: argparse.Namespace) -> int:
 
 
 def sizes(args: argparse.Namespace) -> int:
+    """Each segment's high-fit cutoff, worked out from the accounts in this data."""
     s = load_v2_settings(args.config)
+    fit = high_fit([a["employee_count"] for a in _rows(args.data / "accounts.csv")], s)
     rows = []
     for g in s.segments:
-        r = g.rules
-        minimum = f"{r.growth_list_min_employees:,}" if r.growth_list_min_employees is not None else "none"
-        rows.append([g.label, _span(g), minimum, str(r.growth_list_max)])
-    print_table(["Segment", "Employees", "List minimum (employees)", "Most accounts per AE"], rows)
+        f = fit[g.label]
+        smallest = f"{f.minimum:,}" if f.minimum is not None else "none"
+        share = f"{float(g.rules.high_fit_share):.0%}"
+        what = "any new user or workspace" if g.rules.account_signups else "high-fit contacts only"
+        rows.append([g.label, str(f.ranked), share, str(f.places), smallest, what])
+    header = ["Segment", "Accounts ranked", "Top share", "High-fit", "Smallest", "Alerts at these accounts on"]
+    print_table(header, rows)
     return 0
 
 
-def growth(args: argparse.Namespace) -> int:
-    names = {a["account_id"]: (a["account_name"], a["employee_count"]) for a in _rows(args.data / "accounts.csv")}
-    rows = []
-    for r in _rows(args.growth / "growth_list.csv"):
-        name, employees = names[r["account_id"]]
-        change = int(r["change"])
-        rows.append(
-            [
-                r["owner_id"],
-                r["segment"],
-                r["rank"],
-                f"{name} ({r['account_id']})",
-                f"{int(employees):,}",
-                r["active_people_now"],
-                f"{change:+d}",
-                f"last {r['days_compared']} days",
-            ]
-        )
-    print_table(["AE", "Segment", "Rank", "Account", "Employees", "People now", "Change", "Time period"], rows)
+TRIGGERS = {
+    "high_fit_contact": "a high-fit contact signed up",
+    "new_account_user": "the account's first user signed up",
+    "new_workspace": "a new workspace started",
+}
+
+
+def _triggers(row: dict) -> str:
+    return " and ".join(TRIGGERS[t] for t in row["triggers"].split(";"))
+
+
+def high_fit_signals(args: argparse.Namespace) -> int:
+    """Today's high-fit alerts, each as its AE would read it. A mock: nothing is sent."""
+    rows = _rows(args.high_fit / "high_fit_alerts.csv")
+    if not rows:
+        print("  (none today)")
+    for n, r in enumerate(rows):
+        if n:
+            print()
+        size = f"{int(r['employees']):,} employees" if r["employees"] else "no employee count"
+        fit = "a high-fit account" if r["high_fit_account"] == "yes" else "not a high-fit account"
+        lines = [
+            ("To", f"{r['owner_id']}, the account's current Sales owner (mock: a local file, not sent)"),
+            ("Account", f"{r['account_name']} ({r['account_id']}, {r['segment'] or 'no segment'}, {size}; {fit})"),
+            ("Today", _triggers(r)),
+            ("Who", r["people"]),
+            ("Why", r["reason"]),
+        ]
+        for label, value in lines:
+            for k, piece in enumerate(textwrap.wrap(value, (MAX_WIDTH or 120) - 13)):
+                piece = paint(piece, "alert") if label == "Today" else piece
+                print(f"    {paint(label.ljust(9), 'label') if k == 0 else ' ' * 9}{piece}")
+    return 0
+
+
+NO_ALERT = {  # not_alerted.csv's reasons, in words
+    "upper_market_contacts_only": "this segment alerts on high-fit contacts only",
+    "invalid_employee_count": "invalid employee count",
+    "small_org": "a small org: no rep, to protect AE time",
+    "no_clear_owner": "no single clear AE",
+    "duplicate_identity": "a duplicate contact identity",
+    "open_opportunity": "open opportunity",
+    "enterprise_customer": "Closed Won deal",
+    "closed_lost_recently": "closed lost recently",
+    "high_intent_alert_sent": "already has a high-intent alert in this run",
+    "adoption_alert_sent": "already has an adoption alert in this run",
+    "stated_need_alert_sent": "already has a stated-need alert in this run",
+}
+
+
+def no_high_fit(args: argparse.Namespace) -> int:
+    """Today's high-fit sign-ups with no alert, and why."""
+    rows = [
+        [r["segment"] or "none", r["account_name"], _triggers(r), r["people"], "; ".join(map(NO_ALERT.get, why))]
+        for r in _rows(args.high_fit / "not_alerted.csv")
+        for why in [r["reason"].split(";")]
+    ]
+    print_table(["Segment", "Account", "Today", "Who", "Why no alert"], rows, styles={"Why no alert": "held"})
+    return 0
+
+
+def small_orgs(args: argparse.Namespace) -> int:
+    rows = [
+        [r["request_id"], r["company"], r["size"], r["stated_need"], r["handled_by"]]
+        for r in _rows(args.inbound / "self_serve.csv")
+    ]
+    print_table(["Request", "Company", "Employees", "Asked about", "Goes to"], rows)
     return 0
 
 
@@ -418,20 +638,31 @@ def main(argv: list[str] | None = None) -> int:
     msg = sub.add_parser("messages")
     msg.add_argument("--inbound", type=Path, required=True)
     msg.add_argument("--accounts", required=True, help="account names, comma-separated")
-    sub.add_parser("reasons").add_argument("file", type=Path)
+    msg.add_argument("--full", action="store_true", help="every line, the form answers and plans too")
+    sub.add_parser("outcomes").add_argument("--inbound", type=Path, required=True)
     sub.add_parser("thresholds").add_argument("--config", type=Path, required=True)
     a = sub.add_parser("adoption")
     a.add_argument("--evaluate", type=Path, required=True)
     a.add_argument("--config", type=Path, required=True)
-    sub.add_parser("sizes").add_argument("--config", type=Path, required=True)
+    for name in ("signal-rules", "signals", "signal-example"):
+        p = sub.add_parser(name)
+        if name != "signal-example":
+            p.add_argument("--config", type=Path, required=True)
+        else:
+            p.add_argument("--account", required=True, help="the account's name")
+        if name != "signal-rules":
+            p.add_argument("--evaluate", type=Path, required=True)
+    z = sub.add_parser("sizes")
+    z.add_argument("--config", type=Path, required=True)
+    z.add_argument("--data", type=Path, required=True)
     c = sub.add_parser("context")
     c.add_argument("--inbound", type=Path, required=True)
-    c.add_argument("--part", choices=("form", "lookup"), required=True)
+    c.add_argument("--part", choices=("pages", "form", "lookup"), required=True)
     sub.add_parser("owned").add_argument("--inbound", type=Path, required=True)
     sub.add_parser("held").add_argument("--evaluate", type=Path, required=True)
-    g = sub.add_parser("growth")
-    g.add_argument("--growth", type=Path, required=True)
-    g.add_argument("--data", type=Path, required=True)
+    for name in ("high-fit", "no-high-fit"):
+        sub.add_parser(name).add_argument("--high-fit", type=Path, required=True)
+    sub.add_parser("small-orgs").add_argument("--inbound", type=Path, required=True)
     args = parser.parse_args(argv)
     MAX_WIDTH = args.max_width
     commands = {
@@ -442,10 +673,15 @@ def main(argv: list[str] | None = None) -> int:
         "inbound": inbound,
         "thresholds": thresholds,
         "adoption": adoption,
+        "signal-rules": signal_rules,
+        "signals": signals,
+        "signal-example": signal_example,
         "sizes": sizes,
-        "growth": growth,
+        "high-fit": high_fit_signals,
+        "no-high-fit": no_high_fit,
+        "small-orgs": small_orgs,
+        "outcomes": outcomes,
         "messages": messages,
-        "reasons": reasons,
         "context": context,
         "owned": owned,
         "held": held,

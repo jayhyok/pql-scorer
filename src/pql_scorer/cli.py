@@ -18,9 +18,22 @@ from pql_scorer.score import RunWriteError, check_can_save, format_report, score
 from pql_scorer.v2 import context as v2_context
 from pql_scorer.v2 import evaluate as v2_evaluate
 from pql_scorer.v2 import generate as v2_generate
-from pql_scorer.v2 import growth as v2_growth
+from pql_scorer.v2 import high_fit as v2_high_fit
 from pql_scorer.v2 import inbound as v2_inbound
 from pql_scorer.v2.settings import load_v2_settings
+
+
+def _request_dates(path: Path | None, data, settings):
+    """account_id -> request dates for the admin_clicks signal, or None without a requests file."""
+    if path is None:
+        return None
+    requests, _ = v2_inbound.load_requests(path)
+    return v2_inbound.request_dates(requests, data, settings)
+
+
+def _print_not_run(not_run: dict[str, str]) -> None:
+    for signal, why in not_run.items():
+        print(f"  signal not run: {signal}: {why}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,12 +121,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     v2_eval = commands.add_parser(
-        "evaluate-v2", help="Evaluate v2 data into local mock outputs: adoption alerts, review queue, mock CRM updates."
+        "evaluate-v2",
+        help="Evaluate v2 data into local mock outputs: high-intent alerts, review queue, mock CRM updates.",
     )
     v2_eval.add_argument("--data", type=Path, default=Path("data/v2"), help="Input folder (default: %(default)s).")
     v2_eval.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
     v2_eval.add_argument(
         "--out", type=Path, default=None, help="New output folder (default: runs/v2/<as-of>); never replaced."
+    )
+    v2_eval.add_argument(
+        "--requests",
+        type=Path,
+        default=None,
+        help="The Talk to Sales requests CSV: needed for the admin_clicks signal, which stops once an account asks.",
     )
 
     inbound = commands.add_parser(
@@ -136,23 +156,29 @@ def main(argv: list[str] | None = None) -> int:
         "--out", type=Path, default=None, help="New output folder (default: runs/v2/inbound_<as-of>); never replaced."
     )
 
-    v2_growth_cmd = commands.add_parser(
-        "growth-list-v2", help="Write each AE's weekly growth list from v2 snapshots (never an alert; local files)."
+    fit_cmd = commands.add_parser(
+        "high-fit-alerts-v2",
+        help="v2 high-fit signals: a real-time alert for each high-fit account or contact that signed up on the "
+        "as-of day. Local files only.",
     )
-    v2_growth_cmd.add_argument(
-        "--data", type=Path, default=Path("data/v2"), help="v2 data folder (default: %(default)s)."
+    fit_cmd.add_argument(
+        "--data", type=Path, required=True, help="A folder written by generate-v2-data (never modified)."
     )
-    v2_growth_cmd.add_argument(
-        "--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s)."
+    fit_cmd.add_argument("--config", type=Path, default=Path("config.yaml"), help="Config file (default: %(default)s).")
+    fit_cmd.add_argument(
+        "--out", type=Path, default=None, help="New output folder (default: runs/v2/high_fit_<as-of>); never replaced."
     )
-    v2_growth_cmd.add_argument(
-        "--out", type=Path, default=None, help="New output folder (default: runs/v2/growth_<as-of>); never replaced."
-    )
-    v2_growth_cmd.add_argument(
+    fit_cmd.add_argument(
         "--inbound",
         type=Path,
         default=None,
-        help="A route-inbound-v2 output folder: accounts with a stated-need alert there are left off (optional).",
+        help="A route-inbound-v2 output folder: an account with a stated-need alert there gets no second alert.",
+    )
+    fit_cmd.add_argument(
+        "--requests",
+        type=Path,
+        default=None,
+        help="The same requests CSV as evaluate-v2, so an account with an admin_clicks alert gets no second alert.",
     )
 
     args = parser.parse_args(argv)
@@ -191,39 +217,53 @@ def main(argv: list[str] | None = None) -> int:
         try:
             v2_settings = load_v2_settings(args.config)
             data = v2_evaluate.load_v2_data(args.data, v2_settings)
-            v2_result = v2_evaluate.evaluate_v2(data, v2_settings)
+            asked = _request_dates(args.requests, data, v2_settings)
+            v2_result = v2_evaluate.evaluate_v2(data, v2_settings, asked)
             out = args.out or Path("runs") / "v2" / v2_settings.as_of.isoformat()
-            path = v2_evaluate.write_v2_outputs(v2_result, out, data_dir=args.data)
-        except (ConfigError, v2_evaluate.V2DataError, OSError) as exc:
+            path = v2_evaluate.write_v2_outputs(v2_result, out, args.data, args.requests)
+        except (ConfigError, v2_evaluate.V2DataError, v2_inbound.RequestDataError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         changed = sum(1 for row in v2_result.crm if row["changed"])
         print(
-            f"v2 as of {v2_settings.as_of} (placeholder): {len(v2_result.alerts)} adoption alert(s), "
+            f"v2 as of {v2_settings.as_of} (placeholder): {len(v2_result.alerts)} alert(s), "
             f"{len(v2_result.review)} review item(s), {changed} mock CRM change(s). Local mock outputs only."
         )
         for row in v2_result.alerts:
-            print(f"  adoption -> {row['owner_id']}: {row['account_name']} ({row['account_id']}): {row['reason']}")
+            print(
+                f"  {row['alert']} -> {row['owner_id']}: {row['account_name']} ({row['account_id']}): {row['reason']}"
+            )
+        _print_not_run(v2_result.not_run)
         print(f"Wrote {path}/")
         return 0
 
-    if args.command == "growth-list-v2":
+    if args.command == "high-fit-alerts-v2":
         try:
             v2_settings = load_v2_settings(args.config)
             data = v2_evaluate.load_v2_data(args.data, v2_settings)
-            stated = v2_growth.load_stated_need_alerts(args.inbound, data) if args.inbound else None
-            g = v2_growth.growth_list(data, v2_settings, stated)
-            out = args.out or Path("runs") / "v2" / f"growth_{v2_settings.as_of.isoformat()}"
-            path = v2_growth.write_growth_outputs(g, out, data_dir=args.data, inbound_dir=args.inbound)
-        except (ConfigError, v2_evaluate.V2DataError, v2_growth.InboundAlertsError, OSError) as exc:
+            stated = v2_high_fit.load_stated_need_alerts(args.inbound, data) if args.inbound else None
+            asked = _request_dates(args.requests, data, v2_settings)
+            fit = v2_high_fit.high_fit_alerts(data, v2_settings, stated, asked)
+            out = args.out or Path("runs") / "v2" / f"high_fit_{v2_settings.as_of.isoformat()}"
+            path = v2_high_fit.write_high_fit_outputs(fit, out, args.data, args.inbound, args.requests)
+        except (
+            ConfigError,
+            v2_evaluate.V2DataError,
+            v2_high_fit.InboundAlertsError,
+            v2_inbound.RequestDataError,
+            OSError,
+        ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        owners = len({r["owner_id"] for r in g.listed})
         print(
-            f"Growth list as of {v2_settings.as_of} (placeholder): {len(g.listed)} listed for {owners} AE(s), "
-            f"{len(g.not_grown)} didn't grow, {len(g.past_limit)} past the limit, {len(g.left_off)} left off. "
-            "Growth alone makes no alert. Local files only."
+            f"High-fit signals for sign-ups on {v2_settings.as_of} (placeholder today): {len(fit.alerts)} alert(s), "
+            f"{len(fit.not_alerted)} sign-up(s) with no alert. Local mock outputs only, nothing is sent."
         )
+        for row in fit.alerts:
+            print(
+                f"  {row['alert']} -> {row['owner_id']}: {row['account_name']} ({row['account_id']}): {row['reason']}"
+            )
+        _print_not_run(fit.not_run)
         print(f"Wrote {path}/")
         return 0
 
@@ -246,8 +286,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE "
             f"({sum(1 for r in result.routed if not r['account_id'])} of them new companies), "
+            f"{len(result.self_serve)} small org(s) to self-serve or the sales agent, "
             f"{len(result.support)} to Support, "
-            f"{len(result.existing)} existing conversation(s), {len(result.customer)} for customer engagement, "
+            f"{len(result.existing)} existing conversation(s), {len(result.customer)} for the CSM, "
             f"{len(result.review)} for RevOps review, {len(result.alerts)} stated-need alert(s), "
             f"{len(result.messages)} mock message(s) (never sent). Synthetic mock routing only."
         )

@@ -1,7 +1,7 @@
 """Context for each inbound request (2026-12-30): what the requester put on the form, a synthetic lookup,
 the plans of the users signed up on the email's domain, and the account's last Closed Lost opportunity.
 
-Display only: nothing here changes routing, alerts, Support, review or the warm outbound list. (The account
+Display only: nothing here changes routing, alerts, Support, review or the signals. (The account
 status that does change routing, from the mock opportunities, lives in ``evaluate.account_status``.) It
 writes ``request_context.csv`` and feeds the AE mock messages. Synthetic data only: the "enrichment" file is
 a hand-made CSV, never a live lookup, and every link in it must be on a reserved ``.example`` domain.
@@ -18,6 +18,7 @@ from pql_scorer.v2.settings import V2Settings
 
 ENRICHMENT_COLUMNS = ["request_id", "job_title", "department", "industry", "country", "linkedin_url", "company_website"]
 LOOKUP_FIELDS = ENRICHMENT_COLUMNS[1:]
+NAMED_COLUMNS = [*ENRICHMENT_COLUMNS, "full_name"]  # 2026-12-31: the newer request files have no name
 NOT_FOUND = "not found"
 NOT_LOOKED_UP = "not looked up"
 NOT_AVAILABLE = "not available"
@@ -29,6 +30,7 @@ CONTEXT_COLUMNS = [
     "account_status",
     "requester_name",
     "email",
+    "request_type",
     "role",
     "company_size",
     "employee_count",
@@ -57,7 +59,7 @@ def load_enrichment(path: Path | str, request_ids: set[str]) -> dict[str, dict]:
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             header = next(reader, None)
-            if header != ENRICHMENT_COLUMNS:
+            if header not in (ENRICHMENT_COLUMNS, NAMED_COLUMNS):
                 raise EnrichmentError(f"{path}:1: expected columns {', '.join(ENRICHMENT_COLUMNS)}; got {header}.")
             out: dict[str, dict] = {}
             for line, row in enumerate(reader, start=2):
@@ -76,7 +78,7 @@ def load_enrichment(path: Path | str, request_ids: set[str]) -> dict[str, dict]:
                             f"{path}:{line}: {key} {r[key]!r} must be an https link on a .example host "
                             "(synthetic data only)."
                         )
-                out[rid] = {k: r[k] for k in LOOKUP_FIELDS}
+                out[rid] = {k: r[k] for k in header[1:]}
             return out
     except FileNotFoundError as exc:
         raise EnrichmentError(f"{path} not found.") from exc
@@ -155,7 +157,7 @@ def build(
     fields = dict.fromkeys(LOOKUP_FIELDS, "")
     if found and any(found.values()):
         state = "found"
-        fields.update(found)
+        fields.update({k: found[k] for k in LOOKUP_FIELDS})
     elif req.job_title.strip() or req.department.strip():  # the older request file carried these two
         state = "from the request"
         fields.update(job_title=req.job_title.strip(), department=req.department.strip())
@@ -175,6 +177,7 @@ def build(
         "account_status": {"": NOT_AVAILABLE, ev.SELLABLE: "can be sold to"}.get(status, ev.STATUS_LABEL.get(status)),
         "requester_name": req.requester_name.strip(),
         "email": email or req.email.strip(),
+        "request_type": req.request_type.strip(),
         "role": req.role.strip(),
         "company_size": form_size,
         "employee_count": employees_text,

@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import shutil
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 import pytest
 import yaml
+from adoption_on import ADOPTION_CONFIG, RAW_ON
+from small_orgs_off import SMALL_ORGS_OFF
 
 from pql_scorer.cli import main
 from pql_scorer.v2 import checks
@@ -25,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO_CONFIG = ROOT / "config.yaml"
 DEMO_REQUESTS = ROOT / "demo" / "v2_requests" / "requests.csv"
 HEADER = ["request_id", "received_date", "email", "company_name", "stated_need"]
-CHECK_COUNT = 18  # 9 until the demo feedback (2026-12-30) added 10-14; 15-16 the same day, later; 17-18 2026-12-31
+CHECK_COUNT = 21  # 9 until the demo feedback (2026-12-30) added 10-14; 15-16 the same day, later; 17-21 2026-12-31
 DEMO_ENRICHMENT = ROOT / "demo" / "v2_requests" / "enrichment.csv"
 
 
@@ -62,9 +64,21 @@ def _run_all(
     inbound = ["route-inbound-v2", "--data", str(data), "--requests", str(requests), "--as-of", "2026-12-15"]
     inbound += ["--enrichment", str(enrichment)] if enrichment else []
     for name, args in (
-        ("evaluate", ["evaluate-v2", "--data", str(data)]),
+        # the same requests as the checks get: without them the evaluator can't run admin_clicks, and check 19 says so
+        ("evaluate", ["evaluate-v2", "--data", str(data), "--requests", str(requests)]),
         ("inbound", inbound),
-        ("growth", ["growth-list-v2", "--data", str(data), "--inbound", str(root / "inbound")]),  # as the demo does
+        (
+            "high-fit",  # as the demo does
+            [
+                "high-fit-alerts-v2",
+                "--data",
+                str(data),
+                "--inbound",
+                str(root / "inbound"),
+                "--requests",
+                str(requests),
+            ],
+        ),
     ):
         paths[name] = root / name
         assert main([*args, "--out", str(paths[name]), "--config", str(config)]) == 0
@@ -114,7 +128,9 @@ def demo_data(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def run(tmp_path_factory, demo_data):
-    paths = _run_all(tmp_path_factory.mktemp("run"), demo_data, DEMO_REQUESTS, enrichment=DEMO_ENRICHMENT)
+    """The 20 requests, with the small-org rule off so every one still ends where it was planned to."""
+    root = tmp_path_factory.mktemp("run")
+    paths = _run_all(root, demo_data, DEMO_REQUESTS, config=SMALL_ORGS_OFF, enrichment=DEMO_ENRICHMENT)
     return {**paths, "require-needs": True}  # every demo request names a need (check 14)
 
 
@@ -122,7 +138,7 @@ def run(tmp_path_factory, demo_data):
 def broken(tmp_path, run):
     """A copy of the run's outputs (the inputs stay shared and untouched), to break on purpose."""
     paths = dict(run)
-    for key in ("evaluate", "inbound", "growth"):
+    for key in ("evaluate", "inbound", "high-fit"):
         paths[key] = Path(shutil.copytree(run[key], tmp_path / key))
     (tmp_path / "req").mkdir()
     paths["requests"] = Path(shutil.copy(run["requests"], tmp_path / "req" / "requests.csv"))  # never the repo file
@@ -132,7 +148,7 @@ def broken(tmp_path, run):
 @pytest.fixture(scope="module")
 def reseg(tmp_path_factory, generated):
     root = tmp_path_factory.mktemp("reseg")
-    raw = yaml.safe_load(REPO_CONFIG.read_text())
+    raw = yaml.safe_load(ADOPTION_CONFIG.read_text())  # the base data's one alert is Acme's adoption alert
     segs = {g["label"]: g for g in raw["v2"]["segments"]}
     segs["SMB"]["max"], segs["MM"]["min"] = 249, 250  # the demo's SMB 1-249, MM 250-2,499: Acme (400) becomes MM
     config = root / "config.yaml"
@@ -159,7 +175,7 @@ def test_the_demo_requests_end_as_planned(run):
         "D02": ("A-0001", "AE-1"),
         "D04": ("A-0002", "AE-2"),  # new.person@birch.example: a domain match, not a known contact
         "D05": ("A-0007", "AE-6"),
-        "D07": ("A-2006", "AE-10"),
+        "D07": ("A-2006", "AE-11"),
         "D08": ("A-2013", "AE-1"),  # no Sales owner: round robin among SMB AEs
         "D09": ("A-2004", "AE-9"),  # Maple, an Enterprise customer: an expansion request, no alert
         "D10": ("A-2001", "AE-2"),  # Other: billing (sales-facing), no alert
@@ -192,7 +208,7 @@ def test_the_demo_requests_end_as_planned(run):
     d11 = next(a for a in _read(run["inbound"] / "alerts.csv") if a["request_ids"] == "D11")
     assert "also stated, sales-facing: Other (We also need a quote for the enterprise plan) (D11)" in d11["reason"]
     alerts = {a["request_ids"]: a["owner_id"] for a in _read(run["inbound"] / "alerts.csv")}
-    assert alerts == {"D01": "AE-8", "D02": "AE-1", "D04": "AE-2", "D05": "AE-6", "D07": "AE-10", "D08": "AE-1"} | {
+    assert alerts == {"D01": "AE-8", "D02": "AE-1", "D04": "AE-2", "D05": "AE-6", "D07": "AE-11", "D08": "AE-1"} | {
         "D11": "AE-6",
         "D16": "AE-2",  # 2026-12-31: Enforced data policy from a new company, keyed by its domain
     }  # no alert for D03 (Dunlin) or D06 (Kestrel) since their opportunities (2026-12-30)
@@ -203,27 +219,16 @@ def test_the_demo_requests_end_as_planned(run):
     assert {(m["channels"], m["sent"]) for m in messages} == {("email; Slack", "no")}
     labels = {m["request_id"]: m["label"] for m in messages if m["label"]}
     assert labels == {"D09": "Expansion", "D16": "New company"}  # New company since 2026-12-31
-    adoption = [(a["account_id"], a["segment"]) for a in _read(run["evaluate"] / "alerts.csv")]
-    assert Counter(seg for _, seg in adoption) == {"SMB": 2, "MM": 1, "Enterprise": 1, "Strategic": 2}
+    signals = [(a["account_id"], a["alert"]) for a in _read(run["evaluate"] / "alerts.csv")]
+    # Juniper (A-2001) isn't here: D10, its own request, came after the admin's clicks.
+    alerted = ("A-0001", "A-2003", "A-2005", "A-2006", "A-2007", "A-2043", "A-2070", "A-2078")  # the last 3: new
+    assert signals == [(aid, "meaningful_signal") for aid in alerted]
     held = {r["subject"]: r["detail"] for r in _read(run["evaluate"] / "review_queue.csv")}
-    assert held["A-2002"].startswith("adoption alert held, not routed (open opportunity)")  # Kestrel
-    assert held["A-2004"].startswith("adoption alert held, not routed (Enterprise customer)")  # Maple
-    listed = [(r["owner_id"], r["account_id"], r["change"]) for r in _read(run["growth"] / "growth_list.csv")]
-    assert listed == [
-        ("AE-1", "A-2020", "6"),  # five of the 66 accounts added 2026-12-31, one per AE
-        ("AE-2", "A-2027", "8"),
-        ("AE-3", "A-2031", "5"),
-        ("AE-5", "A-2069", "9"),
-        ("AE-6", "A-2009", "12"),  # Rowan: its request went to Support (no alert), so it stays
-        ("AE-6", "A-2016", "7"),
-        ("AE-6", "A-2017", "6"),
-        ("AE-6", "A-2011", "5"),
-        ("AE-6", "A-2010", "3"),  # Spruce: its request went to RevOps review (no alert), so it stays
-        ("AE-7", "A-2071", "7"),
-    ]
-    left = {r["account_id"]: r["reason"] for r in _read(run["growth"] / "left_off.csv")}
-    assert (left["A-0007"], left["A-2008"]) == ("stated_need_alert_sent", "stated_need_alert_sent")  # Hazel, Quince
-    assert left["A-0001"] == "adoption_alert_sent;stated_need_alert_sent"  # Acme: both alerts
+    assert held["A-2002"].startswith("high-intent alert held, not routed (open opportunity)")  # Kestrel
+    assert held["A-2004"].startswith("high-intent alert held, not routed (Enterprise customer)")  # Maple
+    today = [(r["owner_id"], r["account_id"]) for r in _read(run["high-fit"] / "high_fit_alerts.csv")]
+    # Fennimore and Ellesquay, and Cinder Studios (18 employees) only because the small-org rule is off here
+    assert today == [("AE-3", "A-1001"), ("AE-2", "A-2027"), ("AE-8", "A-2079")]
 
 
 # --- every check passes on real outputs -----------------------------------------------------------------
@@ -244,7 +249,8 @@ def test_the_resegmented_run_passes_with_acme_as_mm_and_a_mismatch(reseg, capsys
     code, out = _check(reseg, capsys)
     assert code == 0, out
     assert (
-        "not applicable without --requests, --inbound, --growth and --require-needs: 3, 4, 7, 10, 11, 12, 13, 14" in out
+        "not applicable without --requests, --inbound, --high-fit and --require-needs: 3, 4, 6, 7, 10, 11, 12, 13, 14"
+        in out
     )
 
 
@@ -283,39 +289,34 @@ def test_separate_runs_on_two_days_each_alert(tmp_path, generated, capsys):
         assert code == 0, out
 
 
-# --- growth alone: a synthetic comparison -------------------------------------------------------------------
-
-
-def test_growth_history_changes_no_alert(tmp_path, demo_data, capsys):
-    """Birch's gain made large (0 -> 5 over 91 days, still far below its threshold of 50): the same alerts as
-    with no snapshot history at all, and every check passes."""
-    grown, flat = (
-        Path(shutil.copytree(demo_data, tmp_path / "grown")),
-        Path(shutil.copytree(demo_data, tmp_path / "flat")),
-    )
-    _edit(
-        grown / "account_snapshots.csv",
-        lambda rows: [
-            {**r, "active_people": "0"} if r["account_id"] == "A-2009" and r["snapshot_date"] == "2026-09-16" else r
-            for r in rows
-        ],
-    )
-    _edit(flat / "account_snapshots.csv", lambda rows: [])
-    a = _run_all(tmp_path / "a", grown, DEMO_REQUESTS)
-    b = _run_all(tmp_path / "b", flat, DEMO_REQUESTS)
-    # Rowan (1,800, MM; no alert): Hazel was used until its stated-need alert (2026-12-30) took it off the list.
-    rowan = next(r for r in _read(a["growth"] / "growth_list.csv") if r["account_id"] == "A-2009")
-    assert (rowan["change"], rowan["adoption_alert"]) == ("20", "no")
-    assert _read(b["growth"] / "growth_list.csv") == []  # no history: nobody can be ranked
-    for name in ("alerts.csv", "review_queue.csv", "mock_crm_updates.csv"):
-        assert (a["evaluate"] / name).read_bytes() == (b["evaluate"] / name).read_bytes(), name
-    assert (a["inbound"] / "alerts.csv").read_bytes() == (b["inbound"] / "alerts.csv").read_bytes()
-    for paths in (a, b):
-        code, out = _check(paths, capsys)
-        assert code == 0, out
-
-
 # --- each check fails on a broken copy, naming what failed -----------------------------------------------------
+
+
+def _change(path: Path, aid: str, key: str = "account_id", **values) -> None:
+    """Set cells on one account's rows; a callable gets the old value."""
+    rows = _read(path)
+    assert any(r[key] == aid for r in rows), (path.name, aid)
+    for r in rows:
+        if r[key] == aid:
+            r.update({k: v(r[k]) if callable(v) else v for k, v in values.items()})
+    _edit(path, lambda _: rows)
+
+
+def _swap(path: Path, aid: str, old: str, new: str, column: str = "reason") -> None:
+    """Replace text that is there in one account's cell, so a case can't pass by changing nothing."""
+    key = "subject" if path.name == "review_queue.csv" else "account_id"
+    assert any(old in r[column] for r in _read(path) if r[key] == aid), (path.name, aid, old)
+    _change(path, aid, key, **{column: lambda text: text.replace(old, new)})
+
+
+def _without(path: Path, key: str, aid: str) -> None:
+    assert any(r[key] == aid for r in _read(path)), (path.name, aid)
+    _edit(path, lambda rows: [r for r in rows if r[key] != aid])
+
+
+def _more_fit(p: dict, **values) -> None:
+    """One more high-fit alert, a copy of the first with ``values``."""
+    _edit(p["high-fit"] / "high_fit_alerts.csv", lambda rows: [*rows, {**rows[0], **values}])
 
 
 def _first(rows, **match):
@@ -337,7 +338,7 @@ BREAKS = {
     ),
     "alert_twice": (
         lambda p: _edit(p["evaluate"] / "alerts.csv", lambda rows: rows + rows),
-        {2: ["A-0001", "2 adoption alerts"]},
+        {2: ["A-0001", "2 meaningful_signal alerts"]},
     ),
     "request_missing": (
         lambda p: _edit(p["inbound"] / "routed.csv", lambda rows: [r for r in rows if r["request_id"] != "D02"]),
@@ -419,103 +420,11 @@ BREAKS = {
         lambda p: _edit(p["inbound"] / "mock_messages.csv", lambda rows: rows + [{**rows[0], "request_id": "D13"}]),
         {10: ["D13", "not routed"]},
     ),
-    "listed_with_adoption_alert": (  # Juniper (300, SMB) has an adoption alert this run
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: (
-                rows
-                + [{**rows[0], "owner_id": "AE-2", "segment": "SMB", "account_id": "A-2001", "adoption_alert": "yes"}]
-            ),
-        ),
-        {13: ["A-2001", "adoption alert"]},
-    ),
-    "listed_with_stated_need_alert": (  # Hazel (2,000, MM) has a stated-need alert this run (D05)
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: rows + [{**rows[0], "account_id": "A-0007", "adoption_alert": "no"}],
-        ),
-        {13: ["A-0007", "stated-need alert"]},
-    ),
     "request_without_need": (
         lambda p: _edit(
             p["requests"], lambda rows: [{**r, "stated_need": ""} if r["request_id"] == "D16" else r for r in rows]
         ),
         {14: ["D16", "no stated need"]},
-    ),
-    "below_threshold": (  # Birch: 5 daily users, threshold 50 (SMB floor)
-        lambda p: _edit(
-            p["evaluate"] / "alerts.csv",
-            lambda rows: (
-                rows
-                + [{**rows[0], "account_id": "A-0002", "account_name": "Birch", "owner_id": "AE-2", "segment": "SMB"}]
-            ),
-        ),
-        # Check 6 also flagged Birch while it was on the growth list; the size filter (2026-12-29) took it off.
-        {5: ["A-0002", "5 daily users", "threshold 50"]},
-    ),
-    "listed_account_alert_below_threshold": (  # Rowan: listed, MM threshold 360 (20% of 1,800)
-        lambda p: _edit(
-            p["evaluate"] / "alerts.csv",
-            lambda rows: (
-                rows
-                + [{**rows[0], "account_id": "A-2009", "account_name": "Rowan", "owner_id": "AE-6", "segment": "MM"}]
-            ),
-        ),
-        {5: ["A-2009", "threshold 360"], 6: ["A-2009", "below its threshold"], 13: ["A-2009", "adoption"]},
-    ),
-    "alerts_in_growth_folder": (
-        lambda p: shutil.copy(p["evaluate"] / "alerts.csv", p["growth"] / "alerts.csv"),
-        {6: ["alerts.csv"]},
-    ),
-    "growth_row_claims_alert": (
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: [{**r, "adoption_alert": "yes"} if r["account_id"] == "A-2009" else r for r in rows],
-        ),
-        {6: ["A-2009"]},
-    ),
-    "growth_alert_type": (
-        lambda p: _edit(
-            p["evaluate"] / "alerts.csv",
-            lambda rows: (
-                rows + [{**rows[0], "account_id": "A-0007", "alert": "growth", "owner_id": "AE-6", "segment": "MM"}]
-            ),
-        ),
-        {6: ["A-0007", "growth"]},
-    ),
-    "over_the_limit": (  # two real Strategic accounts (no size minimum) on AE-10's list, over a limit of 1 set here
-        lambda p: (
-            _limit_config(p, 1)
-            or _edit(
-                p["growth"] / "growth_list.csv",
-                lambda rows: (
-                    rows
-                    + [
-                        {**rows[0], "owner_id": "AE-10", "segment": "Strategic", "account_id": aid, "rank": rank}
-                        for aid, rank in (("A-1005", "1"), ("A-1006", "2"))
-                    ]
-                ),
-            )
-        ),
-        {7: ["AE-10", "Strategic", "2", "limit 1"]},
-    ),
-    "listed_under_minimum": (  # size filter (2026-12-29): Birch (60) is under SMB's minimum of 250
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: rows + [{**rows[0], "owner_id": "AE-2", "account_id": "A-0002", "adoption_alert": "no"}],
-        ),
-        {7: ["A-0002", "60 employees", "minimum of 250"]},
-    ),
-    "listed_without_count": (  # Fir has no employee count, so its size can't be told
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: rows + [{**rows[0], "owner_id": "AE-3", "account_id": "A-0005", "adoption_alert": "no"}],
-        ),
-        {7: ["A-0005", "no employee count"]},
-    ),
-    "expected_adoption_alert_removed": (
-        lambda p: _edit(p["evaluate"] / "alerts.csv", lambda rows: []),
-        {9: ["A-0001", "82 daily users", "threshold 80"]},
     ),
     "expected_stated_need_alert_removed": (
         lambda p: _edit(p["inbound"] / "alerts.csv", lambda rows: []),
@@ -567,14 +476,7 @@ BREAKS = {
         lambda p: _edit(p["inbound"] / "alerts.csv", lambda rows: rows + [{**rows[0], "account_id": "A-2002"}]),
         {16: ["A-2002", "an open opportunity"]},
     ),
-    "enterprise_customer_listed": (  # Maple is an Enterprise customer
-        lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: rows + [{**rows[0], "owner_id": "AE-9", "account_id": "A-2004", "segment": "Enterprise"}],
-        ),
-        {16: ["A-2004", "warm outbound list"]},
-    ),
-    "enterprise_customer_routed_without_expansion": (  # D03 (Dunlin) moved from customer engagement to an AE
+    "enterprise_customer_routed_without_expansion": (  # D03 (Dunlin) moved from the CSM to an AE
         lambda p: (
             _edit(p["inbound"] / "customer_requests.csv", lambda rows: []),
             _edit(
@@ -600,21 +502,21 @@ BREAKS = {
             p["inbound"] / "customer_requests.csv",
             lambda rows: rows + [{**rows[0], "request_id": "D09", "account_id": "A-2004"}],
         ),
-        {16: ["D09", "expansion request sent to customer engagement"]},
+        {16: ["D09", "expansion request sent to the CSM"]},
     ),
-    # 2026-12-31: the closed lost pause (Aspen A-2018, 14 days; Bayberry A-2019, 60 of its rep's 90) and new companies
+    # 2026-12-31: the closed lost pause (Aspen A-2018, 14 days; Bayberry A-2019, 60 of its owner's 90) and new companies
     "paused_account_alerted": (
         lambda p: _edit(
             p["evaluate"] / "alerts.csv", lambda rows: rows + [{**rows[0], "account_id": "A-2018", "owner_id": "AE-1"}]
         ),
         {17: ["A-2018", "closed lost recently", "2026-12-01, Budget"]},
     ),
-    "paused_account_listed": (
+    "pause_window_wrongly_in_review": (  # Bayberry's window is approved
         lambda p: _edit(
-            p["growth"] / "growth_list.csv",
-            lambda rows: rows + [{**rows[0], "owner_id": "AE-3", "segment": "SMB", "account_id": "A-2019"}],
+            p["evaluate"] / "review_queue.csv",
+            lambda rows: rows + [{**rows[0], "subject": "A-2019", "reason_code": "pause_window_not_approved"}],
         ),
-        {17: ["A-2019", "warm outbound list"]},
+        {17: ["A-2019", "needs no review row"]},
     ),
     "paused_message_without_the_note": (  # D01's message moved onto Aspen, with no closed-lost line
         lambda p: _edit(
@@ -670,14 +572,195 @@ BREAKS = {
         ),
         {18: ["unknownco.example", "AE-2, AE-3", "not one AE"]},
     ),
+    # high-fit alerts (2026-12-31): Fennimore (A-2027) and Ellesquay (A-2079) today; Greywether (A-2082) stays quiet
+    "high_fit_beside_a_stated_need_alert": (  # Hazel has a stated-need alert this run (D05)
+        lambda p: _more_fit(p, account_id="A-0007", owner_id="AE-6", segment="MM"),
+        {13: ["A-0007", "stated-need alert"]},
+    ),
+    "high_fit_beside_a_high_intent_alert": (
+        lambda p: _more_fit(p, account_id="A-2007", owner_id="AE-11", segment="Strategic"),
+        {13: ["A-2007", "high-intent alert"], 7: ["A-2007", "nothing in today's sign-ups"]},
+    ),
+    "high_fit_on_an_enterprise_customer": (
+        lambda p: _more_fit(p, account_id="A-2004", owner_id="AE-9", segment="Enterprise"),
+        {16: ["A-2004", "a high-fit alert"]},
+    ),
+    "high_fit_on_a_paused_account": (
+        lambda p: _more_fit(p, account_id="A-2019", owner_id="AE-3", segment="SMB"),
+        {17: ["A-2019", "a high-fit alert"]},
+    ),
+    "high_fit_twice": (
+        lambda p: _edit(p["high-fit"] / "high_fit_alerts.csv", lambda rows: rows + rows[:1]),
+        {6: ["A-1001", "2 high-fit alerts"]},
+    ),
+    "high_fit_to_another_ae": (
+        lambda p: _change(p["high-fit"] / "high_fit_alerts.csv", "A-2079", owner_id="AE-9"),
+        {6: ["A-2079", "sent to AE-9", "AE-8"]},
+    ),
+    "high_fit_about_an_earlier_day": (
+        lambda p: _change(p["high-fit"] / "high_fit_alerts.csv", "A-2079", signup_date="2026-12-12"),
+        {6: ["A-2079", "2026-12-12, not today (2026-12-15)"]},
+    ),
+    "high_fit_with_another_trigger": (
+        lambda p: _change(p["high-fit"] / "high_fit_alerts.csv", "A-2027", triggers="high_fit_contact"),
+        {7: ["A-2027", "expected ['new_workspace']"]},
+    ),
+    "high_fit_naming_another_person": (
+        lambda p: _change(p["high-fit"] / "high_fit_alerts.csv", "A-2079", people="someone@ellesquay.example, CIO"),
+        {7: ["A-2079", "someone@ellesquay.example", "marco.silva@ellesquay.example"]},
+    ),
+    "high_fit_account_called_ordinary": (
+        lambda p: _change(p["high-fit"] / "high_fit_alerts.csv", "A-2027", high_fit_account="no"),
+        {7: ["A-2027", "high_fit_account"]},
+    ),
+    "upper_market_workspace_alerted": (  # Greywether: a new workspace, but Enterprise alerts on contacts only
+        lambda p: _more_fit(p, account_id="A-2082", owner_id="AE-9", segment="Enterprise"),
+        {7: ["A-2082", "nothing in today's sign-ups"], 20: ["A-2082"]},
+    ),
+    "small_org_alerted": (  # Cinder Studios: a Head of Operations today, but 18 employees
+        lambda p: p.update(config=REPO_CONFIG),  # the outputs from the run with the rule off
+        {20: ["A-1001", "a reason not to send one"]},
+    ),
+    "high_fit_missing": (
+        lambda p: _without(p["high-fit"] / "high_fit_alerts.csv", "account_id", "A-2079"),
+        {20: ["A-2079", "no alert and no reason"]},
+    ),
+    "high_fit_silenced_for_no_reason": (
+        lambda p: (
+            _without(p["high-fit"] / "high_fit_alerts.csv", "account_id", "A-2079"),
+            _change(p["high-fit"] / "not_alerted.csv", "A-2082", account_id="A-2079"),
+        ),
+        {20: ["A-2079", "nothing in the data stops it"]},
+    ),
+    # the three signals added 2026-12-31: Cobbleton (A-2043), Castlereigh (A-2070) and Brantmoor (A-2078)
+    "spread_person_missing": (
+        lambda p: _swap(
+            p["evaluate"] / "alerts.csv", "A-2043", "noah.finch@cobbleton.example in Art", "someone in Art"
+        ),
+        {19: ["A-2043", "adoption_spread evidence missing", "noah.finch@cobbleton.example"]},
+    ),
+    "move_from_another_company": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-2070", "from Cresswater Analytics", "from Acme"),
+        {19: ["A-2070", "Cresswater Analytics", "Acme"]},
+    ),
+    "dip_with_other_words": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-2078", "to 47,316", "to 37,316"),
+        {19: ["A-2078", "usage_dip evidence", "47316", "37316"]},
+    ),
+    "dip_alert_missing": (
+        lambda p: _without(p["evaluate"] / "alerts.csv", "account_id", "A-2078"),
+        {19: ["A-2078", "usage_dip in the data, but no alert or hold"]},
+    ),
+    # check 19 (2026-12-31): a missing or extra alert, signal, date or piece of evidence, and wrong holds
+    "signal_alert_missing": (
+        lambda p: _without(p["evaluate"] / "alerts.csv", "account_id", "A-2005"),
+        {19: ["A-2005", "admin_clicks in the data, but no alert or hold"]},
+    ),
+    "signal_alert_for_a_near_miss": (  # Elstead: its second workspace has 2 active people, not 3
+        lambda p: _edit(
+            p["evaluate"] / "alerts.csv",
+            lambda rows: rows + [{**rows[0], "account_id": "A-2058"}],
+        ),
+        {19: ["A-2058", "names workspaces, the data doesn't show it"]},
+    ),
+    "signal_left_out_of_the_alert": (  # Pine has both; its alert names only one
+        lambda p: _change(p["evaluate"] / "alerts.csv", "A-2007", reason=lambda r: r[r.index("workspaces: ") :]),
+        {19: ["A-2007", "doesn't name admin_clicks"]},
+    ),
+    "workspace_missing_from_the_evidence": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-0001", ", Sales (12 people)", ""),
+        {19: ["A-0001", "workspaces evidence missing: Sales / 12"]},
+    ),
+    "extra_workspace_in_the_evidence": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-0001", "(12 people)", "(12 people), Legal (9 people)"),
+        {19: ["A-0001", "the data doesn't show: Legal / 9"]},
+    ),
+    "wrong_people_count": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-2006", "Legal (22 people)", "Legal (220 people)"),
+        {19: ["A-2006", "missing: Legal / 22", "doesn't show: Legal / 220"]},
+    ),
+    "click_missing_from_the_evidence": (  # the middle of three would keep first and last date; here the first goes
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-2005", "MDM on 2026-12-09, ", ""),
+        {19: ["A-2005", "admin_clicks evidence missing", "MDM / 2026-12-09"]},
+    ),
+    "extra_click_in_the_evidence": (  # between the real first and last dates, so only the evidence check sees it
+        lambda p: _swap(
+            p["evaluate"] / "alerts.csv", "A-2005", "MDM on 2026-12-09, ", "MDM on 2026-12-09, SCIM on 2026-12-10, "
+        ),
+        {19: ["A-2005", "the data doesn't show", "SCIM / 2026-12-10"]},
+    ),
+    "another_admin_in_the_evidence": (
+        lambda p: _swap(p["evaluate"] / "alerts.csv", "A-2005", "admin user0930@", "admin someone@"),
+        {19: ["A-2005", "someone@nettle.example"]},
+    ),
+    "signals_file_evidence_changed": (
+        lambda p: _swap(
+            p["evaluate"] / "signals.csv", "A-2003", "Dispatch (18 people)", "Dispatch (81 people)", "evidence"
+        ),
+        {19: ["A-2003", "signals.csv's evidence for workspaces"]},
+    ),
+    "signals_row_twice": (
+        lambda p: _edit(p["evaluate"] / "signals.csv", lambda rows: rows + rows[:1]),
+        {19: ["A-0001", "in signals.csv twice"]},
+    ),
+    "hold_missing": (
+        lambda p: _without(p["evaluate"] / "review_queue.csv", "subject", "A-2002"),
+        {19: ["A-2002", "workspaces in the data, but no alert or hold"]},
+    ),
+    "held_alert_also_sent": (  # Kestrel: an open opportunity
+        lambda p: _edit(
+            p["evaluate"] / "alerts.csv",
+            lambda rows: rows + [{**rows[0], "account_id": "A-2002", "owner_id": "AE-5", "segment": "MM"}],
+        ),
+        {16: ["A-2002"], 19: ["A-2002", "both sent and held", "must be held (open opportunity)"]},
+    ),
+    "held_for_no_reason": (  # Acme: nothing holds it
+        lambda p: (
+            _without(p["evaluate"] / "alerts.csv", "account_id", "A-0001"),
+            _change(p["evaluate"] / "review_queue.csv", "A-2002", key="subject", subject="A-0001"),
+        ),
+        {19: ["A-0001", "nothing in the data holds it"]},
+    ),
+    "held_with_the_wrong_reason": (
+        lambda p: _swap(
+            p["evaluate"] / "review_queue.csv", "A-2018", "2026-12-01, Budget", "2026-11-01, Timing", "detail"
+        ),
+        {19: ["A-2018", "the hold doesn't say 'closed lost recently: 2026-12-01, Budget'"]},
+    ),
+    "hold_evidence_missing": (
+        lambda p: _swap(p["evaluate"] / "review_queue.csv", "A-2004", ", Treasury (60 people)", "", "detail"),
+        {19: ["A-2004", "evidence missing: Treasury / 60"]},
+    ),
+    "hold_evidence_extra": (
+        lambda p: _swap(
+            p["evaluate"] / "review_queue.csv", "A-2018", "clicked ", "clicked SCIM on 2026-12-12, ", "detail"
+        ),
+        {19: ["A-2018", "the data doesn't show", "SCIM / 2026-12-12"]},
+    ),
+}
+
+# the adoption alert's cases, on a run with that alert on (it is off by default since 2026-12-31)
+ADOPTION_BREAKS = {
+    "below_threshold": (  # Birch: 5 daily users, threshold 50 (SMB floor)
+        lambda p: _edit(
+            p["evaluate"] / "alerts.csv",
+            lambda rows: (
+                rows
+                + [{**rows[0], "account_id": "A-0002", "account_name": "Birch", "owner_id": "AE-2", "segment": "SMB"}]
+            ),
+        ),
+        # Check 6 also flagged Birch while it was on the growth list; the size filter (2026-12-29) took it off.
+        {5: ["A-0002", "5 daily users", "threshold 50"]},
+    ),
+    "expected_adoption_alert_removed": (
+        lambda p: _edit(p["evaluate"] / "alerts.csv", lambda rows: []),
+        {9: ["A-0001", "82 daily users", "threshold 80"]},
+    ),
 }
 
 
-@pytest.mark.parametrize("name", sorted(BREAKS))
-def test_each_check_fails_on_a_broken_copy(broken, capsys, name):
-    change, expected = BREAKS[name]
-    change(broken)
-    code, out = _check(broken, capsys)
+def _assert_fails(paths, capsys, expected) -> None:
+    code, out = _check(paths, capsys)
     assert code == 1, out
     fails = _fails(out)
     assert set(expected) <= set(fails), out
@@ -685,6 +768,67 @@ def test_each_check_fails_on_a_broken_copy(broken, capsys, name):
         for word in words:
             assert word in fails[number], (number, word, out)
     assert "check(s) failed" in out
+
+
+@pytest.mark.parametrize("name", sorted(BREAKS))
+def test_each_check_fails_on_a_broken_copy(broken, capsys, name):
+    change, expected = BREAKS[name]
+    change(broken)
+    _assert_fails(broken, capsys, expected)
+
+
+def test_a_pause_window_without_approval_must_be_in_review(tmp_path, run, capsys):
+    """The approval is taken away after the run: no review row, and nothing in the data holds Bayberry's alert."""
+    paths = dict(run, data=Path(shutil.copytree(run["data"], tmp_path / "data")))  # the other tests share the data
+    _edit(
+        paths["data"] / "mock_salesforce_accounts.csv",
+        lambda rows: [{**r, "closed_lost_pause_approved": ""} for r in rows],
+    )
+    _assert_fails(paths, capsys, {17: ["A-2019", "has no review row"], 19: ["A-2019"]})
+
+
+@pytest.fixture(scope="module")
+def adoption_run(tmp_path_factory, demo_data):
+    """The same run with the adoption alert turned on in the config."""
+    root = tmp_path_factory.mktemp("adoption")
+    config = root / "config.yaml"  # small orgs off too, as in ``run``
+    config.write_text(yaml.safe_dump({**RAW_ON, "v2": {**RAW_ON["v2"], "small_orgs": None}}, sort_keys=False))
+    return _run_all(root, demo_data, DEMO_REQUESTS, config=config, enrichment=DEMO_ENRICHMENT)
+
+
+@pytest.mark.parametrize("name", [None, *sorted(ADOPTION_BREAKS)])
+def test_the_adoption_checks_still_work_with_the_alert_on(tmp_path, adoption_run, capsys, name):
+    paths = dict(adoption_run)
+    for key in ("evaluate", "high-fit"):
+        paths[key] = Path(shutil.copytree(adoption_run[key], tmp_path / key))
+    if name is None:
+        code, out = _check(paths, capsys)
+        assert code == 0, out
+        return
+    change, expected = ADOPTION_BREAKS[name]
+    change(paths)
+    _assert_fails(paths, capsys, expected)
+
+
+def test_an_adoption_alert_fails_while_the_config_has_it_off(run, adoption_run, capsys):
+    code, out = _check(dict(run, evaluate=adoption_run["evaluate"]), capsys)
+    assert code == 1 and "adoption_alert is off in the config" in _fails(out)[5], out
+
+
+def test_check_19_catches_an_evaluator_run_without_the_requests(tmp_path, run, capsys):
+    """How check 19 first failed here (2026-12-31): evaluate-v2 ran without --requests, so admin_clicks didn't run,
+    while the checks had the requests. That is a real gap in the alerts, and the check has to say so."""
+    out_dir = tmp_path / "evaluate"
+    args = ["evaluate-v2", "--data", str(run["data"]), "--out", str(out_dir), "--config", str(REPO_CONFIG)]
+    assert main(args) == 0
+    code, out = _check(dict(run, evaluate=out_dir), capsys)
+    assert code == 1 and "A-2005: admin_clicks in the data, but no alert or hold" in _fails(out)[19], out
+    assert "A-2007: the alert or hold doesn't name admin_clicks" in _fails(out)[19]
+
+
+def test_the_checks_import_no_rule_code():
+    source = (ROOT / "src" / "pql_scorer" / "v2" / "checks.py").read_text()
+    assert "import pql_scorer" not in source and "from pql_scorer" not in source
 
 
 def test_a_missing_mismatch_row_fails(tmp_path, reseg, capsys):
@@ -753,7 +897,7 @@ def test_a_blank_segment_still_fails_for_a_valid_or_missing_count(tmp_path, gors
     [
         (lambda p: (p["evaluate"] / "review_queue.csv").unlink(), ["review_queue.csv", "missing"]),
         (lambda p: (p["inbound"] / "routed.csv").unlink(), ["routed.csv", "missing"]),
-        (lambda p: (p["growth"] / "growth_list.csv").write_text(""), ["growth_list.csv", "no header"]),
+        (lambda p: (p["high-fit"] / "high_fit_alerts.csv").write_text(""), ["high_fit_alerts.csv", "no header"]),
         (
             lambda p: _drop_column(p["evaluate"] / "alerts.csv", "segment"),
             ["alerts.csv", "segment"],
@@ -784,29 +928,20 @@ def test_missing_or_unreadable_inputs_fail_closed(broken, capsys, change, words)
 
 def test_a_missing_config_key_fails_closed(tmp_path, run, capsys):
     raw = yaml.safe_load(REPO_CONFIG.read_text())
-    del raw["v2"]["segments"][0]["growth_list"]
+    del raw["v2"]["segments"][0]["high_fit"]
     config = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump(raw))
     code, out = _check(dict(run, config=config), capsys)
-    assert code == 1 and "growth_list" in out, out
+    assert code == 1 and "high_fit" in out, out
 
 
-def test_a_missing_size_filter_key_fails_closed(tmp_path, run, capsys):
+def test_a_missing_high_fit_key_fails_closed(tmp_path, run, capsys):
     raw = yaml.safe_load(REPO_CONFIG.read_text())
-    del raw["v2"]["segments"][1]["growth_list"]["min_share_of_segment_max"]
+    del raw["v2"]["segments"][1]["high_fit"]["account_share"]
     config = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump(raw))
     code, out = _check(dict(run, config=config), capsys)
-    assert code == 1 and "min_share_of_segment_max" in out, out
-
-
-def _limit_config(paths: dict[str, Path], n: int) -> None:
-    """Point the checks at a copy of config.yaml with every segment's growth_list.max_accounts set to ``n``."""
-    raw = yaml.safe_load(REPO_CONFIG.read_text())
-    for g in raw["v2"]["segments"]:
-        g["growth_list"]["max_accounts"] = n
-    paths["config"] = paths["growth"].parent / "limit-config.yaml"
-    paths["config"].write_text(yaml.safe_dump(raw, sort_keys=False))
+    assert code == 1 and "account_share" in out, out
 
 
 def _drop_column(path: Path, column: str) -> None:
@@ -819,7 +954,7 @@ def _drop_column(path: Path, column: str) -> None:
 # --- the demo script -----------------------------------------------------------------------------------------
 
 
-ALL_20 = str(DEMO_REQUESTS.parent)  # DEMO_REQUESTS=...: the demo itself uses demo/v2_requests_10 (test_v2_demo.py)
+ALL_20 = str(DEMO_REQUESTS.parent)  # DEMO_REQUESTS=...: the demo itself uses demo/v2_requests_12 (test_v2_demo.py)
 
 
 def _demo_env(tmp_path: Path, internal: bool = False, short: bool = False, **more: str) -> dict[str, str]:
@@ -864,25 +999,33 @@ def _pauses(tmp_path: Path) -> list[str]:
     return log.read_text().split() if log.exists() else []
 
 
-def test_the_short_demo_fits_120_columns_and_pauses_nine_times(tmp_path):
+def test_the_short_demo_fits_120_columns_and_pauses_ten_times(tmp_path):
     """DEMO_SHORT=1 (2026-12-30): for a two-minute recording."""
     out, run = _demo(tmp_path, short=True, DEMO_REQUESTS=ALL_20)
     lines = out.splitlines()
     assert max(len(line) for line in lines) <= 120, max(lines, key=len)
-    # steps 1-5, then in step 2 (2026-12-30, later) the form table, the lookup table, routed, three messages
-    assert _pauses(tmp_path) == ["7"] * 9
-    assert "Mock message (email + Slack, not sent)" not in out  # no message column in short mode
-    for rid in ("D01", "D16", "D09"):  # closed lost, a new company, expansion (D16 since 2026-12-31)
+    # steps 1-5, then in step 2 small orgs, the requests, the lookup table, two messages, the rest
+    assert _pauses(tmp_path) == ["7"] * 10
+    assert "Mock message (email + Slack, not sent)" not in out  # no message column
+    for rid in ("D01",):  # closed lost before; none of the 20 is a new company of 100 or more
         assert f"Talk to Sales request {rid} from" in out
-    assert "request D02 from" not in out and "request D08 from" not in out
-    for text in ("Submitted on the form:", "Looked up (synthetic", "Already have an owner", "Held, not sent"):
+    assert not any(f"request {rid} from" in out for rid in ("D02", "D08", "D09"))  # D09 (Maple): not featured
+    for text in (
+        "What came with each request:",
+        "Looked up (synthetic",
+        "Already have an owner",
+        "Held, not sent",
+    ):
         assert text in out, text
-    assert "Expansion: Talk to Sales request D09" in out and "    Last closed lost  2026-08-14, Budget" in out
-    assert "(differs: 400" in out  # D02 Acme: the form's 500-2499 and our 400, both shown
+    saved = {m["request_id"]: m["message"] for m in _read(run / "inbound" / "mock_messages.csv")}
+    assert "Expansion: Talk to Sales request D09" in saved["D09"]  # still routed and saved
+    assert "    Last closed lost  2026-08-14, Budget" in out
+    assert re.search(r"500-2499 \(differs: .*\n +400 employees in", out)  # D02 Acme: the form's size and our 400
     assert "linkedin.example" not in out.split("Mock messages")[0]  # links only in the messages and the CSV
     assert "The full message for every routed request, with the form answers, is in mock_messages.csv." in out
-    assert "Left off the list, by reason (one account can have more than one reason):" in out
-    assert "adoption_alert_sent" in out and "A-2012" not in out  # counts, not the account table
+    assert "Signed up today, but no alert:" in out
+    for word in ("warm outbound", "batch list", "growth list", "left off"):
+        assert word not in out.casefold(), word  # gone since the high-fit alerts (2026-12-31)
     assert f"All {CHECK_COUNT} checks passed." in out
     assert (run / "inbound" / "mock_messages.csv").exists()
 
@@ -897,9 +1040,9 @@ def test_the_demo_runs_end_to_end(tmp_path):
     out, run = _demo(tmp_path, DEMO_REQUESTS=ALL_20)
     headings = [
         "1. Synthetic data",
-        "2. Primary alert: inbound stated need",
-        "3. Secondary alert: meaningful adoption",  # the deck's names (2026-12-31)
-        "4. Warm outbound: high-fit accounts (at least half of their segment's top size; Strategic has no minimum)",
+        "2. Clear inbound signals: stated needs on Talk to Sales",  # the deck's three buckets (2026-12-31)
+        "3. High-intent signals: existing workspaces and users (placeholders)",
+        "4. High-fit signals: new users and workspaces today",
         "5. Quality checks",
     ]
     assert [out.index(h) for h in headings] == sorted(out.index(h) for h in headings)
@@ -909,35 +1052,44 @@ def test_the_demo_runs_end_to_end(tmp_path):
     for text in (
         # requester fields shown directly; since 2026-12-31 the department is the contact record's when it has one
         "Maria Lopez, IT Director, IT",
-        "Pricing for 300 more seats",  # Other's text (the form table names only the need since 2026-12-30, later)
-        "Submitted on the form:",
+        "What came with each request:",
+        "The form and its workflow are in the deck, not built here.",
+        "Lookups: synthetic, from a local file. No real lookup runs.",
+        "20 requests: 8 to an AE; 1 to the CSM; 2 from small orgs, to no rep; ",
         "Looked up (synthetic",
         "Already have an owner",
         "Held, not sent",
-        "Mock message (email + Slack, not sent)",
+        "Mock messages (email + Slack, not sent)",
         "Sent to Support (not Sales):",
         "Sent to RevOps for review:",
-        "Daily users needed",
-        "List minimum (employees)",
-        "Time period",
-        "last 90 days",
-        "+12",
-        "adoption_alert_sent",
-        "stated_need_alert_sent",
-        "accounts with an alert in the same run are left off",
+        # the deck's story (2026-12-31): what alerts, one alert as its AE reads it, what is held, and the batch list
+        "synthetic data as of 2026-12-15, local files only, nothing is sent",
+        "made-up fixtures, not market data",
+        "that Wispr logs admin clicks this way is an assumption",
+        "Only admin_clicks looks at requests",
+        "a request on the same day counts as since",
+        "The other signals are independent of requests.",
+        "To         AE-9, the account's current Sales owner (mock: a local file, not sent)",
+        "Next step  suggested: ",
+        "Limit: no history is kept between runs, so the same click alerts again",
+        "There is no list to work through.",
+        "This run plays one day, 2026-12-15, as today",
+        "the top 20% of each segment's own accounts by employee count",
+        "Greywether Telecom",
     ):
         assert text in out, text
+    assert "haven't asked for Sales" not in out  # only the click signal looks at requests
     assert "Sent to a person for review" not in out and "Days compared" not in out
     assert out.count(f"All {CHECK_COUNT} checks passed.") == 1
     checks_txt = (run / "checks.txt").read_text()  # the re-segmented checks still ran, quietly
     assert (
         f"All {CHECK_COUNT} checks passed." in checks_txt and "All 7 checks passed." in checks_txt
-    )  # 6 until check 17 (2026-12-31)
+    )  # 7 since check 6 needs --high-fit (2026-12-31)
     assert (run / "reseg" / "config.yaml").exists()
-    assert "owner_id,segment,rank" not in out and "account_id,account_name" not in out  # tables, not raw CSV
+    assert "account_id,account_name,alert" not in out and "account_id,account_name" not in out  # tables, not raw CSV
 
 
 def test_the_internal_demo_also_shows_the_resegmentation(tmp_path):
     out, _ = _demo(tmp_path, internal=True)
     assert "Internal: re-segmentation" in out and "owner_segment_mismatch" in out
-    assert out.count("All 7 checks passed.") == 1  # 6 until check 17 (2026-12-31)
+    assert out.count("All 7 checks passed.") == 1  # 7 since check 6 needs --high-fit (2026-12-31)

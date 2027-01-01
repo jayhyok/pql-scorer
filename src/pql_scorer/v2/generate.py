@@ -25,7 +25,7 @@ nothing here talks to a CRM, an enrichment service or email.
   never results: the evaluator's tests compare them with what the engine actually produces.
 * *Filler* (``A-1001`` up) is seeded random data, built so it can never cross a threshold.
 * *Hazel* (``A-0007``, added 2026-12-29) is one more hand-built account: MM, AE-6, live for 42
-  days and growing, for the weekly growth list. Its rows come after every other row, so no existing row
+  days and growing, first made for a list that is gone. Its rows come after every other row, so no existing row
   or ID moves; its contact IDs follow the filler's.
 
 * *Demo accounts* (``A-2001`` up, 2026-12-30) only with ``--demo``: made-up accounts for ``demo_v2.sh`` (a
@@ -35,7 +35,10 @@ nothing here talks to a CRM, an enrichment service or email.
   hot, growing SMB accounts in the closed lost pause, after those; A-2020 to A-2085, also 2026-12-31, are 49 SMB,
   8 MM, 6 Enterprise and 3 Strategic accounts that bring the demo to 100, see ``DEMO_MORE_SMB``). Their rows
   come after every base row (``usage.csv`` is sorted by date, so there they interleave), so the base files are
-  unchanged without ``--demo``. They add no ``_expected.csv`` rows: no test compares them. ``--demo`` also gives
+  unchanged without ``--demo``. Since later on 2026-12-31 ``--demo`` also writes workspaces, their admins and click
+  events and a person move (the high-intent signals), and some accounts have new sign-ups (the high-fit signals): see
+  ``DEMO_MORE_WORKSPACES``, ``DEMO_CLICKS``, ``DEMO_FIRST_USERS``, ``DEMO_DECISION_MAKERS`` and ``DEMO_LATE_SIGNUPS``.
+  They add no ``_expected.csv`` rows: no test compares them. ``--demo`` also gives
   Gorse (``A-0006``) 120 employees, so no demo account has an invalid count.
 
 ``account_snapshots.csv`` (2026-12-29) has each account's active people once a week, ending on as_of and
@@ -95,15 +98,21 @@ FILES = {
     "account_snapshots.csv": SNAPSHOTS_COLUMNS,
     "_expected.csv": EXPECTED_COLUMNS,
 }
-# Written with --demo only (2026-12-30): mock opportunities (they change routing) and contact plans (display only).
-# With --demo the mock CRM also has a rep's closed lost pause window (2026-12-31; blank: the config's default).
-CRM_DEMO_COLUMNS = [*CRM_COLUMNS, "closed_lost_pause_days"]
+# Written with --demo only: mock opportunities (they change routing) and contact plans (display only), 2026-12-30.
+# With --demo the mock CRM also has the account owner's closed-lost pause window (2026-12-31; blank: the segment's
+# default) and whether a manager approved it (yes or blank; without approval the window is ignored).
+CRM_DEMO_COLUMNS = [*CRM_COLUMNS, "closed_lost_pause_days", "closed_lost_pause_approved"]
 DEMO_FILES = {
     "mock_salesforce_opportunities.csv": ["account_id", "outcome", "close_date", "loss_reason"],
     "contact_plans.csv": ["contact_id", "plan"],
+    # 2026-12-31, for the high-intent signals: one workspace per contact, its admins, and in-product clicks.
+    "workspaces.csv": ["contact_id", "account_id", "workspace_id", "workspace_name"],
+    "workspace_admins.csv": ["workspace_id", "contact_id"],
+    "click_events.csv": ["contact_id", "date", "feature"],
+    "person_moves.csv": ["old_contact_id", "new_contact_id"],
 }
 
-# Synthetic owners. The AE split across segments is made up (4 SMB, 3 MM, 2 Enterprise and 2 Strategic since
+# Synthetic owners. The AE split across segments is made up (4 SMB, 3 MM, 3 Enterprise and 1 Strategic since
 # 2026-12-31; PLAN.md has the map from the old numbers), not a real territory plan: each AE covers exactly one
 # segment, and a segment can have several AEs. These labels are data, matched against
 # the config's segment labels by the engines; an owner whose label the config doesn't have is a mismatch.
@@ -117,7 +126,7 @@ OWNERS = (
     ("AE-7", "sales", "MM"),
     ("AE-8", "sales", "Enterprise"),
     ("AE-9", "sales", "Enterprise"),
-    ("AE-10", "sales", "Strategic"),
+    ("AE-10", "sales", "Enterprise"),
     ("AE-11", "sales", "Strategic"),
     ("CSM-1", "cs", ""),
 )
@@ -223,12 +232,12 @@ class _Out:
         end_date = "" if end is None else self.day(end)
         self.rows["owner_assignments.csv"].append([account_id, owner, role, self.day(start), end_date, note])
 
-    def contact(self, account_id: str, email_domain: str, team: str, signup: int = 0, email: str = "") -> str:
+    def contact(self, account_id: str, email_domain: str, team: str, signup: int | None = None, email: str = "") -> str:
         """Add a contact. ``account_id`` is the known owner account, or "" for an unassociated inbound contact."""
         cid = f"C-{self.next_contact:04d}"
         self.next_contact += 1
         email = email or f"user{cid[2:]}@{email_domain}"
-        signup_days = signup or self.history_days + SIGNUP_DAYS_BEFORE_HISTORY
+        signup_days = self.history_days + SIGNUP_DAYS_BEFORE_HISTORY if signup is None else signup
         self.rows["contacts.csv"].append(
             [cid, account_id, email, team, DEPARTMENTS.get(team, ""), TITLES.get(team, ""), self.day(signup_days)]
         )
@@ -272,15 +281,18 @@ def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED
         _demo_opportunities(out, settings)  # the only base rows it changes are Birch's (see there)
         _demo_more_accounts(out, settings)  # after every row above, so no existing demo row or ID moves
         _demo_extra_daily(out)
+        _demo_new_signups(out)  # after every row above: new contacts get the last IDs
+        named = _demo_late_signups(out, settings)
+        _demo_signals(out, settings, named)
         _demo_plans(out, settings)
         _demo_departments(out)  # the only other base cells it changes, with Gorse's count (see there)
         _demo_gorse(out)
         files.update(DEMO_FILES)
         files["mock_salesforce_accounts.csv"] = CRM_DEMO_COLUMNS
         for row in out.rows["mock_salesforce_accounts.csv"]:
-            row.append(DEMO_PAUSE_WINDOWS.get(row[0], ""))
+            row.extend(DEMO_PAUSE_WINDOWS.get(row[0], ("", "")))
     _verify_expectations(out, settings, hot, acme_extra=DEMO_EXTRA_DAILY["A-0001"] if demo else 0)
-    _snapshots(out, settings)
+    _snapshots(out, settings, set(DEMO_FIRST_USERS) if demo else set())
     out.rows["usage.csv"].sort(key=lambda r: (r[1], r[0]))
 
     path = Path(out_dir)
@@ -446,7 +458,7 @@ def _fixtures(out: _Out, s: V2Settings) -> None:
         "known: contacts carry account_id A-0001",
         "sales_owner",
         "AE-1",
-        "adoption (exactly one)",
+        "adoption (exactly one)" if s.adoption_alert else "none (the adoption alert is off in config)",
         f"size_tier={_band(ACME_EMPLOYEES, s)}; last_signal and date not specified by the brief",
         f"{acme_need} distinct daily users: {_acme_basis(acme_need, s)} "
         f"(each active on {s.daily_active_min_days}+ distinct dates in the {window} days to {as_of})",
@@ -607,7 +619,7 @@ DEMO_ACCOUNTS = (
     ("A-2003", "Larch Logistics", "700", "larch.example", ("AE-7",), "hot", 15),  # MM
     ("A-2004", "Maple Finance", "2500", "maple.example", ("AE-9",), "hot", 20),  # Enterprise
     ("A-2005", "Nettle Retail", "4000", "nettle.example", ("AE-9",), "hot", 25),  # Enterprise
-    ("A-2006", "Oak Global", "12000", "oak.example", ("AE-10",), "hot", 40),  # Strategic, at the cap
+    ("A-2006", "Oak Global", "12000", "oak.example", ("AE-11",), "hot", 40),  # Strategic, at the cap
     ("A-2007", "Pine Systems", "20000", "pine.example", ("AE-11",), "hot", 30),  # Strategic, at the cap
     ("A-2008", "Quince Media", "1400", "quince.example", ("AE-6",), 14, 8),  # MM, growing
     ("A-2009", "Rowan Bank", "1800", "rowan.example", ("AE-6",), 20, 12),
@@ -627,39 +639,36 @@ DEMO_LATE_ACCOUNTS = (
 )
 # Added 2026-12-31, after every row above: two SMB accounts, each with exactly its adoption threshold in daily users
 # and recently closed lost, so the closed lost pause holds both alerts. Both are owned (no round-robin turn), grow,
-# and are at least SMB's size minimum (250), so on size and growth they would qualify for the warm outbound list.
-# The pause keeps them off it, but it is not the only thing that would: without the pause their adoption alerts
-# would be sent, and an account with an adoption alert in the same run is also left off. Neither sends an inbound
-# request.
+# and are at least SMB's size minimum (250), the size limit of a list that is gone. Neither sends an inbound request.
 DEMO_PAUSED_ACCOUNTS = (
     ("A-2018", "Aspen Clinics", "300", "aspen.example", ("AE-1",), "hot", 9),  # lost 14 days ago: the default 30
     ("A-2019", "Bayberry Law", "260", "bayberry.example", ("AE-3",), "hot", 7),  # lost 60 days ago: a rep's 90
 )
 GORSE_ID = "A-0006"
 DEMO_GORSE_EMPLOYEES = "120"  # --demo only (2026-12-31): SMB, so the demo has no invalid count; the base data keeps -20
-DEMO_PAUSE_WINDOWS = {"A-2019": "90"}  # mock_salesforce_accounts.csv closed_lost_pause_days, set by a rep
+DEMO_PAUSE_WINDOWS = {"A-2019": ("90", "yes")}  # the account owner's pause in days, and a manager's approval
 # --demo only (2026-12-31): the department of the requesters behind D01 (Elm) and D02 (Acme), who have IT titles in
 # the lookup; their team, and every other cell of their rows, stays as in the base data.
 DEMO_DEPARTMENTS = {"user0028@elm.example": "IT", "user0001@acme.example": "IT"}
 # Added 2026-12-31, after every row above so no existing row or ID moves: 66 more made-up accounts, which bring the
 # demo to 100 (61 SMB, 21 MM, 10 Enterprise, 8 Strategic, with Gorse as SMB: see DEMO_GORSE_EMPLOYEES). 49 SMB, 8 MM,
 # 6 Enterprise and 3 Strategic; the split is made up. They have no request, no opportunity and far too few people for
-# an adoption alert. Exactly five are growing and big enough for the warm outbound list, one each for AE-1, AE-2,
-# AE-3, AE-5 and AE-7. (name, employees, domain, active people, 90-day change, AE)
+# an adoption alert. New sign-ups are in DEMO_FIRST_USERS, DEMO_DECISION_MAKERS and DEMO_LATE_SIGNUPS; the 90-day
+# changes only shape the snapshots. (name, employees, domain, active people, 90-day change, AE)
 DEMO_MORE_FIRST_ID = 2020
 DEMO_MORE_SMB = (  # 13 for AE-1, 11 for AE-2, 10 for AE-3, 15 for AE-4: each SMB AE then has 15 accounts
-    ("Tolvane Architects", "412", "tolvane.example", 17, 6, "AE-1"),  # warm outbound
+    ("Tolvane Architects", "412", "tolvane.example", 17, 6, "AE-1"),
     ("Pemberwick Dental", "128", "pemberwick.example", 5, 0, "AE-2"),
     ("Osterlund Freight", "207", "osterlund.example", 9, 3, "AE-4"),
     ("Quillmark Editorial", "116", "quillmark.example", 11, 0, "AE-1"),
     ("Harrowgate Insurance Brokers", "334", "harrowgate-ib.example", 8, -2, "AE-4"),
     ("Mirefield Veterinary", "143", "mirefield.example", 4, -1, "AE-3"),
     ("Calloway Tidemark", "189", "callowaytidemark.example", 7, 2, "AE-1"),
-    ("Fennimore Robotics", "365", "fennimore.example", 21, 8, "AE-2"),  # warm outbound
+    ("Fennimore Robotics", "365", "fennimore.example", 21, 8, "AE-2"),
     ("Lowmoor Accounting", "104", "lowmoor.example", 6, 0, "AE-4"),
     ("Sandrel Biologics", "231", "sandrel.example", 13, 4, "AE-4"),
     ("Wickham Orchard Realty", "152", "wickhamorchard.example", 3, 0, "AE-2"),
-    ("Dovetree Learning", "287", "dovetree.example", 12, 5, "AE-3"),  # warm outbound
+    ("Dovetree Learning", "287", "dovetree.example", 12, 5, "AE-3"),
     ("Brackwell Tax Advisers", "119", "brackwell.example", 8, -3, "AE-1"),
     ("Novaquay Marine", "246", "novaquay.example", 6, 0, "AE-4"),
     ("Pellworth Staffing", "173", "pellworth.example", 14, 1, "AE-3"),
@@ -699,9 +708,9 @@ DEMO_MORE_SMB = (  # 13 for AE-1, 11 for AE-2, 10 for AE-3, 15 for AE-4: each SM
     ("Oxenford Couriers", "233", "oxenford.example", 6, -2, "AE-1"),
 )
 DEMO_MORE_MM = (
-    ("Marrowby Health Network", "1480", "marrowby.example", 23, 9, "AE-5"),  # warm outbound
+    ("Marrowby Health Network", "1480", "marrowby.example", 23, 9, "AE-5"),
     ("Castlereigh Components", "815", "castlereigh.example", 13, 0, "AE-5"),
-    ("Silverthorne Utilities", "2130", "silverthorne-utilities.example", 18, 7, "AE-7"),  # warm outbound
+    ("Silverthorne Utilities", "2130", "silverthorne-utilities.example", 18, 7, "AE-7"),
     ("Hollinscombe Packaging", "690", "hollinscombe.example", 16, 4, "AE-7"),  # growing, under the size minimum
     ("Wyndlestone Credit Union", "1120", "wyndlestone.example", 9, 0, "AE-5"),
     ("Farrowmere Diagnostics", "1730", "farrowmere.example", 21, -2, "AE-7"),
@@ -712,13 +721,13 @@ DEMO_MORE_ENTERPRISE = (
     ("Calderwick Insurance", "3350", "calderwick.example", 31, 0, "AE-8"),
     ("Brantmoor Grocers", "6820", "brantmoor.example", 24, -3, "AE-9"),
     ("Ellesquay Airlines", "8940", "ellesquay.example", 42, 0, "AE-8"),
-    ("Norvendale Energy", "2875", "norvendale.example", 19, 5, "AE-9"),  # growing, under the size minimum
-    ("Pallisport Shipping", "5460", "pallisport.example", 28, -1, "AE-8"),
+    ("Norvendale Energy", "2875", "norvendale.example", 19, 5, "AE-10"),  # growing, under the size minimum
+    ("Pallisport Shipping", "5460", "pallisport.example", 28, -1, "AE-10"),
     ("Greywether Telecom", "7615", "greywether.example", 36, 0, "AE-9"),
 )
 DEMO_MORE_STRATEGIC = (  # no growth: Strategic has no size minimum, so any gain would put them on the list
     ("Aurelstone Bank", "14500", "aurelstone.example", 47, 0, "AE-11"),
-    ("Meridock Industries", "38200", "meridock.example", 39, -4, "AE-10"),
+    ("Meridock Industries", "38200", "meridock.example", 39, -4, "AE-11"),
     ("Vastermark Pharma", "22750", "vastermark.example", 55, 0, "AE-11"),
 )
 # (id, name, employees, domain, AE, active people, 90-day change)
@@ -744,6 +753,71 @@ DEMO_EXTRA_DAILY = {
     "A-2018": 3,  # Aspen: 63, needs 60 (held)
     "A-2019": 3,  # Bayberry: 55, needs 52 (held)
 }
+# New sign-ups (2026-12-31, --demo only), on accounts that were quiet until then. The high-fit signals alert on the
+# day of a sign-up, so of these only Ellesquay's (today) alerts; the earlier ones would have alerted on their own day.
+# First users: everyone on these accounts signed up in the last few days (days before as-of: the first person's).
+DEMO_FIRST_USERS = {
+    "A-2041": 4,  # Ironvale (SMB, AE-4)
+    "A-2071": 5,  # Silverthorne (MM, AE-7)
+}
+# High-fit contacts: one more contact each, added after every other contact. (account, email, team, title, days ago)
+DEMO_DECISION_MAKERS = (
+    ("A-2009", "nina.patel@rowan.example", "engineering", "VP of Engineering", 2),  # Rowan (MM, AE-6)
+    ("A-2027", "leo.grant@fennimore.example", "operations", "Director of Operations", 3),  # Fennimore (SMB, AE-2)
+    ("A-2076", "ruth.adler@thornavale.example", "it", "Head of IT", 1),  # Thornavale (MM, AE-7)
+    ("A-2079", "marco.silva@ellesquay.example", "it", "Chief Information Officer", 0),  # Ellesquay (Enterprise, AE-8)
+    ("A-1006", "ivy.stone@quarry-studios.example", "procurement", "Procurement Lead", 6),  # Quarry (Strategic, AE-11)
+    ("A-2021", "paul.reyes@pemberwick.example", "operations", "Director of Clinics", 2),  # Pemberwick: 128 employees,
+    # not a high-fit account, but a high-fit contact
+)
+# More sign-ups (2026-12-31, later, --demo only), each with a workspace name: (account, email, team, title, days ago,
+# workspace). Added after every contact above. "" is the account's main workspace.
+DEMO_LATE_SIGNUPS = (
+    # Today: a new workspace at a high-fit SMB account alerts; the same at an Enterprise account doesn't.
+    ("A-2027", "kai.moreno@fennimore.example", "engineering", "Robotics Engineer", 0, "Field Trials"),  # Fennimore
+    ("A-2082", "rosa.lind@greywether.example", "support", "Support Specialist", 0, "Service Desk"),  # Greywether
+    # Today, a high-fit contact at Cinder Studios (18 employees): no alert, to protect AE time
+    ("A-1001", "dale.whitlock@cinder-studios.example", "operations", "Head of Operations", 0, ""),
+    # Adoption spreading past the first workspace: Cobbleton (SMB, 112 employees, AE-3)
+    ("A-2043", "tess.arden@cobbleton.example", "design", "Designer", 9, "Art"),
+    ("A-2043", "noah.finch@cobbleton.example", "design", "Animator", 6, "Art"),
+    ("A-2043", "iris.vale@cobbleton.example", "operations", "Playtest Lead", 4, "Playtesting"),
+    ("A-2043", "omid.rahn@cobbleton.example", "marketing", "Community Manager", 2, "Playtesting"),
+    # A heavy user who left Cresswater and signed up at Castlereigh (MM, AE-5) with a new work email
+    ("A-2070", "lena.ortiz@castlereigh.example", "operations", "Operations Analyst", 3, ""),
+)
+DEMO_MOVER = ("A-2056", "lena.ortiz@cresswater.example", "operations", "Operations Analyst")  # the old contact
+DEMO_MOVE_TO = "lena.ortiz@castlereigh.example"
+DEMO_MOVER_DAYS = list(range(4, 14))  # 10 dates at the old company, the last one the day before the new sign-up
+# Brantmoor (Enterprise, AE-9): its people's words this week are cut to these shares in turn, so the workspace dips
+DEMO_DIP = ("A-2078", (0.2, 0.9, 0.6, 0.97, 0.7))
+# Workspaces (2026-12-31, --demo only). Every contact with an account is in its account's main workspace, except the
+# named number of active people here, who are in one more workspace each. (account: ((name, people), ...))
+DEMO_MORE_WORKSPACES = {
+    "A-0001": (("Sales", 12),),  # Acme: 2 workspaces
+    "A-2003": (("Warehouse", 40), ("Dispatch", 18)),  # Larch: 3
+    "A-2006": (("Europe", 260), ("Asia Pacific", 145), ("Legal", 22)),  # Oak: 4
+    "A-2007": (("Field Engineering", 230),),  # Pine: 2, and an admin's clicks
+    "A-2002": (("Clinics", 25),),  # Kestrel: held, an open opportunity
+    "A-2004": (("Treasury", 60),),  # Maple: held, an Enterprise customer
+    "A-2058": (("Trial", 2),),  # Elstead: one short of 3 active people, so no signal
+}
+MAIN_WORKSPACE = "Main"
+# Clicks (2026-12-31, --demo only): (account, admin or member, feature, days ago). Days ago are from as-of, and the
+# demo's requests have fixed dates for the repo's as-of.
+DEMO_CLICKS = (
+    ("A-2001", "admin", "SCIM", 5),  # Juniper: a signal
+    ("A-2001", "admin", "Audit logs", 4),
+    ("A-2005", "admin", "MDM", 6),  # Nettle: a signal
+    ("A-2005", "admin", "Usage by person", 3),
+    ("A-2007", "admin", "SCIM", 2),  # Pine: a signal, with its two workspaces
+    ("A-2018", "admin", "Audit logs", 3),  # Aspen: held, closed lost recently
+    ("A-2019", "admin", "SCIM", 7),  # Bayberry: held, closed lost recently
+    ("A-0007", "admin", "SCIM", 6),  # Hazel: before its request, so only its stated-need alert
+    ("A-2074", "member", "SCIM", 4),  # Farrowmere: not an admin, so no signal
+    ("A-2077", "admin", "MDM", 14),  # Calderwick: one day outside the 14-day window, so no signal
+    ("A-2081", "admin", "Custom dictionary", 2),  # Pallisport: not an Enterprise feature, so no signal
+)
 DEMO_SNAPSHOT_CHANGE = {
     aid: gain for aid, *_, gain in DEMO_ACCOUNTS + DEMO_LATE_ACCOUNTS + DEMO_PAUSED_ACCOUNTS + DEMO_MORE_ACCOUNTS
 }
@@ -808,6 +882,95 @@ def _demo_extra_daily(out: _Out) -> None:
             out.usage(out.contact(aid, domains[aid], "engineering", signup=120), DEMO_HOT_DAYS, 400)
 
 
+def _demo_new_signups(out: _Out) -> None:
+    """DEMO_FIRST_USERS: the account's own contacts keep their IDs, but sign up one after another from that day, with
+    usage from then on only. DEMO_DECISION_MAKERS: one new contact each, used once a day since signing up."""
+    signup_column = CONTACTS_COLUMNS.index("signup_date")
+    title_column = CONTACTS_COLUMNS.index("title")
+    moved = set()
+    for aid, first in DEMO_FIRST_USERS.items():
+        rows = [row for row in out.rows["contacts.csv"] if row[1] == aid]
+        for i, row in enumerate(rows):
+            days_ago = first - i * (first + 1) // len(rows)  # from the first person's day up to as-of
+            row[signup_column] = out.day(days_ago)
+            moved.add(row[0])
+    out.rows["usage.csv"] = [row for row in out.rows["usage.csv"] if row[0] not in moved]
+    signup = {row[0]: (out.as_of - date.fromisoformat(row[signup_column])).days for row in out.rows["contacts.csv"]}
+    for n, cid in enumerate(sorted(moved)):
+        out.usage(cid, list(range(signup[cid] + 1)), 210 + 13 * n)
+    for n, (aid, email, team, title, days_ago) in enumerate(DEMO_DECISION_MAKERS):
+        cid = out.contact(aid, "", team, signup=days_ago, email=email)
+        out.rows["contacts.csv"][-1][title_column] = title
+        out.usage(cid, list(range(days_ago)), 25 + n)  # few words: no week-over-week rise
+
+
+def _demo_late_signups(out: _Out, s: V2Settings) -> dict[str, str]:
+    """DEMO_LATE_SIGNUPS, the mover's old contact and the usage dip. Returns contact_id -> its named workspace."""
+    title = CONTACTS_COLUMNS.index("title")
+    aid, shares = DEMO_DIP
+    mine = [row[0] for row in out.rows["contacts.csv"] if row[1] == aid]
+    kept = {cid: shares[i % len(shares)] for i, cid in enumerate(mine)}
+    week = out.day(s.wow_interval_days - 1)
+    for row in out.rows["usage.csv"]:
+        if row[0] in kept and row[1] >= week:
+            row[2] = int(row[2] * kept[row[0]])
+    spaces: dict[str, str] = {}
+    ids: dict[str, str] = {}
+    for n, (aid, email, team, role, days_ago, workspace) in enumerate(DEMO_LATE_SIGNUPS):
+        cid = ids[email] = out.contact(aid, "", team, signup=days_ago, email=email)
+        out.rows["contacts.csv"][-1][title] = role
+        out.usage(cid, list(range(days_ago)), 30 + n)  # few words: no week-over-week rise
+        if workspace:
+            spaces[cid] = workspace
+    aid, email, team, role = DEMO_MOVER
+    old = out.contact(aid, "", team, signup=200, email=email)
+    out.rows["contacts.csv"][-1][title] = role
+    out.usage(old, DEMO_MOVER_DAYS, 60)
+    out.rows["person_moves.csv"].append([old, ids[DEMO_MOVE_TO]])
+    return spaces
+
+
+def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str]) -> None:
+    """The workspaces, their admins and the click events. A workspace's admin is its first contact. ``named``: contacts
+    in a workspace of their own choice (``_demo_late_signups``)."""
+    window_start = out.day(s.active_window_days - 1)
+    active = {cid for cid, day, _ in out.rows["usage.csv"] if day >= window_start}
+    members: dict[str, list[str]] = defaultdict(list)
+    for cid, aid, *_ in out.rows["contacts.csv"]:
+        if aid:  # an unassociated contact is in no known account's workspace
+            members[aid].append(cid)
+    admins, plain = {}, {}
+    placed: dict[str, tuple[str, str]] = {}
+    number = 0
+    for aid, *_ in out.rows["accounts.csv"]:
+        late: dict[str, list[str]] = {}
+        for cid in members[aid]:
+            if cid in named:
+                late.setdefault(named[cid], []).append(cid)
+        left = [cid for cid in members[aid] if cid not in named]
+        spaces = [(MAIN_WORKSPACE, left)]
+        for name, people in DEMO_MORE_WORKSPACES.get(aid, ()):
+            chosen = [cid for cid in left if cid in active][-people:]
+            left[:] = [cid for cid in left if cid not in set(chosen)]
+            spaces.append((name, chosen))
+        spaces += late.items()
+        for name, cids in spaces:
+            if not cids:
+                continue
+            number += 1
+            wid = f"W-{number:04d}"
+            placed |= {cid: (wid, name) for cid in cids}
+            out.rows["workspace_admins.csv"].append([wid, cids[0]])
+        admins[aid], plain[aid] = left[0], left[-1]
+    for cid, aid, *_ in out.rows["contacts.csv"]:
+        if aid:
+            wid, name = placed[cid]
+            out.rows["workspaces.csv"].append([cid, aid, wid, name])
+    for aid, who, feature, days_ago in DEMO_CLICKS:
+        cid = admins[aid] if who == "admin" else plain[aid]
+        out.rows["click_events.csv"].append([cid, out.day(days_ago), feature])
+
+
 # Mock opportunities for the demo (2026-12-30, the user's list): fixed dates, synthetic. An Open close_date is the
 # expected close. Dunlin's Closed Won is on its existing signed_date; Maple's signed_date is set to its Closed Won.
 DEMO_OPPORTUNITIES = (
@@ -818,9 +981,14 @@ DEMO_OPPORTUNITIES = (
     ("A-2006", "Closed Lost", "2025-11-03", "Timing"),  # Oak: two, so the latest is picked
     ("A-2006", "Closed Lost", "2026-06-22", "Chose a competitor"),
     ("A-2018", "Closed Lost", "2026-12-01", "Budget"),  # Aspen: 14 days before as-of, paused (default 30 days)
-    ("A-2019", "Closed Lost", "2026-10-16", "Timing"),  # Bayberry: 60 days before, paused (its rep's 90 days)
+    (
+        "A-2019",
+        "Closed Lost",
+        "2026-10-16",
+        "Timing",
+    ),  # Bayberry: 60 days before, paused (its owner's approved 90 days)
 )
-MAPLE_ID, BIRCH_ID, CEM_ID = "A-2004", "A-0002", "CSM-1"  # CSM-1: the customer engagement manager
+MAPLE_ID, BIRCH_ID, CSM_ID = "A-2004", "A-0002", "CSM-1"  # CSM-1: the made-up CSM
 # Plans by email domain (display only). A Closed Won account's primary domain is all Enterprise; no other domain
 # has any. A mixed domain has its plan on every fourth contact (the first included) and Free on the rest.
 DEMO_DOMAIN_PLANS = {
@@ -834,7 +1002,7 @@ ENTERPRISE_PLAN = "Enterprise"
 
 def _demo_opportunities(out: _Out, s: V2Settings) -> None:
     """The mock opportunities, plus the two mock CRM changes they need: Maple gets a signed_date on its Closed
-    Won and CSM-1 as its customer engagement manager from that day; Birch (a base row, changed in --demo only)
+    Won and CSM-1 as its CSM from that day; Birch (a base row, changed in --demo only)
     loses its signed_date and its CSM-1 assignment, so it is a self-serve Growth account with no opportunity."""
     crm = {row[0]: row for row in out.rows["mock_salesforce_accounts.csv"]}
     for aid, outcome, close, reason in DEMO_OPPORTUNITIES:
@@ -846,10 +1014,10 @@ def _demo_opportunities(out: _Out, s: V2Settings) -> None:
         out.rows["mock_salesforce_opportunities.csv"].append([aid, outcome, close, reason])
     won = next(c for a, o, c, _ in DEMO_OPPORTUNITIES if a == MAPLE_ID and o == "Closed Won")
     crm[MAPLE_ID][4] = won
-    out.assign(MAPLE_ID, CEM_ID, "cs", start=(s.as_of - date.fromisoformat(won)).days, note="customer engagement")
+    out.assign(MAPLE_ID, CSM_ID, "cs", start=(s.as_of - date.fromisoformat(won)).days, note="CSM")
     crm[BIRCH_ID][4] = ""
     out.rows["owner_assignments.csv"] = [
-        row for row in out.rows["owner_assignments.csv"] if not (row[0] == BIRCH_ID and row[1] == CEM_ID)
+        row for row in out.rows["owner_assignments.csv"] if not (row[0] == BIRCH_ID and row[1] == CSM_ID)
     ]
 
 
@@ -912,7 +1080,7 @@ def _demo_account(out: _Out, s: V2Settings, hot: set[str], aid, name, employees,
             out.usage(out.contact(aid, domain, "operations", signup=120), [1, 8], 300)
 
 
-def _snapshots(out: _Out, s: V2Settings) -> None:
+def _snapshots(out: _Out, s: V2Settings, demo_new: set[str] | frozenset[str] = frozenset()) -> None:
     """Weekly active people per account, oldest first, ending on as_of with the evaluator's active contacts
     (known contacts active at least once in the window). Older values move in a straight line, rounded down,
     from ``now - change`` to now; a gain is never more than ``now``, so no value is below zero."""
@@ -929,8 +1097,11 @@ def _snapshots(out: _Out, s: V2Settings) -> None:
             change = FILLER_SNAPSHOT_CHANGE[(int(account_id[2:]) - 1001) % len(FILLER_SNAPSHOT_CHANGE)]
         change = min(change, now)
         span = HAZEL_DAYS_LIVE if account_id == HAZEL_ID else SNAPSHOT_HISTORY_DAYS
+        brand_new = account_id in demo_new  # nobody was there before this week
         for offset in [*range(span, 0, -SNAPSHOT_EVERY_DAYS), 0]:
             value = now - change + change * (span - offset) // span
+            if brand_new and offset:
+                value = 0
             out.rows["account_snapshots.csv"].append([account_id, out.day(offset), value])
 
 

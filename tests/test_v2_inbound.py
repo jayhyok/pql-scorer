@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from adoption_on import ADOPTION_CONFIG
 
 from pql_scorer.cli import main
 from pql_scorer.v2 import evaluate as ev
@@ -507,12 +508,15 @@ def test_on_the_day3_fixtures(tmp_path):
     assert main([*args, "--out", str(out), "--config", str(REPO_CONFIG)]) == 0
     assert _outcomes(out) == {
         "R1": ("route", "AE-1", "A-0001", "C-0001"),
-        "R2": ("route", "AE-2", "A-0002", "C-0021"),
         "R3": ("review", "unassociated_contact", "A-0003;A-0004"),
         "R4": ("review", "unassociated_contact", ""),
-        "R5": ("route", "AE-2", "A-0002", ""),  # a domain match, not a known contact (route_unique_domain)
         "R6": ("route", "AE-8", "A-0004", "C-0028"),  # Elm moved to AE-8 (Enterprise) on 2026-12-29
     }
+    # Birch has 60 employees, so since the small-org rule (2026-12-31) neither request goes to its AE.
+    assert [(r["request_id"], r["account_id"]) for r in _read(out, "self_serve.csv")] == [
+        ("R2", "A-0002"),
+        ("R5", "A-0002"),
+    ]
     assert [(a["alert_type"], a["account_id"], a["owner_id"], a["segment"]) for a in _read(out, "alerts.csv")] == [
         ("stated_need", "A-0004", "AE-8", "Enterprise")
     ]
@@ -808,9 +812,10 @@ def test_elm_scim_request_makes_one_stated_need_alert_and_no_adoption_alert(tmp_
             "new_company_domain": "",  # 2026-12-31: blank for an account's alert
         }
     ]
-    # Elm's adoption: 2 daily users against 20% of 3,000 (600), so the Day 4 evaluator alerts only Acme.
+    # Elm's adoption: 2 daily users against 20% of 3,000 (600), so with the adoption alert on (it is off by default
+    # since 2026-12-31) the evaluator alerts only Acme.
     ev_out = tmp_path / "ev"
-    assert main(["evaluate-v2", "--data", str(data_dir), "--out", str(ev_out), "--config", str(REPO_CONFIG)]) == 0
+    assert main(["evaluate-v2", "--data", str(data_dir), "--out", str(ev_out), "--config", str(ADOPTION_CONFIG)]) == 0
     assert [a["account_id"] for a in _read(ev_out, "alerts.csv")] == ["A-0001"]
 
 
@@ -940,12 +945,12 @@ def test_a_blank_need_routes_as_before_with_no_alert(tmp_path, need):
     assert _alerts(out) == []
 
 
-@pytest.mark.parametrize("employees", ["", "-5", "abc", "12"])
-def test_employee_count_never_blocks_a_stated_need_alert(tmp_path, employees):
+@pytest.mark.parametrize("employees", ["", "-5", "abc", "100"])  # under 100: test_v2_small_orgs.py
+def test_a_missing_invalid_or_larger_employee_count_never_blocks_a_stated_need_alert(tmp_path, employees):
     data = _base()
     data.rows["accounts.csv"][0][2] = employees
     (a,) = _alerts(_run(tmp_path, data, [_req("R1", "alice@a-0001.example", need="MDM")]))
-    segment = {"": "SMB", "12": "SMB"}.get(employees, "")  # an invalid count has no segment
+    segment = {"": "SMB", "100": "SMB"}.get(employees, "")  # an invalid count has no segment
     assert (a["account_id"], a["owner_id"], a["segment"]) == ("A-0001", "AE-1", segment)
     where = f"A-0001 ({segment})" if segment else "A-0001 (no segment: invalid employee count)"
     assert a["reason"] == f"stated need from known contacts on {where}: MDM (2026-12-14; R1)"
