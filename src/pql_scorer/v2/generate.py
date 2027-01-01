@@ -37,7 +37,8 @@ nothing here talks to a CRM, an enrichment service or email.
   come after every base row (``usage.csv`` is sorted by date, so there they interleave), so the base files are
   unchanged without ``--demo``. Since later on 2026-12-31 ``--demo`` also writes workspaces, their admins and click
   events and a person move (the high-intent signals), and some accounts have new sign-ups (the high-fit signals): see
-  ``DEMO_MORE_WORKSPACES``, ``DEMO_CLICKS``, ``DEMO_FIRST_USERS``, ``DEMO_DECISION_MAKERS`` and ``DEMO_LATE_SIGNUPS``.
+  ``DEMO_MORE_WORKSPACES``, ``DEMO_CLICKS``, ``DEMO_FIRST_USERS``, ``DEMO_DECISION_MAKERS``, ``DEMO_LATE_SIGNUPS`` and
+  ``DEMO_PAUSED_SIGNUPS``.
   They add no ``_expected.csv`` rows: no test compares them. ``--demo`` also gives
   Gorse (``A-0006``) 120 employees, so no demo account has an invalid count.
 
@@ -282,8 +283,8 @@ def generate(out_dir: Path | str, settings: V2Settings, seed: int = DEFAULT_SEED
         _demo_more_accounts(out, settings)  # after every row above, so no existing demo row or ID moves
         _demo_extra_daily(out)
         _demo_new_signups(out)  # after every row above: new contacts get the last IDs
-        named = _demo_late_signups(out, settings)
-        _demo_signals(out, settings, named)
+        named, last = _demo_late_signups(out, settings)
+        _demo_signals(out, settings, named, last)
         _demo_plans(out, settings)
         _demo_departments(out)  # the only other base cells it changes, with Gorse's count (see there)
         _demo_gorse(out)
@@ -786,6 +787,18 @@ DEMO_LATE_SIGNUPS = (
     # A heavy user who left Cresswater and signed up at Castlereigh (MM, AE-5) with a new work email
     ("A-2070", "lena.ortiz@castlereigh.example", "operations", "Operations Analyst", 3, ""),
 )
+# Aspen and Bayberry, both held (closed lost recently): people spreading past the first workspace (2026-12-31). Added
+# after every other contact, and their workspaces numbered after every other one, so no ID moves. No new workspace has
+# 3 active people, so only adoption_spread fires, and nobody signed up today.
+DEMO_PAUSED_SIGNUPS = (
+    ("A-2018", "nora.quill@aspen.example", "operations", "Clinic Coordinator", 9, "Billing"),
+    ("A-2018", "felix.dorn@aspen.example", "operations", "Billing Specialist", 7, "Billing"),
+    ("A-2018", "ruth.avery@aspen.example", "support", "Patient Services Specialist", 5, "Front Desk"),
+    ("A-2018", "milo.hart@aspen.example", "support", "Scheduling Specialist", 2, "Front Desk"),
+    ("A-2019", "june.abbott@bayberry.example", "operations", "Paralegal", 8, "Litigation"),
+    ("A-2019", "theo.lang@bayberry.example", "operations", "Legal Assistant", 6, "Litigation"),
+    ("A-2019", "vera.moss@bayberry.example", "operations", "Records Clerk", 3, "Records"),
+)
 DEMO_MOVER = ("A-2056", "lena.ortiz@cresswater.example", "operations", "Operations Analyst")  # the old contact
 DEMO_MOVE_TO = "lena.ortiz@castlereigh.example"
 DEMO_MOVER_DAYS = list(range(4, 14))  # 10 dates at the old company, the last one the day before the new sign-up
@@ -803,16 +816,14 @@ DEMO_MORE_WORKSPACES = {
     "A-2058": (("Trial", 2),),  # Elstead: one short of 3 active people, so no signal
 }
 MAIN_WORKSPACE = "Main"
-# Clicks (2026-12-31, --demo only): (account, admin or member, feature, days ago). Days ago are from as-of, and the
-# demo's requests have fixed dates for the repo's as-of.
+# Clicks (2026-12-31, --demo only): (account, admin or member, feature, days ago). Days ago are from as-of. Each
+# requests folder has fixed dates: demo/v2_requests_11 for the demo's 2026-12-31, the older ones for config.yaml's.
 DEMO_CLICKS = (
     ("A-2001", "admin", "SCIM", 5),  # Juniper: a signal
     ("A-2001", "admin", "Audit logs", 4),
     ("A-2005", "admin", "MDM", 6),  # Nettle: a signal
     ("A-2005", "admin", "Usage by person", 3),
-    ("A-2007", "admin", "SCIM", 2),  # Pine: a signal, with its two workspaces
-    ("A-2018", "admin", "Audit logs", 3),  # Aspen: held, closed lost recently
-    ("A-2019", "admin", "SCIM", 7),  # Bayberry: held, closed lost recently
+    ("A-2007", "admin", "SCIM", 0),  # Pine: a signal today, with its two workspaces
     ("A-0007", "admin", "SCIM", 6),  # Hazel: before its request, so only its stated-need alert
     ("A-2074", "member", "SCIM", 4),  # Farrowmere: not an admin, so no signal
     ("A-2077", "admin", "MDM", 14),  # Calderwick: one day outside the 14-day window, so no signal
@@ -904,8 +915,9 @@ def _demo_new_signups(out: _Out) -> None:
         out.usage(cid, list(range(days_ago)), 25 + n)  # few words: no week-over-week rise
 
 
-def _demo_late_signups(out: _Out, s: V2Settings) -> dict[str, str]:
-    """DEMO_LATE_SIGNUPS, the mover's old contact and the usage dip. Returns contact_id -> its named workspace."""
+def _demo_late_signups(out: _Out, s: V2Settings) -> tuple[dict[str, str], dict[str, str]]:
+    """DEMO_LATE_SIGNUPS, the mover's old contact, DEMO_PAUSED_SIGNUPS and the usage dip. Returns contact_id -> its
+    named workspace, twice: the late sign-ups, and the paused accounts', whose workspaces are numbered last."""
     title = CONTACTS_COLUMNS.index("title")
     aid, shares = DEMO_DIP
     mine = [row[0] for row in out.rows["contacts.csv"] if row[1] == aid]
@@ -927,12 +939,19 @@ def _demo_late_signups(out: _Out, s: V2Settings) -> dict[str, str]:
     out.rows["contacts.csv"][-1][title] = role
     out.usage(old, DEMO_MOVER_DAYS, 60)
     out.rows["person_moves.csv"].append([old, ids[DEMO_MOVE_TO]])
-    return spaces
+    last: dict[str, str] = {}
+    for n, (aid, email, team, role, days_ago, workspace) in enumerate(DEMO_PAUSED_SIGNUPS):
+        cid = out.contact(aid, "", team, signup=days_ago, email=email)
+        out.rows["contacts.csv"][-1][title] = role
+        out.usage(cid, list(range(days_ago)), 30 + n)
+        last[cid] = workspace
+    return spaces, last
 
 
-def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str]) -> None:
-    """The workspaces, their admins and the click events. A workspace's admin is its first contact. ``named``: contacts
-    in a workspace of their own choice (``_demo_late_signups``)."""
+def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str], last: dict[str, str]) -> None:
+    """The workspaces, their admins and the click events. A workspace's admin is its first contact. ``named`` and
+    ``last``: contacts in a workspace of their own choice (``_demo_late_signups``); ``last`` is numbered after every
+    other workspace."""
     window_start = out.day(s.active_window_days - 1)
     active = {cid for cid, day, _ in out.rows["usage.csv"] if day >= window_start}
     members: dict[str, list[str]] = defaultdict(list)
@@ -942,12 +961,22 @@ def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str]) -> None:
     admins, plain = {}, {}
     placed: dict[str, tuple[str, str]] = {}
     number = 0
+
+    def place(name: str, cids: list[str]) -> None:
+        nonlocal number
+        if not cids:
+            return
+        number += 1
+        wid = f"W-{number:04d}"
+        placed.update({cid: (wid, name) for cid in cids})
+        out.rows["workspace_admins.csv"].append([wid, cids[0]])
+
     for aid, *_ in out.rows["accounts.csv"]:
         late: dict[str, list[str]] = {}
         for cid in members[aid]:
             if cid in named:
                 late.setdefault(named[cid], []).append(cid)
-        left = [cid for cid in members[aid] if cid not in named]
+        left = [cid for cid in members[aid] if cid not in named and cid not in last]
         spaces = [(MAIN_WORKSPACE, left)]
         for name, people in DEMO_MORE_WORKSPACES.get(aid, ()):
             chosen = [cid for cid in left if cid in active][-people:]
@@ -955,13 +984,14 @@ def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str]) -> None:
             spaces.append((name, chosen))
         spaces += late.items()
         for name, cids in spaces:
-            if not cids:
-                continue
-            number += 1
-            wid = f"W-{number:04d}"
-            placed |= {cid: (wid, name) for cid in cids}
-            out.rows["workspace_admins.csv"].append([wid, cids[0]])
+            place(name, cids)
         admins[aid], plain[aid] = left[0], left[-1]
+    at_the_end: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for cid, aid, *_ in out.rows["contacts.csv"]:
+        if cid in last:
+            at_the_end[aid, last[cid]].append(cid)
+    for (_, name), cids in at_the_end.items():
+        place(name, cids)
     for cid, aid, *_ in out.rows["contacts.csv"]:
         if aid:
             wid, name = placed[cid]
@@ -971,22 +1001,18 @@ def _demo_signals(out: _Out, s: V2Settings, named: dict[str, str]) -> None:
         out.rows["click_events.csv"].append([cid, out.day(days_ago), feature])
 
 
-# Mock opportunities for the demo (2026-12-30, the user's list): fixed dates, synthetic. An Open close_date is the
-# expected close. Dunlin's Closed Won is on its existing signed_date; Maple's signed_date is set to its Closed Won.
+# Mock opportunities for the demo (2026-12-30, the user's list), synthetic. Fixed dates, or a number of days before
+# as-of for the two paused accounts (2026-12-31), so they stay paused on any as-of. An Open close_date is the expected
+# close. Dunlin's Closed Won is on its existing signed_date; Maple's signed_date is set to its Closed Won.
 DEMO_OPPORTUNITIES = (
     ("A-2002", "Open", "2027-01-29", ""),  # Kestrel: an existing sales conversation
     ("A-0003", "Closed Won", "signed_date", ""),  # Dunlin: an Enterprise customer
-    ("A-2004", "Closed Won", "2026-03-16", ""),  # Maple: an Enterprise customer; D09 is the expansion example
+    ("A-2004", "Closed Won", "2026-03-16", ""),  # Maple: an Enterprise customer; D09 and T06 are the expansion example
     ("A-0004", "Closed Lost", "2026-08-14", "Budget"),  # Elm: still sold to
     ("A-2006", "Closed Lost", "2025-11-03", "Timing"),  # Oak: two, so the latest is picked
     ("A-2006", "Closed Lost", "2026-06-22", "Chose a competitor"),
-    ("A-2018", "Closed Lost", "2026-12-01", "Budget"),  # Aspen: 14 days before as-of, paused (default 30 days)
-    (
-        "A-2019",
-        "Closed Lost",
-        "2026-10-16",
-        "Timing",
-    ),  # Bayberry: 60 days before, paused (its owner's approved 90 days)
+    ("A-2018", "Closed Lost", 14, "Budget"),  # Aspen: 14 days before as-of, paused (default 30 days)
+    ("A-2019", "Closed Lost", 60, "Timing"),  # Bayberry: 60 days before, paused (its owner's approved 90 days)
 )
 MAPLE_ID, BIRCH_ID, CSM_ID = "A-2004", "A-0002", "CSM-1"  # CSM-1: the made-up CSM
 # Plans by email domain (display only). A Closed Won account's primary domain is all Enterprise; no other domain
@@ -1006,6 +1032,8 @@ def _demo_opportunities(out: _Out, s: V2Settings) -> None:
     loses its signed_date and its CSM-1 assignment, so it is a self-serve Growth account with no opportunity."""
     crm = {row[0]: row for row in out.rows["mock_salesforce_accounts.csv"]}
     for aid, outcome, close, reason in DEMO_OPPORTUNITIES:
+        if isinstance(close, int):
+            close = out.day(close)
         close = crm[aid][4] if close == "signed_date" else close
         if outcome != "Open" and date.fromisoformat(close) > s.as_of:
             raise UnsupportedSettingsError(f"the demo's {outcome} for {aid} on {close} is after as-of {s.as_of}.")

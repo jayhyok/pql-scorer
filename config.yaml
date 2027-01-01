@@ -162,8 +162,9 @@ v2:
   # Loss reasons are assumptions, not Wispr's Salesforce picklist.
   loss_reasons: [Budget, Timing, Chose a competitor, No decision, Missing feature]
   # Expansion (2026-12-30, placeholders): a request from an Enterprise customer is an expansion request, routed
-  # to its AE with no stated-need alert, if its help topic is one of these, or its stated need, Other text or
-  # "anything else" has one of these words or phrases (whole words, ignoring case). Anything else from an
+  # to its AE with a stated-need alert labeled as expansion (since 2026-12-31), if its help topic is one of these, or
+  # its stated need, Other text or "anything else" has one of these words or phrases (whole words, ignoring case).
+  # Anything else from an
   # Enterprise customer goes to customer_requests.csv for the CSM.
   expansion_help_topics: [Inquire about enterprise pricing]
   expansion_keywords: [more seats, additional seats, add seats, more users, more licenses, another team, expand]

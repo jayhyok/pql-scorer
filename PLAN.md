@@ -550,7 +550,7 @@ The user's request, 2026-12-31. Every number is a placeholder in `config.yaml`, 
 - **High-fit (`high_fit.py`, `high-fit-alerts-v2`; was `growth.py`, `growth-list-v2`).** A real-time alert for a sign-up on the as-of day: a high-fit contact at any account, or a first user or new workspace at a high-fit account. Enterprise and Strategic alert on contacts only (the deck: contacts first in the upper market, to avoid noise). One alert per account, and none beside another alert in the run. Outputs `high_fit_alerts.csv` and `not_alerted.csv`.
 - **Three more high-intent signals (`signals.py`).** `adoption_spread`, `champion_move` (needs the new optional `person_moves.csv`) and `usage_dip`. My placeholders: 14 days and 3 new people; 14 days; 30% (the user's) and 5 people.
 - **Small orgs (`v2.small_orgs`).** Talk to Sales requests from SMB companies under 100 employees go to a sales agent or self-serve (`self_serve.csv`), after Support, open opportunities and customers. Later the same day the user extended it to high-fit alerts: a high-fit contact at a small org makes none (`small_org`).
-- **Two-field form.** `demo/v2_requests_12/`: email and request type first; the rest is looked up or asked later. A proposal, not built.
+- **Two-field form.** `demo/v2_requests_12/` (now `demo/v2_requests_11/`, see the last dry-run section): email and request type first; the rest is looked up or asked later. A proposal, not built.
 - **Demo examples.** Cobbleton (spreading), Castlereigh (a heavy user from Cresswater), Brantmoor (a dip); high-fit today: Fennimore (a new workspace) and Ellesquay (a CIO); Greywether stays quiet (Enterprise, an ordinary user).
 - **Checks: 21.** 6, 7, 13 and 20 now cover the high-fit alerts, 19 covers all five signals, and 21 is the small-org rule. Check 19 first failed because the dip alert didn't give its dates; the alert was fixed, not the check.
 
@@ -571,6 +571,16 @@ Replaces the split given in the sections above. Still 11 made-up AEs: SMB AE-1, 
 - **AE-10 is now Enterprise.** Its Strategic accounts go to AE-11: Beacon Partners, Quarry Studios, Oak Global and Meridock Industries. Oak's high-intent alert goes to AE-11. AE-11 now has all 8 Strategic accounts in `--demo`.
 - **AE-10's Enterprise accounts:** Lantern Partners (the generator picks from three AEs again), and Norvendale and Pallisport, moved from AE-9 and AE-8. In `--demo`, AE-8 has 3 accounts, AE-9 has 4 and AE-10 has 3.
 - **Base data:** only owners changed (AE-10's segment, and Lantern, Beacon and Quarry Studios). No rule, threshold or config value changed.
+
+## Demo changes from the dry run (built locally 2026-12-31, for review; synthetic data only, nothing sent)
+The user's request. Replaces what the sections above say about the expansion alert, the 12 requests and the demo's dates.
+
+- **Expansion requests alert.** Every expansion request from a Closed Won account makes a stated-need alert to its AE, labeled as expansion, with the request's own words as the reason; one alert per account per run. The account's other requests still go to the CSM with no alert, and its high-intent and high-fit alerts stay held. Check 16 fails on any other alert there, and on an expansion request with no alert.
+- **"Other" shows its text** in the outcomes table and in "Also given".
+- **11 requests** (`demo/v2_requests_11/`): Northwind is out (the ambiguous-domain rule and its tests stay), T08 is a personal address with no company name or lookup, and UnknownCo, Harborline and Tinfoil are T09 to T11.
+- **The demo's today is 2026-12-31**, in a config copy in the run folder (`show set-as-of`). `config.yaml` keeps 2026-12-15, so the base tests and CI don't move. The request dates are 16 days later. Aspen was closed lost 14 days before as-of and Bayberry 60. The older request folders still run on 2026-12-15.
+- **High-intent examples.** Pine's admin click is today, and Pine is the alert shown in full, with one next step for its two signals. Aspen and Bayberry are held on `adoption_spread` instead of clicks; their new people and workspaces come after all existing ones, so no ID moves.
+- **Results on the demo (tested):** 4 requests to an AE, 1 to the CSM, 3 from small orgs, 1 already with an AE, 1 to Support, 1 to RevOps; stated-need alerts for Elm AE-8, Hazel AE-6, Maple AE-9 and Harborline AE-5; the same 9 high-intent alerts; 4 held; 2 high-fit alerts; 21 checks pass.
 
 ## Remaining (for review)
 - **Three buckets (2026-12-31) open points:** whether Wispr can link a person's old and new emails; whether a dip needs more than one week of history; industry for high-fit (not in the data); which small-org questions need a sales agent rather than self-serve.

@@ -108,6 +108,9 @@ separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchan
 * *Closed lost pause* (``evaluate.closed_lost_pause``). A request from a paused account routes as usual, and a
   listed need still makes a stated-need alert; its message adds a "Closed lost recently" line with the date and
   reason. The pause itself (no high-intent or high-fit alert) is not lifted.
+* *Expansion alerts.* Every expansion request from a Closed Won account that routes makes a stated-need alert to its AE,
+  labeled "Expansion", with the request's own words as the reason (one alert per account per run). The account's other
+  requests still go to the CSM with no alert, and its high-intent and high-fit alerts stay held.
 * *Small orgs* (``v2.small_orgs``). A request from an org under 100 employees in SMB goes to ``self_serve.csv``: the
   automated sales agent (proposed, not built) when it names a listed or sales-facing need, else self-serve. No rep, no
   round-robin turn, no alert, no message, whoever owns the account. The size is the account's count, or for a new
@@ -555,7 +558,8 @@ def route_requests(
                     {"owner": outcome["owner_id"], "mismatch": outcome["mismatch"], "requests": []},
                 )
                 seen_on["requests"].append(req)
-            if outcome["listed"] or outcome["quiet"]:
+            expansion = outcome.get("expansion", "")
+            if outcome["listed"] or outcome["quiet"] or expansion:
                 acc = needs_by_account.setdefault(
                     outcome["account_id"] or f"new:{new_domain}",  # 2026-12-31: a new company is keyed by domain
                     {
@@ -567,9 +571,12 @@ def route_requests(
                         "ids": set(),
                         "domain_ids": set(),  # requests matched by domain, not a known contact (2026-12-30)
                         "new_company": new_domain,
+                        "expansion": [],  # (the request's text, received date, request ID), a Closed Won account's only
                     },
                 )
-                if outcome["listed"]:
+                if expansion:
+                    acc["expansion"].append((expansion, outcome["received"], req.request_id))
+                if outcome["listed"] or expansion:
                     acc["ids"].add(req.request_id)
                     if not outcome["contact_id"] and not new_domain:
                         acc["domain_ids"].add(req.request_id)
@@ -596,7 +603,9 @@ def route_requests(
             if outcome["reason_code"] != "need_unclear" and _need_parts(req.stated_need):
                 outcome["detail"] += f"; stated need: {need_display(req, s)}"
             review.append({**base, **{k: outcome[k] for k in ("email", "reason_code", "detail", "candidate_accounts")}})
-    alerts = [_need_alert(aid, acc, s) for aid, acc in sorted(needs_by_account.items()) if acc["needs"]]
+    alerts = [
+        _need_alert(aid, acc, s) for aid, acc in sorted(needs_by_account.items()) if acc["needs"] or acc["expansion"]
+    ]
     for aid, seen_on in sorted(routed_by_account.items()):
         if seen_on["mismatch"]:  # for RevOps; the requests above still routed to the current owner
             reqs = sorted(seen_on["requests"], key=lambda r: r.request_id)
@@ -695,6 +704,16 @@ def is_expansion(req: Request, s: V2Settings) -> str:
     return ""
 
 
+def expansion_text(req: Request, s: V2Settings) -> str:
+    """An expansion request in its own words, for its alert (2026-12-31): the stated needs, with Other's text in place
+    of "Other", the anything-else answer, and the help topic when that is what makes it an expansion."""
+    parts = [p for p in _need_parts(req.stated_need) if p.casefold() != s.stated_need_other.casefold()]
+    parts += [req.other_text, req.anything_else]
+    parts += [req.help_topic] if req.help_topic.strip() in s.expansion_help_topics else []
+    parts = [" ".join(p.split()) for p in parts]
+    return "; ".join(dict.fromkeys(p for p in parts if p))
+
+
 def cs_owner_on(assignments: list[dict], account_id: str, as_of: date) -> str:
     """The account's current cs owner (the CSM), "" for none, or several joined by ";"."""
     return ";".join(
@@ -757,7 +776,7 @@ def _message(
     employees = account["employee_count"].strip()
     size = f"{int(employees):,} employees" if employees.isdigit() else "employee count unknown"
     who = "known contact" if outcome["contact_id"] else "not a known contact: no Wispr Flow sign-up in the data"
-    alert = "yes" if outcome["listed"] else "no"
+    alert = "yes" if outcome["listed"] or outcome.get("expansion") else "no"
     need = need_display(req, s)
     active = _thousands(m.get("active_contacts_window", "?"))
     lookup = context["lookup"]
@@ -865,6 +884,8 @@ def _need_alert(account_id: str, acc: dict, s: V2Settings) -> dict:
     """One stated_need alert for an account: every need its segment alerts on once, in config order, with
     its latest date and the requests that stated it on that date. Listed needs the segment doesn't alert on,
     and unclear parts, are named too, never dropped."""
+    if acc["expansion"]:
+        return _expansion_alert(account_id, acc)
     order = [n for n in s.stated_need_list if n in acc["needs"]]
     dated = [(n, acc["needs"][n]["date"].isoformat(), sorted(acc["needs"][n]["ids"])) for n in order]
     word = "need" if len(dated) == 1 else "needs"
@@ -899,6 +920,28 @@ def _need_alert(account_id: str, acc: dict, s: V2Settings) -> dict:
         "request_ids": ";".join(sorted(acc["ids"])),
         "reason": reason,
         "new_company_domain": new,
+    }
+
+
+def _expansion_alert(account_id: str, acc: dict) -> dict:
+    """The one stated_need alert a Closed Won account can have (2026-12-31): its expansion requests, labeled, each in
+    its own words."""
+    asked = sorted(acc["expansion"], key=lambda e: e[2])
+    word = "request" if len(asked) == 1 else "requests"
+    reason = f"expansion {word} from a Closed Won account, {account_id} ({_segment_name(acc['segment'])}): "
+    reason += "; ".join(f"{text} ({day.isoformat()}; {rid})" for text, day, rid in asked)
+    if acc["domain_ids"]:
+        reason += f"; domain match, not a known contact: {', '.join(sorted(acc['domain_ids']))}"
+    return {
+        "alert_type": STATED_NEED_ALERT,
+        "account_id": account_id,
+        "owner_id": acc["owner"],
+        "segment": acc["segment"],
+        "stated_needs": "Expansion: " + "; ".join(f"{text} ({day.isoformat()})" for text, day, _ in asked),
+        "received_date": max(day for _, day, _ in asked).isoformat(),
+        "request_ids": ";".join(rid for _, _, rid in asked),
+        "reason": reason,
+        "new_company_domain": "",
     }
 
 
@@ -1291,10 +1334,10 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
             "routed as usual; the high-intent and high-fit alerts stay paused until "
             f"{pause['until']}"
         )
-    if expansion:  # an Enterprise customer asking for more: the AE, with no stated-need alert
+    if expansion:  # an Enterprise customer asking for more: the AE, with an alert labeled as expansion
         reason += (
             f"; Enterprise customer (Closed Won {opportunity['close']}): expansion request ({expansion}), "
-            "routed with no stated-need alert"
+            "routed with a stated-need alert"
         )
         why = f"expansion request from an Enterprise customer; {why}"
         alerting, quiet, unclear = [], [], []
@@ -1322,6 +1365,7 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
         "reason": reason,
         "why": why,
         "label": EXPANSION if expansion else "",
+        "expansion": expansion_text(req, s) if expansion else "",
         "round_robin": status != "ok",
         "pause": pause,
     }

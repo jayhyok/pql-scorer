@@ -21,7 +21,7 @@ from pql_scorer.v2 import high_fit as hf
 from pql_scorer.v2 import inbound
 from pql_scorer.v2.settings import load_v2_settings
 
-TWELVE = Path(__file__).resolve().parents[1] / "demo" / "v2_requests_12" / "requests.csv"
+ELEVEN = Path(__file__).resolve().parents[1] / "demo" / "v2_requests_11" / "requests.csv"
 
 
 def _sized(tmp_path: Path, employees: str, **more) -> Path:
@@ -104,7 +104,7 @@ def test_a_high_fit_contact_at_a_small_org_makes_no_alert(tmp_path, employees, a
 
 
 def _page_one(tmp_path: Path, change=None) -> list[dict]:
-    with TWELVE.open(newline="") as f:
+    with ELEVEN.open(newline="") as f:
         rows = list(csv.DictReader(f))
     if change:
         change(rows)
@@ -121,7 +121,7 @@ def test_every_example_request_has_an_email_and_a_request_type():
 
 def test_a_size_is_asked_only_when_it_cant_be_looked_up():
     asked = {r["request_id"] for r in _page_one(None) if r["company_size"]}
-    assert asked == {"T08", "T09", "T10", "T11", "T12"}  # a personal, a shared, and three new domains
+    assert asked == {"T08", "T09", "T10", "T11"}  # a personal domain, and three new ones
 
 
 def test_the_request_type_is_kept_and_an_unknown_one_stops_the_run(tmp_path):

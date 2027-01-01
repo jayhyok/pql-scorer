@@ -237,18 +237,46 @@ def test_each_expansion_trigger_routes_an_enterprise_customer_to_its_ae(tmp_path
     message = _read(out, "mock_messages.csv")[0]
     assert message["label"] == "Expansion" and message["message"].split("\n")[0].count("Expansion: ") == 1
     assert "expansion request" in _read(out, "routed.csv")[0]["reason"]
-    assert _read(out, "alerts.csv") == []  # no stated-need alert, though SCIM would alert for SMB
+    (alert,) = _read(out, "alerts.csv")  # 2026-12-31: every expansion request alerts its AE
+    assert (alert["alert_type"], alert["account_id"], alert["owner_id"]) == ("stated_need", "A-0001", "AE-1")
+    assert alert["request_ids"] == "R1" and alert["stated_needs"].startswith("Expansion: ")
+    assert alert["reason"].startswith("expansion request from a Closed Won account, A-0001 (SMB): ")
+    words = {"stated need": "More users", "anything else": "Another team wants it too"}
+    words |= {"other text": "We want to add seats for finance", "help topic": "Inquire about enterprise pricing"}
+    assert any(text in alert["reason"] for text in words.values())
+    assert message["alert"] == "yes" and "(stated-need alert)" in message["message"]
+
+
+def test_the_expansion_alert_gives_the_requests_own_words(tmp_path):
+    text = "Pricing for 300 more seats; an annual contract"
+    row = _live("R1", "alice@a-0001.example", need="SCIM; Other", other=text, anything="For finance")
+    (alert,) = _read(_customer(tmp_path, [row]), "alerts.csv")
+    assert f"{text}" in alert["reason"] and "SCIM" in alert["reason"] and "For finance" in alert["reason"]
+    assert text in alert["stated_needs"]
+
+
+def test_two_expansion_requests_make_one_alert_naming_both(tmp_path):
+    rows = [
+        _live("R1", "alice@a-0001.example", need="Other", other="We want to add seats for finance"),
+        _live("R2", "alice@a-0001.example", need="Other", other="Another team wants it too"),
+        _live("R3", "alice@a-0001.example", need="SCIM"),  # not an expansion: the CSM, and not in the alert
+    ]
+    out = _customer(tmp_path, rows)
+    assert _where(out) == {"R1": "routed", "R2": "routed", "R3": "customer_requests"}
+    (alert,) = _read(out, "alerts.csv")
+    assert alert["request_ids"] == "R1;R2" and "SCIM" not in alert["reason"]
+    assert "add seats for finance" in alert["reason"] and "Another team wants it too" in alert["reason"]
 
 
 def test_a_non_expansion_request_from_an_enterprise_customer_goes_to_customer_engagement(tmp_path):
     out = _customer(tmp_path, [_live("R1", "alice@a-0001.example", anything="Please expedite")])
-    assert _where(out) == {"R1": "customer_requests"}
+    assert _where(out) == {"R1": "customer_requests"} and _read(out, "alerts.csv") == []
 
 
 def test_expansion_plus_another_need_is_expansion(tmp_path):
     row = _live("R1", "alice@a-0001.example", need="Audit logs; SCIM", anything="We need more licenses as well")
     out = _customer(tmp_path, [row])
-    assert _where(out) == {"R1": "routed"} and _read(out, "alerts.csv") == []
+    assert _where(out) == {"R1": "routed"} and len(_read(out, "alerts.csv")) == 1
 
 
 def test_a_billing_question_alone_is_not_expansion(tmp_path):
@@ -271,6 +299,7 @@ def test_expansion_with_no_ae_uses_round_robin(tmp_path):
     routed = _read(out, "routed.csv")[0]
     assert routed["owner_id"] in ("AE-1", "AE-2", "AE-3") and "round robin" in routed["reason"]
     assert _read(out, "mock_messages.csv")[0]["label"] == "Expansion"
+    assert [a["owner_id"] for a in _read(out, "alerts.csv")] == [routed["owner_id"]]
 
 
 def test_expansion_is_only_for_enterprise_customers(tmp_path):
@@ -280,7 +309,8 @@ def test_expansion_is_only_for_enterprise_customers(tmp_path):
         [_live("R1", "alice@a-0001.example", topic="Inquire about enterprise pricing")],
     )
     assert _where(out) == {"R1": "routed"} and _read(out, "mock_messages.csv")[0]["label"] == ""
-    assert len(_read(out, "alerts.csv")) == 1  # a sellable account's SCIM still alerts
+    (alert,) = _read(out, "alerts.csv")  # a sellable account's SCIM still alerts, not as an expansion
+    assert "xpansion" not in alert["reason"] + alert["stated_needs"]
 
 
 # --- Support, and requests that already have an owner but nobody assigned -------------------------------------

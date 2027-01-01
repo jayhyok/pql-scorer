@@ -1,4 +1,4 @@
-"""The v2 demo as shown (2026-12-31): 100 accounts, 12 requests, adoption a bit above the threshold, and color.
+"""The v2 demo as shown (2026-12-31): 100 accounts, 11 requests, adoption a bit above the threshold, and color.
 
 Expected values are written out by hand. The tests on all 20 requests are in ``test_v2_checks.py``.
 """
@@ -19,6 +19,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 from test_v2_checks import CHECK_COUNT, REPO_CONFIG, ROOT, _demo, _demo_env, _pauses, _read
 
 from pql_scorer.cli import main
@@ -26,9 +27,10 @@ from pql_scorer.v2 import color, show
 
 ALL_20 = ROOT / "demo" / "v2_requests"
 TEN = ROOT / "demo" / "v2_requests_10"
-TWELVE = ROOT / "demo" / "v2_requests_12"  # the default since 2026-12-31: the proposed two-field form
+ELEVEN = ROOT / "demo" / "v2_requests_11"  # the default since 2026-12-31
 COPIED = ("D01", "D03", "D04", "D05", "D06", "D09", "D12", "D13", "D15", "D16")  # T01 to T10, in this order
-AS_OF = date(2026, 12, 15)
+AS_OF = date(2026, 12, 15)  # config.yaml's as_of, for the data generated here
+TODAY = "2026-12-31"  # the demo's own date: demo_v2.sh runs on a config copy
 NEW_IDS = {f"A-{n}" for n in range(2020, 2086)}
 CODE = re.compile(r"\033\[[0-9;]*m")
 BLUE, GREEN, AMBER, MAGENTA, RED, CYAN = "1;38;5;75", "38;5;34", "38;5;172", "38;5;206", "1;38;5;203", "38;5;37"
@@ -212,34 +214,48 @@ def test_the_ten_requests_are_copies_of_the_twenty(name):
     assert _read(TEN / name) == renumbered
 
 
-def test_the_twelve_requests_are_the_ten_on_the_new_form_and_two_more():
-    ten, twelve = _read(TEN / "requests.csv"), _read(TWELVE / "requests.csv")
-    for old, new in zip(ten, twelve, strict=False):
-        assert [old[k] for k in ("request_id", "email", "stated_need", "other_text")] == [
-            new[k] for k in ("request_id", "email", "stated_need", "other_text")
-        ]
-    assert [r["company_name"] for r in twelve[10:]] == ["Harborline Freight", "Tinfoil Studio"]
+def test_the_eleven_requests_are_the_ten_but_northwind_and_two_more():
+    """T01 to T07 as in the ten, 16 days later; T08 is another personal address; Northwind's is gone (2026-12-31)."""
+    ten, eleven = _read(TEN / "requests.csv"), _read(ELEVEN / "requests.csv")
+    same = ("email", "stated_need", "other_text")
+    for old, new in zip([*ten[:7], ten[9]], [*eleven[:7], eleven[8]], strict=True):
+        assert [old[k] for k in same] == [new[k] for k in same]
+        assert date.fromisoformat(new["received_date"]) - date.fromisoformat(old["received_date"]) == timedelta(16)
+    assert [r["request_id"] for r in eleven] == [f"T{n:02}" for n in range(1, 12)]
+    t08 = eleven[7]
+    assert (t08["email"], t08["company_name"], t08["stated_need"]) == ("abcde12345@gmail.com", "", "SCIM")
+    assert [r["company_name"] for r in eleven[8:]] == ["UnknownCo", "Harborline Freight", "Tinfoil Studio"]
+    assert max(r["received_date"] for r in eleven) == TODAY
+    looked_up = [r["request_id"] for r in _read(ELEVEN / "enrichment.csv")]
+    assert looked_up == ["T01", "T02", "T03", "T04", "T05", "T06", "T07"]  # T08 to T11 have no lookup
+    text = "".join((ELEVEN / name).read_text() for name in ("requests.csv", "enrichment.csv"))
+    assert "orthwind" not in text and "Morgan" not in text and "Lee" not in text
 
 
-def test_the_twelve_requests_end_as_planned(default):
+def test_the_eleven_requests_end_as_planned(default):
     out, run = default
-    assert "demo/v2_requests_12/requests.csv" in out and "100 accounts, 11 AEs, 4 segments" in out
+    assert "demo/v2_requests_11/requests.csv" in out and "100 accounts, 11 AEs, 4 segments" in out
     inbound = run / "inbound"
     routed = {r["request_id"]: r["owner_id"] for r in _read(inbound / "routed.csv")}
-    assert routed == {"T01": "AE-8", "T04": "AE-6", "T06": "AE-9", "T11": "AE-5"}
+    assert routed == {"T01": "AE-8", "T04": "AE-6", "T06": "AE-9", "T10": "AE-5"}
     small = {r["request_id"]: (r["company"], r["handled_by"]) for r in _read(inbound / "self_serve.csv")}
     assert small == {
         "T03": ("Birch", "sales agent"),
-        "T10": ("UnknownCo", "sales agent"),
-        "T12": ("Tinfoil Studio", "self-serve"),
+        "T09": ("UnknownCo", "sales agent"),
+        "T11": ("Tinfoil Studio", "self-serve"),
     }
     assert [r["request_id"] for r in _read(inbound / "existing_conversations.csv")] == ["T05"]
     assert [r["request_id"] for r in _read(inbound / "customer_requests.csv")] == ["T02"]
     assert [r["request_id"] for r in _read(inbound / "support.csv")] == ["T07"]
     review = {r["request_id"]: r["reason_code"] for r in _read(inbound / "inbound_review.csv")}
-    assert review == {"T08": "personal_domain", "T09": "ambiguous_domain"}
+    assert review == {"T08": "personal_domain"}
     alerts = {a["account_id"] or a["new_company_domain"]: a["owner_id"] for a in _read(inbound / "alerts.csv")}
-    assert alerts == {"A-0004": "AE-8", "A-0007": "AE-6", "harborline.example": "AE-5"}
+    assert alerts == {"A-0004": "AE-8", "A-0007": "AE-6", "A-2004": "AE-9", "harborline.example": "AE-5"}
+    (maple,) = [a for a in _read(inbound / "alerts.csv") if a["account_id"] == "A-2004"]  # a Closed Won account
+    assert maple["reason"] == (
+        "expansion request from a Closed Won account, A-2004 (Enterprise): Pricing for 300 more seats on an annual "
+        "contract (2026-12-29; T06)"
+    )
 
 
 def test_the_demo_alerts_and_holds_as_planned(default):
@@ -259,8 +275,8 @@ def test_the_demo_alerts_and_holds_as_planned(default):
         ("A-2006", "workspaces", "sent"),  # Oak: 4
         ("A-2007", "admin_clicks", "sent"),  # Pine: both, in one alert
         ("A-2007", "workspaces", "sent"),
-        ("A-2018", "admin_clicks", "held"),  # Aspen
-        ("A-2019", "admin_clicks", "held"),  # Bayberry
+        ("A-2018", "adoption_spread", "held"),  # Aspen
+        ("A-2019", "adoption_spread", "held"),  # Bayberry
         ("A-2043", "adoption_spread", "sent"),  # Cobbleton: one example of each of the three (2026-12-31)
         ("A-2070", "champion_move", "sent"),  # Castlereigh
         ("A-2078", "usage_dip", "sent"),  # Brantmoor
@@ -269,8 +285,8 @@ def test_the_demo_alerts_and_holds_as_planned(default):
     assert held == {
         "A-2002": "open opportunity",
         "A-2004": "Enterprise customer",
-        "A-2018": "closed lost recently: 2026-12-01, Budget",
-        "A-2019": "closed lost recently: 2026-10-16, Timing",
+        "A-2018": "closed lost recently: 2026-12-17, Budget",
+        "A-2019": "closed lost recently: 2026-11-01, Timing",
     }
     assert out.count(f"All {CHECK_COUNT} checks passed.") == 1
 
@@ -279,8 +295,8 @@ def test_two_high_fit_signups_alert_today_and_two_stay_quiet(default):
     out, run = default
     columns = ("owner_id", "segment", "account_id", "triggers", "signup_date")
     assert [tuple(r[c] for c in columns) for r in _read(run / "high_fit" / "high_fit_alerts.csv")] == [
-        ("AE-2", "SMB", "A-2027", "new_workspace", "2026-12-15"),  # Fennimore
-        ("AE-8", "Enterprise", "A-2079", "high_fit_contact", "2026-12-15"),  # Ellesquay
+        ("AE-2", "SMB", "A-2027", "new_workspace", TODAY),  # Fennimore
+        ("AE-8", "Enterprise", "A-2079", "high_fit_contact", TODAY),  # Ellesquay
     ]
     assert {r["account_id"]: r["reason"] for r in _read(run / "high_fit" / "not_alerted.csv")} == {
         "A-1001": "small_org",  # a Head of Operations, but 18 employees
@@ -297,18 +313,89 @@ def test_the_demo_never_says_warm_outbound_or_list(default):
         assert word not in out.casefold(), word
 
 
-def test_the_dip_alert_suggests_asking_the_admin_first(default):
+def test_the_full_alert_is_pines_with_a_step_for_both_signals(default, tmp_path, capsys):
+    out, run = default
+    part = out.split("as its AE would read it")[1].split("Held, not sent")[0]
+    flat = " ".join(part.split())
+    assert "Account Pine Systems (A-2007, Strategic)" in flat and "Brantmoor" not in part
+    assert re.findall(r"^    Signal +(\S+)$", part, flags=re.M) == ["admin_clicks", "workspaces"]
+    assert f"clicked SCIM on {TODAY}; no Talk to Sales request since" in flat  # the click is today
+    step = flat.split("Next step suggested: ")[1]
+    assert "the feature they clicked" in step and "the other workspace" in step and "one Enterprise walkthrough" in step
+    assert "Brantmoor Grocers" in out.split("Alerts for AEs")[1].split("as its AE would read it")[0]  # the table
+    # Brantmoor's own step is unchanged: ask first if the drop was planned
+    show.main(["signal-example", "--evaluate", str(run / "evaluate"), "--account", "Brantmoor Grocers"])
+    dip = " ".join(capsys.readouterr().out.split())
+    assert "ask the admin first if the drop was planned" in dip and "usage reporting by person" in dip
+
+
+def test_a_live_version_would_alert_on_the_day(default):
+    part = " ".join(default[0].split("Alerts for AEs")[1].split("as its AE would read it")[0].split())
+    assert "A live version would alert on the day of the signal. This run shows signals from the last 14 days." in part
+
+
+def test_the_held_accounts_are_spreading_and_nobody_signed_up_today(data):
+    """Aspen and Bayberry: no clicks, and 3+ people outside the first workspace in the last 14 days. They come after
+    every existing contact and workspace, so no ID moves."""
+    contacts, spaces = _read(data / "contacts.csv"), _read(data / "workspaces.csv")
+    account = {c["contact_id"]: c["account_id"] for c in contacts}
+    assert not {"A-2018", "A-2019"} & {account[c["contact_id"]] for c in _read(data / "click_events.csv")}
+    signup = {c["contact_id"]: date.fromisoformat(c["signup_date"]) for c in contacts}
+    late = [w for w in spaces if w["account_id"] in ("A-2018", "A-2019") and w["workspace_name"] != "Main"]
+    for aid in ("A-2018", "A-2019"):
+        mine = [signup[w["contact_id"]] for w in late if w["account_id"] == aid]
+        assert len(mine) >= 3 and all(AS_OF - timedelta(days=13) <= day < AS_OF for day in mine)
+    assert [w["contact_id"] for w in late] == [c["contact_id"] for c in contacts[-len(late) :]]
+    numbers = sorted({w["workspace_id"] for w in spaces})
+    assert {w["workspace_id"] for w in late} == set(numbers[-len({w["workspace_id"] for w in late}) :])
+
+
+def test_no_held_alert_is_for_clicks(default):
+    held = default[0].split("Held, not sent")[1].split("Bayberry's account owner")[0]
+    assert "admin_clicks" not in held and held.count("adoption_spread") == 2
+
+
+def test_the_demo_runs_on_its_own_date(default):
+    """A config copy in the run folder; config.yaml keeps 2026-12-15 for the base tests and CI."""
+    out, run = default
+    repo, copy = (yaml.safe_load(p.read_text()) for p in (REPO_CONFIG, run / "config.yaml"))
+    assert str(repo["v2"]["as_of"]) == "2026-12-15" and str(copy["v2"]["as_of"]) == TODAY
+    repo["v2"]["as_of"] = copy["v2"]["as_of"]
+    assert repo == copy  # nothing else changed
+    reseg = yaml.safe_load((run / "reseg" / "config.yaml").read_text())
+    assert str(reseg["v2"]["as_of"]) == TODAY
+    assert {a["as_of"] for name in (".", "reseg") for a in _read(run / name / "evaluate" / "alerts.csv")} == {TODAY}
+    assert max(u["date"] for u in _read(run / "data" / "usage.csv")) == TODAY
+    assert f"synthetic data as of {TODAY}" in out and f"This run plays one day, {TODAY}, as today" in out
+
+
+def test_no_date_on_screen_is_after_today_but_kestrels_close(default):
+    dates = set(re.findall(r"\b20\d\d-\d\d-\d\d\b", default[0]))
+    assert {d for d in dates if d > TODAY} == {"2027-01-29"} and TODAY in dates
+    assert "expected close 2027-01-29" in default[0]
+
+
+def test_other_is_shown_with_its_text_in_both_tables(default):
     out, _ = default
-    flat = " ".join(out.split())
-    assert "Next step suggested: ask the admin first if the drop was planned" in flat
-    assert "usage reporting by person" in flat
+    asked = out.split("Where every request went:")[1].split("11 requests:")[0]
+    given = out.split("What came with each request:")[1].split("Looked up (synthetic")[0]
+    for rid, text in (
+        ("T06", "Pricing for 300 more seats on an annual contract"),
+        ("T07", "Following up on support ticket 4821 I submitted three weeks ago; dictation stops in our IDE"),
+        ("T11", "Want to see how it works for our team"),
+    ):
+        for part in (asked, given):
+            row = re.search(rf"^  {rid} .*?(?=^  T\d\d |\Z)", part, flags=re.M | re.S).group()
+            left = [word for word in text.split() if word not in row]
+            assert not left, (rid, left, row)
+    assert "nothing else" not in given and max(len(line) for line in out.splitlines()) <= 120
 
 
 def test_hazels_click_came_before_its_request_so_it_gets_only_the_stated_need_alert(default):
     _, run = default
     contact = {c["contact_id"]: c["account_id"] for c in _read(run / "data" / "contacts.csv")}
     clicks = [c["date"] for c in _read(run / "data" / "click_events.csv") if contact[c["contact_id"]] == "A-0007"]
-    asked = [r["received_date"] for r in _read(TWELVE / "requests.csv") if r["email"].endswith("@hazel.example")]
+    asked = [r["received_date"] for r in _read(ELEVEN / "requests.csv") if r["email"].endswith("@hazel.example")]
     assert len(clicks) == len(asked) == 1 and clicks[0] < asked[0]
     assert "A-0007" not in {r["account_id"] for r in _read(run / "evaluate" / "signals.csv")}
     assert "A-0007" in {a["account_id"] for a in _read(run / "inbound" / "alerts.csv")}
@@ -375,7 +462,7 @@ def test_short_mode_shows_two_messages_as_label_and_value_lists(tmp_path):
     out, run = _demo(tmp_path, short=True)
     part = out.split("two examples")[1].split("  The full message")[0]
     blocks = part.strip().split("\n\n")[1:]
-    assert [re.search(r"request (T\d\d) from", b).group(1) for b in blocks] == ["T01", "T11"]
+    assert [re.search(r"request (T\d\d) from", b).group(1) for b in blocks] == ["T01", "T10"]
     for block in blocks:
         labels = re.findall(r"^    (\S.*?)  ", block, flags=re.M)
         assert labels == ["To", "Why you", "Need", "Requester", "Company", "Usage", "Last closed lost"]
@@ -509,7 +596,7 @@ def test_a_terminal_waits_for_enter_and_each_part_fits_a_screen(tmp_path):
         "requests that went elsewhere",
         "step 3",
         "the alerts",
-        "one alert in full, Brantmoor Grocers",
+        "one alert in full, Pine Systems",
         "the held alerts",
         "step 4",
         "today's alerts",
@@ -547,7 +634,7 @@ def test_piped_output_never_waits_and_fits_120_columns(default):
 def test_every_request_has_one_line_in_the_outcome_summary(default):
     out, _ = default
     part = out.split("Where every request went:")[1].split("Small orgs:")[0]
-    assert re.findall(r"^  (T\d\d) ", part, flags=re.M) == [f"T{n:02}" for n in range(1, 13)]
+    assert re.findall(r"^  (T\d\d) ", part, flags=re.M) == [f"T{n:02}" for n in range(1, 12)]
     goes_to = {
         "T01": "AE-8",
         "T02": "CSM-1 (CSM)",
@@ -557,18 +644,17 @@ def test_every_request_has_one_line_in_the_outcome_summary(default):
         "T06": "AE-9",
         "T07": "Support",
         "T08": "RevOps review",
-        "T09": "RevOps review",
-        "T10": "Sales agent",
-        "T11": "AE-5",
-        "T12": "Self-serve",
+        "T09": "Sales agent",
+        "T10": "AE-5",
+        "T11": "Self-serve",
     }
     for rid, where in goes_to.items():
         (line,) = re.findall(rf"^  {rid} .*$", part, flags=re.M)
         assert f"  {where}  " in line, line
-        assert line.endswith("stated-need alert" if rid in ("T01", "T04", "T11") else "no alert"), line
+        assert line.endswith("stated-need alert" if rid in ("T01", "T04", "T06", "T10") else "no alert"), line
     assert (
-        "12 requests: 4 to an AE; 1 to the CSM; 3 from small orgs, to no rep; 1 already with an AE; "
-        "1 to Support; 2 to RevOps. 3 of them made a stated-need alert." in " ".join(part.split())
+        "11 requests: 4 to an AE; 1 to the CSM; 3 from small orgs, to no rep; 1 already with an AE; "
+        "1 to Support; 1 to RevOps. 4 of them made a stated-need alert." in " ".join(part.split())
     )
 
 
@@ -577,10 +663,9 @@ def test_the_worked_messages_show_every_line_of_the_saved_ones(default):
     part = out.split("Mock messages (email + Slack, not sent)")[1].split("The full message for every")[0]
     shown = " ".join(part.split())
     saved = {m["request_id"]: m["message"].split("\n") for m in _read(run / "inbound" / "mock_messages.csv")}
-    assert (
-        shown.index("request T01") < shown.index("request T11") and "request T06" not in shown
-    )  # Maple isn't featured
-    for rid in ("T01", "T11"):
+    assert shown.index("request T01") < shown.index("request T10")
+    assert "request T06" not in shown  # Maple isn't featured
+    for rid in ("T01", "T10"):
         for line in saved[rid][1:]:
             label, _, value = line.partition(": ")
             assert f"{label} {' '.join(value.split())}" in shown, line
@@ -593,7 +678,7 @@ def test_a_closed_won_hold_does_not_read_as_a_segment(default):
     held = out.split("Held, not sent")[1].split("== 4.")[0]
     assert re.search(r"^  Enterprise  Maple Finance +AE-9 +workspaces +Closed Won deal$", held, flags=re.M)
     assert "any account with one in its history, in any segment. A paid self-serve plan alone doesn't hold" in flat
-    assert "account with a Closed Won deal (2025-06-03); not an" in flat
+    assert "account with a Closed Won deal (2025-06-19); not an" in flat
     # left: only the line that explains the saved files' label
     assert flat.count("Enterprise customer") == 1
     assert 'any account with a Closed Won deal an "Enterprise customer", whatever its segment' in flat

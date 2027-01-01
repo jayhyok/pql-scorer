@@ -177,7 +177,7 @@ def test_the_demo_requests_end_as_planned(run):
         "D05": ("A-0007", "AE-6"),
         "D07": ("A-2006", "AE-11"),
         "D08": ("A-2013", "AE-1"),  # no Sales owner: round robin among SMB AEs
-        "D09": ("A-2004", "AE-9"),  # Maple, an Enterprise customer: an expansion request, no alert
+        "D09": ("A-2004", "AE-9"),  # Maple, an Enterprise customer: an expansion request
         "D10": ("A-2001", "AE-2"),  # Other: billing (sales-facing), no alert
         "D11": ("A-2008", "AE-6"),
         "D16": ("", "AE-2"),  # 2026-12-31: a new company, no CRM account; 51-99 is SMB, the next SMB round-robin turn
@@ -209,6 +209,7 @@ def test_the_demo_requests_end_as_planned(run):
     assert "also stated, sales-facing: Other (We also need a quote for the enterprise plan) (D11)" in d11["reason"]
     alerts = {a["request_ids"]: a["owner_id"] for a in _read(run["inbound"] / "alerts.csv")}
     assert alerts == {"D01": "AE-8", "D02": "AE-1", "D04": "AE-2", "D05": "AE-6", "D07": "AE-11", "D08": "AE-1"} | {
+        "D09": "AE-9",  # 2026-12-31: Maple, a Closed Won account: an expansion request alerts
         "D11": "AE-6",
         "D16": "AE-2",  # 2026-12-31: Enforced data policy from a new company, keyed by its domain
     }  # no alert for D03 (Dunlin) or D06 (Kestrel) since their opportunities (2026-12-30)
@@ -504,6 +505,41 @@ BREAKS = {
         ),
         {16: ["D09", "expansion request sent to the CSM"]},
     ),
+    # 2026-12-31: a Closed Won account's only alert is a stated-need one, labeled, for its expansion requests
+    "expansion_request_not_alerted": (
+        lambda p: _without(p["inbound"] / "alerts.csv", "account_id", "A-2004"),
+        {16: ["D09", "an expansion request with no stated-need alert"]},
+    ),
+    "expansion_alert_not_labeled": (
+        lambda p: _change(
+            p["inbound"] / "alerts.csv", "A-2004", reason=lambda r: r.replace("expansion request", "stated need")
+        ),
+        {16: ["A-2004", "not labeled as expansion"]},
+    ),
+    "expansion_alert_without_the_text": (
+        lambda p: _change(p["inbound"] / "alerts.csv", "A-2004", reason=lambda r: r.replace("300 more seats", "more")),
+        {16: ["A-2004", "D09", "300 more seats"]},
+    ),
+    "customer_request_alerted": (  # Dunlin's D03 is for the CSM
+        lambda p: _edit(
+            p["inbound"] / "alerts.csv",
+            lambda rows: (
+                rows + [{**rows[0], "account_id": "A-0003", "owner_id": "AE-5", "segment": "MM", "request_ids": "D03"}]
+            ),
+        ),
+        {16: ["A-0003", "D03", "isn't an expansion request"]},
+    ),
+    "high_intent_alert_on_a_customer": (  # Maple's is held; its expansion alert doesn't excuse another
+        lambda p: _edit(
+            p["evaluate"] / "alerts.csv",
+            lambda rows: rows + [{**rows[0], "account_id": "A-2004", "owner_id": "AE-9", "segment": "Enterprise"}],
+        ),
+        {16: ["A-2004", "meaningful_signal alert", "an Enterprise customer"]},
+    ),
+    "high_fit_alert_on_a_customer": (
+        lambda p: _more_fit(p, account_id="A-2004", owner_id="AE-9", segment="Enterprise"),
+        {16: ["A-2004", "a high-fit alert"]},
+    ),
     # 2026-12-31: the closed lost pause (Aspen A-2018, 14 days; Bayberry A-2019, 60 of its owner's 90) and new companies
     "paused_account_alerted": (
         lambda p: _edit(
@@ -733,9 +769,13 @@ BREAKS = {
     ),
     "hold_evidence_extra": (
         lambda p: _swap(
-            p["evaluate"] / "review_queue.csv", "A-2018", "clicked ", "clicked SCIM on 2026-12-12, ", "detail"
+            p["evaluate"] / "review_queue.csv",
+            "A-2018",
+            "workspace: ",
+            "workspace: x@aspen.example in Billing on 2026-12-09, ",
+            "detail",
         ),
-        {19: ["A-2018", "the data doesn't show", "SCIM / 2026-12-12"]},
+        {19: ["A-2018", "the data doesn't show", "x@aspen.example"]},
     ),
 }
 
@@ -954,7 +994,7 @@ def _drop_column(path: Path, column: str) -> None:
 # --- the demo script -----------------------------------------------------------------------------------------
 
 
-ALL_20 = str(DEMO_REQUESTS.parent)  # DEMO_REQUESTS=...: the demo itself uses demo/v2_requests_12 (test_v2_demo.py)
+ALL_20 = str(DEMO_REQUESTS.parent)  # DEMO_REQUESTS=...: the demo itself uses demo/v2_requests_11 (test_v2_demo.py)
 
 
 def _demo_env(tmp_path: Path, internal: bool = False, short: bool = False, **more: str) -> dict[str, str]:
@@ -1069,7 +1109,7 @@ def test_the_demo_runs_end_to_end(tmp_path):
         "Only admin_clicks looks at requests",
         "a request on the same day counts as since",
         "The other signals are independent of requests.",
-        "To         AE-9, the account's current Sales owner (mock: a local file, not sent)",
+        "To         AE-11, the account's current Sales owner (mock: a local file, not sent)",
         "Next step  suggested: ",
         "Limit: no history is kept between runs, so the same click alerts again",
         "There is no list to work through.",

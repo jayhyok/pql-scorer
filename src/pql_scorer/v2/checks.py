@@ -31,8 +31,9 @@ check 10 also wants every context field in the message and one ``request_context
 adds up each request's plans on its email domain from ``contact_plans.csv`` and ``contacts.csv``; check 16 works
 out each account's status from ``mock_salesforce_opportunities.csv`` (an Open one first, then a Closed Won) and
 the expansion rule from the config, and finds open-opportunity and Enterprise-customer accounts where they must
-not be. Without those optional data files there are no plans to add up and no statuses to check. Check 3 also
-counts existing conversations and customer requests as outcomes.
+not be. Since 2026-12-31 a Closed Won account's expansion requests must each be in its one stated-need alert, labeled
+as expansion; any other alert on such an account still fails. Without those optional data files there are no plans
+to add up and no statuses to check. Check 3 also counts existing conversations and customer requests as outcomes.
 
 Checks 17-18 (2026-12-31) cover the closed lost pause and new companies. Check 17 works out each account's pause
 from the opportunities file, the mock CRM's optional manager-approved window and the segment's default (an Open
@@ -99,7 +100,8 @@ CHECKS = {
     14: "every request names a stated need",
     15: "every request's plans on its email domain add up to the users signed up on that domain",
     16: "no account with an open opportunity is routed, alerted or messaged; an Enterprise customer is routed and "
-    "messaged only for an expansion request, and is never alerted",
+    "messaged only for an expansion request, and its only alert is a stated-need one for every such request, labeled "
+    "as expansion, in the request's words",
     17: "no account closed lost recently has a high-intent, high-fit or adoption alert, and every mock "
     "message on one says so, with the date and reason; every pause window with no manager approval is in review",
     18: "every new company (a domain no account claims) goes to an AE of the segment its earliest request's company "
@@ -866,7 +868,7 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
         alert_ids[a["account_id"]] |= set(a["request_ids"].split(";"))
     for r in routed:
         req, aid = requests.get(r["request_id"]), r["account_id"]
-        if req is None or aid not in accounts or status.get(aid) == "won":  # an Enterprise customer: no alert
+        if req is None or aid not in accounts or status.get(aid) == "won":  # an Enterprise customer: check 16
             continue
         parts = [p.strip() for p in req["stated_need"].split(";") if p.strip()]
         listed = {cfg.need_list.get(p.casefold()) for p in parts} - {None, cfg.other}
@@ -993,9 +995,15 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
     def expansion(req: dict) -> bool:
         if req.get("help_topic", "").strip() in cfg.expansion_topics:
             return True
-        return any(
-            _whole_word(cfg.expansion_words, req.get(k, "")) for k in ("stated_need", "other_text", "anything_else")
-        )
+        texts = ("stated_need", "other_text", "anything_else", "details")  # details: the newer files' anything_else
+        return any(_whole_word(cfg.expansion_words, req.get(k) or "") for k in texts)
+
+    def own_words(req: dict) -> list[str]:
+        """What an expansion alert has to repeat, worked out here: each need but Other, and each free text."""
+        said = [p for p in req["stated_need"].split(";") if p.strip().casefold() != cfg.other.casefold()]
+        said += [req.get(k) or "" for k in ("other_text", "anything_else", "details")]
+        said += [req.get("help_topic") or ""] if (req.get("help_topic") or "").strip() in cfg.expansion_topics else []
+        return [" ".join(x.split()) for x in said if x.strip()]
 
     for r in routed:
         aid, rid = r["account_id"], r["request_id"]
@@ -1003,14 +1011,27 @@ def run_checks(args: argparse.Namespace) -> tuple[dict[int, list[str]], list[int
             fails[16].append(f"{rid}: routed on {aid}, which has an open opportunity")
         elif status.get(aid) == "won" and not expansion(requests.get(rid, {})):
             fails[16].append(f"{rid}: routed on Enterprise customer {aid}, but it isn't an expansion request")
+        elif status.get(aid) == "won" and rid not in alert_ids[aid]:
+            fails[16].append(f"{rid}: an expansion request with no stated-need alert on {aid}")
     for m in messages:
         aid, rid = m["account_id"], m["request_id"]
         if status.get(aid) == "open":
             fails[16].append(f"{rid}: a mock message on {aid}, which has an open opportunity")
         elif status.get(aid) == "won" and not expansion(requests.get(rid, {})):
             fails[16].append(f"{rid}: a mock message on Enterprise customer {aid}, not an expansion request")
-    for aid, kind, _ in every_alert:
-        if aid in status:
+    for aid, kind, a in every_alert:
+        if status.get(aid) == "won" and kind == "stated_need":  # allowed (2026-12-31), for expansion requests only
+            if not a["reason"].startswith("expansion request"):
+                fails[16].append(f"{aid}: a stated-need alert on an Enterprise customer, not labeled as expansion")
+            for rid in a["request_ids"].split(";"):
+                req = requests.get(rid)
+                if req is None or not expansion(req):
+                    fails[16].append(f"{aid}: an alert for {rid or 'no request'}, which isn't an expansion request")
+                    continue
+                for words in own_words(req):
+                    if words not in a["reason"]:
+                        fails[16].append(f"{aid}: the alert doesn't give {rid}'s words, {words!r}")
+        elif aid in status:
             fails[16].append(
                 f"{aid}: a {kind} alert, but it is "
                 f"{'an open opportunity' if status[aid] == 'open' else 'an Enterprise customer'}"

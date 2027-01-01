@@ -1,0 +1,12 @@
+request_id,received_date,email,request_type,company_name,company_size,details,stated_need,other_text
+T01,2026-12-30,user0028@elm.example,Security feature request,,,We need SCIM before our next access review,SCIM; Audit logs,
+T02,2026-12-29,dana.kim@dunlin.example,Security feature request,,,Our compliance team wants the data policy turned on before audit season,Enforced data policy,
+T03,2026-12-30,new.person@birch.example,Security feature request,,,SCIM,SCIM,
+T04,2026-12-28,omar.haddad@hazel.example,Pricing,,,We pay by purchase order only,PO or invoice terms,
+T05,2026-12-30,priya.shah@kestrel.example,Security feature request,,,App blocking,App blocking,
+T06,2026-12-29,ana.costa@maple.example,Pricing,,,,Other,Pricing for 300 more seats on an annual contract
+T07,2026-12-30,tom.baker@rowan.example,Support,,,,Other,Following up on support ticket 4821 I submitted three weeks ago; dictation stops in our IDE
+T08,2026-12-30,abcde12345@gmail.com,Security feature request,,1-50,SCIM,SCIM,
+T09,2026-12-30,hello@unknownco.example,Security feature request,UnknownCo,51-99,Enforced data policy,Enforced data policy,
+T10,2026-12-31,it.lead@harborline.example,Security feature request,Harborline Freight,500-2499,SSO and SCIM for about 800 people,SCIM,
+T11,2026-12-31,sam@tinfoilstudio.example,Demo request,Tinfoil Studio,1-50,,Other,Want to see how it works for our team

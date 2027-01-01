@@ -3,6 +3,7 @@
     python -m pql_scorer.v2.show table FILE [--cols a,b] [--labels A,B] [--where col=value ...]
     python -m pql_scorer.v2.show overview --data <v2 data> --config config.yaml
     python -m pql_scorer.v2.show set-bands --config IN --out OUT LABEL=MIN-MAX [LABEL=MIN-MAX ...]
+    python -m pql_scorer.v2.show set-as-of --config IN --out OUT YYYY-MM-DD   a config copy with the demo's date
     python -m pql_scorer.v2.show requests FILE                      the form fields, as received
     python -m pql_scorer.v2.show inbound --inbound <route-inbound-v2 out>   routed + alerts + mock messages
     python -m pql_scorer.v2.show outcomes --inbound <out>          every request on one line: where it went, and why
@@ -26,7 +27,8 @@ wrap more narrowly until the table fits (the demo's short mode, 2026-12-30).
 Colors (2026-12-31) are on only in a terminal; see ``pql_scorer.v2.color`` for NO_COLOR and DEMO_COLOR.
 
 ``set-bands`` writes a changed copy of a config to a new file (it never replaces one), moving only the named
-segments' employee ranges; every rule value stays as it was.
+segments' employee ranges; every rule value stays as it was. ``set-as-of`` does the same for ``v2.as_of`` only, so the
+demo can run on its own date while ``config.yaml`` keeps the one the base tests and CI use.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ import sys
 import textwrap
 from collections import Counter
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -168,6 +171,15 @@ def set_bands(args: argparse.Namespace) -> int:
     return 0
 
 
+def set_as_of(args: argparse.Namespace) -> int:
+    raw = yaml.safe_load(args.config.read_text())
+    raw["v2"]["as_of"] = args.date
+    with args.out.open("x") as f:  # a new file only
+        f.write("# Demo copy of config.yaml with v2.as_of set to the demo's date; nothing else changed.\n")
+        yaml.safe_dump(raw, f, sort_keys=False)
+    return 0
+
+
 def _span(g) -> str:
     return (
         f"{g.min_employees:,} to {g.max_employees:,}" if g.max_employees is not None else f"{g.min_employees:,} and up"
@@ -254,9 +266,10 @@ def outcomes(args: argparse.Namespace) -> int:
         kind, to, why = went[rid]
         kinds[kind] += 1
         company = c["account_name"] or (message[rid]["account_name"] if rid in message else company_of.get(rid, ""))
-        need = re.sub(r"\bOther \(.*\)$", "Other", c["stated_need"])
         alert = "stated-need alert" if rid in alerted else "no alert"
-        rows.append([rid, c["requester_name"], company or c["email"].rpartition("@")[2], need, to, why, alert])
+        rows.append(
+            [rid, c["requester_name"], company or c["email"].rpartition("@")[2], c["stated_need"], to, why, alert]
+        )
     styles = {"Alert": _paint_alert, "Goes to": lambda text: paint(text, "revops") if "RevOps" in text else text}
     print_table(
         ["Req", "Requester", "Company", "Asked about", "Goes to", "Why", "Alert"], rows, width=30, styles=styles
@@ -310,7 +323,9 @@ def context(args: argparse.Namespace) -> int:
     if args.part == "pages":  # what came with each example request, in the newer file's shape
         out = []
         for r in rows:
-            more = [("company size", r["company_size"]), ("details", r["anything_else"])]
+            other = re.search(r"\bOther \((.*)\)$", r["stated_need"])  # the details answer behind "Other"
+            details = "; ".join(t for t in (r["anything_else"], other and other[1]) if t)
+            more = [("company size", r["company_size"]), ("details", details)]
             given = "; ".join(f"{k}: {v}" for k, v in more if v) or "nothing else"
             out.append([r["request_id"], r["email"], r["request_type"], given])
         print_table(["Req", "Email", "Request type", "Also given"], out)
@@ -432,6 +447,11 @@ NEXT_STEP = {
     "they can see who stopped and help them",
 }
 
+NEXT_STEP_TOGETHER = {  # one step for two signals in one alert, where two separate ones would overlap
+    ("admin_clicks", "workspaces"): "ask the admin what they need from the feature they clicked and who runs the other "
+    "workspace, then offer one Enterprise walkthrough for both: one plan and one set of admin controls",
+}
+
 
 def signal_example(args: argparse.Namespace) -> int:
     """One alert as its AE would read it. A mock: nothing is sent."""
@@ -447,7 +467,9 @@ def signal_example(args: argparse.Namespace) -> int:
     for r in group:
         dates = r["first_date"] if r["first_date"] == r["last_date"] else f"{r['first_date']} to {r['last_date']}"
         lines += [("Signal", r["signal"]), ("Dates", dates), ("Evidence", r["evidence"])]
-    lines.append(("Next step", "suggested: " + "; ".join(NEXT_STEP[r["signal"]] for r in group)))
+    found = tuple(r["signal"] for r in group)
+    step = NEXT_STEP_TOGETHER.get(found) or "; ".join(NEXT_STEP[name] for name in found)
+    lines.append(("Next step", f"suggested: {step}"))
     pad = max(len(label) for label, _ in lines) + 2
     for label, value in lines:
         for k, piece in enumerate(textwrap.wrap(value, (MAX_WIDTH or 120) - 4 - pad)):
@@ -631,6 +653,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--config", type=Path, required=True)
     b.add_argument("--out", type=Path, required=True)
     b.add_argument("bands", nargs="+")
+    d = sub.add_parser("set-as-of")
+    d.add_argument("--config", type=Path, required=True)
+    d.add_argument("--out", type=Path, required=True)
+    d.add_argument("date", type=date.fromisoformat)
     sub.add_parser("requests").add_argument("file", type=Path)
     i = sub.add_parser("inbound")
     i.add_argument("--inbound", type=Path, required=True)
@@ -669,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
         "table": table,
         "overview": overview,
         "set-bands": set_bands,
+        "set-as-of": set_as_of,
         "requests": requests,
         "inbound": inbound,
         "thresholds": thresholds,
