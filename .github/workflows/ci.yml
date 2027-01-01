@@ -66,9 +66,9 @@ jobs:
           grep -q '^A-0001,Acme,.*,off,off,off,' runs/v2-smoke/account_metrics.csv  # daily users stay as context
           test "$(wc -l < runs/v2-smoke/review_queue.csv)" -eq 6  # header + Gorse size_invalid + 4 unassociated
 
-      # The six synthetic requests from tests/test_v2_inbound.py::test_on_the_day3_fixtures, in their own
-      # folder (outside data/v2). Three known contacts route, and since 2026-12-30 R5 (an unknown sender on
-      # birch.example, a domain only Birch claims) routes to Birch's AE as a domain match; the two others wait
+      # Seven synthetic requests, in their own folder (outside data/v2). Birch has 60 employees, so since 2026-12-31 the
+      # small-org rule keeps both its requests from a rep: R2 (a known contact) and R5 (an unknown sender on its domain)
+      # go to self-serve. R1 and R6 are known contacts and route to their accounts' AEs; R3 and R4 wait
       # for a person. Elm's known contact (R6) asks for SCIM: one stated_need alert to Elm's Enterprise AE, AE-8.
       # Since 2026-12-31 R7 (newco.example, a domain no account claims, no company size) is a new company: SMB by
       # default, the first SMB round-robin turn (AE-1), no account, and a stated_need alert keyed by its domain.
@@ -87,16 +87,18 @@ jobs:
             > runs/v2-inbound-requests/requests.csv
           uv run --locked pql-scorer route-inbound-v2 --data data/v2 \
             --requests runs/v2-inbound-requests/requests.csv --as-of 2026-12-15 --out runs/v2-inbound
-          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 6  # header + R1 AE-1, R2 AE-2, R5 AE-2, R6 AE-8, R7 AE-1
+          test "$(wc -l < runs/v2-inbound/routed.csv)" -eq 4  # header + R1 AE-1, R6 AE-8, R7 AE-1
           grep -q '^R1,.*,AE-1,' runs/v2-inbound/routed.csv
-          grep -q '^R2,.*,AE-2,' runs/v2-inbound/routed.csv
-          grep -q '^R5,.*,,A-0002,AE-2,' runs/v2-inbound/routed.csv  # no contact: a domain match
+          grep -q '^R6,.*,A-0004,AE-8,' runs/v2-inbound/routed.csv
+          test "$(wc -l < runs/v2-inbound/self_serve.csv)" -eq 3  # header + R2, R5, both Birch's
+          grep -q '^R2,[^,]*,[^,]*,[^,]*,A-0002,Birch,60,self-serve,' runs/v2-inbound/self_serve.csv
+          grep -q '^R5,[^,]*,[^,]*,[^,]*,A-0002,Birch,60,self-serve,' runs/v2-inbound/self_serve.csv
           grep -q '^R7,.*,,,AE-1,"new company, no CRM account' runs/v2-inbound/routed.csv  # no contact, no account
           test "$(wc -l < runs/v2-inbound/inbound_review.csv)" -eq 3  # header + R3, R4
           # One mock message per routed request. Since 2026-12-30 each message is several labeled lines inside one
           # CSV cell, so count records, not text lines.
           test "$(uv run --locked python -c 'import csv, sys; print(len(list(csv.DictReader(open(sys.argv[1])))))' \
-            runs/v2-inbound/mock_messages.csv)" -eq 5
+            runs/v2-inbound/mock_messages.csv)" -eq 3
           test "$(wc -l < runs/v2-inbound/alerts.csv)" -eq 3  # header + Elm's stated_need alert + R7's (new company)
           grep -q '^stated_need,A-0004,AE-8,Enterprise,SCIM (2026-12-14),' runs/v2-inbound/alerts.csv
           grep -q '^stated_need,,AE-1,SMB,SCIM (2026-12-14),.*,newco.example$' runs/v2-inbound/alerts.csv
