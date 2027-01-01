@@ -18,7 +18,7 @@
     python -m pql_scorer.v2.show small-orgs --inbound <out>         requests that went to self-serve or the sales agent
     python -m pql_scorer.v2.show messages --inbound <out> --accounts "Elm Partners" [--full]   example messages
     python -m pql_scorer.v2.show context --inbound <out> --part form|lookup   request_context.csv, two views
-    python -m pql_scorer.v2.show owned --inbound <out>              existing conversations and customer requests
+    python -m pql_scorer.v2.show to-csm --inbound <out>             customer requests that went to the CSM
     python -m pql_scorer.v2.show held --evaluate <evaluate-v2 out>  high-intent alerts held, and why
 
 ``--max-width N`` (before the subcommand) keeps every printed line within N characters: the widest columns
@@ -265,11 +265,9 @@ def outcomes(args: argparse.Namespace) -> int:
     for r in _rows(folder / "routed.csv"):
         went[r["request_id"]] = ("to an AE", r["owner_id"], _routed_why(r, message[r["request_id"]]))
     for r in _rows(folder / "existing_conversations.csv"):
-        went[r["request_id"]] = (
-            "already with an AE",
-            f"{r['owner_id']} (has it)" if r["owner_id"] else "No single current AE",
-            "open opportunity",
-        )
+        # The open opportunity's AE gets the alert, so the request went to an AE (2027-01-01, the user's rule).
+        to = ("to an AE", r["owner_id"]) if r["owner_id"] else ("with no single current AE", "No single current AE")
+        went[r["request_id"]] = (*to, "open opportunity")
     for r in _rows(folder / "customer_requests.csv"):
         who = f"{r['cs_owner_id'] or 'no one assigned'} (CSM)"
         went[r["request_id"]] = ("to the CSM", who, "Closed Won deal, not an expansion")
@@ -388,24 +386,16 @@ def context(args: argparse.Namespace) -> int:
     return 0
 
 
-def owned(args: argparse.Namespace) -> int:
-    """Requests from accounts that already have an owner for them: an open opportunity's AE, or an Enterprise
-    customer's CSM. Each alerts that owner; none of them is routed. No single owner: no alert, and a RevOps row."""
+def to_csm(args: argparse.Namespace) -> int:
+    """Requests that went to an Enterprise customer's CSM, who gets an alert; with no single CSM, no alert and a RevOps
+    row. A request on an open opportunity isn't here: it went to that AE (see ``outcomes``)."""
     alerts, types = _request_alerts(args.inbound), _request_types(args.inbound)
     rows = []
-
-    def add(r: dict, who: str, why: str) -> None:
-        rid = r["request_id"]
-        rows.append([rid, r["account_name"], types[rid], who, why, alerts.get(rid, "no alert")])
-
-    for r in _rows(args.inbound / "existing_conversations.csv"):
-        why = f"open opportunity, expected close {r['expected_close_date']}"
-        add(r, f"{r['owner_id']} (AE)" if r["owner_id"] else "no single current AE", why)
     for r in _rows(args.inbound / "customer_requests.csv"):
-        csm = r["cs_owner_id"] or "no one assigned"
+        rid, who = r["request_id"], f"{r['cs_owner_id'] or 'no one assigned'} (CSM)"
         why = f"account with a Closed Won deal ({r['won_date']}); not an expansion request"
-        add(r, f"{csm} (CSM)", why)
-    header = ["Request", "Account", "Request type", "Who has it", "Why", "Alert"]
+        rows.append([rid, r["account_name"], types[rid], who, why, alerts.get(rid, "no alert")])
+    header = ["Request", "Account", "Request type", "Goes to", "Why", "Alert"]
     print_table(header, sorted(rows), styles={"Alert": _paint_alert})
     return 0
 
@@ -718,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("context")
     c.add_argument("--inbound", type=Path, required=True)
     c.add_argument("--part", choices=("pages", "form", "lookup"), required=True)
-    sub.add_parser("owned").add_argument("--inbound", type=Path, required=True)
+    sub.add_parser("to-csm").add_argument("--inbound", type=Path, required=True)
     sub.add_parser("held").add_argument("--evaluate", type=Path, required=True)
     for name in ("high-fit", "no-high-fit"):
         sub.add_parser(name).add_argument("--high-fit", type=Path, required=True)
@@ -744,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         "outcomes": outcomes,
         "messages": messages,
         "context": context,
-        "owned": owned,
+        "to-csm": to_csm,
         "held": held,
     }
     return commands[args.command](args)

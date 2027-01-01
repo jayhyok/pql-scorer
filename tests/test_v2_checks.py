@@ -1152,7 +1152,7 @@ def test_the_short_demo_fits_120_columns_and_pauses_ten_times(tmp_path):
     for text in (
         "What came with each request:",
         "Looked up (synthetic",
-        "Already have an owner",
+        "Sent to the CSM",
         "Held, not sent",
     ):
         assert text in out, text
@@ -1197,9 +1197,9 @@ def test_the_demo_runs_end_to_end(tmp_path):
         "What came with each request:",
         "The form and its workflow are in the deck, not built here.",
         "Lookups: synthetic, from a local file. No real lookup runs.",
-        "20 requests: 8 to an AE; 1 to the CSM; 2 from small orgs, to no rep; ",
+        "20 requests: 9 to an AE; 1 to the CSM; 2 from small orgs, to no rep; ",
         "Looked up (synthetic",
-        "Already have an owner",
+        "Sent to the CSM",
         "Held, not sent",
         "Mock messages (email + Slack, not sent)",
         "Sent to Support (not Sales):",

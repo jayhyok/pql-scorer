@@ -593,7 +593,7 @@ The user's rule: a Talk to Sales request always alerts whoever already has the a
 - **No single current AE or CSM:** nobody is guessed. The request stays in its file, and RevOps gets one `alert_owner_missing` review row per account, which isn't a second outcome.
 - **High-fit:** the `--inbound` loader accepts `customer_request` and doesn't count it as a stated-need alert. High-intent and high-fit results are unchanged.
 - **Checks: still 21.** 1, 3, 4, 9, 10 and 16 changed; they work out the CSMs, close dates and words from the inputs, and fail when an owner alert or its message is missing or goes to the wrong person.
-- **Demo screens:** "Where every request went" shows "CSM alert" and counts alerts to AEs and CSMs; the three "went elsewhere" tables have a "Request type" column (blank: "not given"), and the first an "Alert" one.
+- **Demo screens:** "Where every request went" shows "CSM alert" and counts alerts to AEs and CSMs; the three "went elsewhere" tables (the CSM, Support and RevOps) have a "Request type" column (blank: "not given"), and the first an "Alert" one. A request on an open opportunity went to its AE, so it counts as "to an AE" and is not in the "went elsewhere" tables (the user's rule, 2027-01-01). Display only: the saved files are unchanged.
 - **Results on the 11-request demo (tested):** the same outcomes; 6 alerts: Elm AE-8, Hazel AE-6, Maple AE-9, Harborline AE-5, Kestrel AE-5 and Dunlin CSM-1; 6 mock messages; 9 high-intent alerts, 4 held and 2 high-fit, as before.
 
 ## Remaining (for review)

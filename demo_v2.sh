@@ -161,8 +161,8 @@ fi
 echo
 say "  The full message for every request sent to an AE or a CSM, with the form answers, is in mock_messages.csv."
 pause "requests that went elsewhere"
-say "  Already have an owner (no new assignment or opportunity; the owner gets an alert):"
-show owned --inbound "$RUN/inbound"
+say "  Sent to the CSM (a customer's request that isn't an expansion; the CSM gets an alert):"
+show to-csm --inbound "$RUN/inbound"
 say "  The messages and saved files call any account with a Closed Won deal an \"Enterprise customer\", whatever its segment."
 echo
 say "  Sent to Support (not Sales):"

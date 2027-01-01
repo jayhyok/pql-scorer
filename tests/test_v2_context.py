@@ -445,14 +445,38 @@ def test_a_blank_request_type_is_shown_as_not_given(tmp_path, capsys, picked, sh
     assert alert["stated_needs"] == f"{picked or 'no need given'} (2026-12-14)"
     assert "\nNeed: not given (stated-need alert)\n" in _read(out, "mock_messages.csv")[0]["message"]
     capsys.readouterr()
-    assert show.main(["owned", "--inbound", str(out)]) == 0
+    assert show.main(["outcomes", "--inbound", str(out)]) == 0
     printed = capsys.readouterr().out
-    assert re.search(rf"^  R1 +Account A-0001 +{shown} +AE-1 \(AE\) .* stated-need alert$", printed, flags=re.M), (
-        printed
-    )
+    assert re.search(r"^  R1 .* AE-1 +open opportunity +stated-need alert$", printed, flags=re.M), printed
+    assert "1 requests: 1 to an AE. 1 of them made an alert: 1 to an AE, 0 to a CSM." in printed
+    assert show.main(["to-csm", "--inbound", str(out)]) == 0
+    assert capsys.readouterr().out == "  (none)\n"  # it went to an AE, not elsewhere
     args = ["table", str(out / "existing_conversations.csv"), "--request-types", str(out)]
     assert show.main([*args, "--cols", "request_id,request_type"]) == 0
     assert re.search(rf"^  R1 +{shown}$", capsys.readouterr().out, flags=re.M)
+
+
+def test_the_csm_table_shows_a_blank_request_type_as_not_given(tmp_path, capsys):
+    data = _base().assign("A-0001", "CSM-1", 200, role="cs")
+    folder = _data(tmp_path, data, opps=[["A-0001", "Closed Won", "2025-05-01", ""]])
+    row = ["R1", _day(1), "alice@a-0001.example", "", "", "", "", "", ""]
+    out = _route(tmp_path, folder, [row], header=inbound.MULTI_PAGE_COLUMNS)
+    capsys.readouterr()
+    assert show.main(["to-csm", "--inbound", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert re.search(r"^  R1 +Account A-0001 +not given +CSM-1 \(CSM\) .* CSM alert$", printed, flags=re.M), printed
+
+
+def test_an_open_opportunity_with_no_single_ae_is_not_counted_as_sent_to_an_ae(tmp_path, capsys):
+    data = Data().account("A-0001", owner="").contact("C-1", "A-0001", "alice@a-0001.example")
+    folder = _data(tmp_path, data, opps=[["A-0001", "Open", "2027-01-29", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
+    _owner_missing(out, "R1")  # the demo's RevOps table shows this row
+    capsys.readouterr()
+    assert show.main(["outcomes", "--inbound", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert re.search(r"^  R1 .* No single current AE +open opportunity +no alert$", printed, flags=re.M), printed
+    assert "1 requests: 1 with no single current AE. 0 of them made an alert" in printed
 
 
 def test_a_customer_request_with_no_owners_has_blank_owners(tmp_path):

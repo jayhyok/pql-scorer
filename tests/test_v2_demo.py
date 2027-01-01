@@ -382,10 +382,9 @@ def test_the_demo_runs_on_its_own_date(default):
     assert f"synthetic data as of {TODAY}" in out and f"This run plays one day, {TODAY}, as today" in out
 
 
-def test_no_date_on_screen_is_after_today_but_kestrels_close(default):
+def test_no_date_on_screen_is_after_today(default):
     dates = set(re.findall(r"\b20\d\d-\d\d-\d\d\b", default[0]))
-    assert {d for d in dates if d > TODAY} == {"2027-01-29"} and TODAY in dates
-    assert re.search(r"expected close +stated-need alert\n +2027-01-29$", default[0], flags=re.M)
+    assert max(dates) == TODAY  # Kestrel's expected close (2027-01-29) is in its message and saved file, not on screen
 
 
 def test_other_is_shown_with_its_text_in_both_tables(default):
@@ -654,7 +653,7 @@ def test_every_request_has_one_line_in_the_outcome_summary(default):
         "T02": "CSM-1 (CSM)",
         "T03": "Sales agent",
         "T04": "AE-6",
-        "T05": "AE-5 (has it)",
+        "T05": "AE-5",
         "T06": "AE-9",
         "T07": "Support",
         "T08": "RevOps review",
@@ -668,18 +667,20 @@ def test_every_request_has_one_line_in_the_outcome_summary(default):
         alert = "stated-need alert" if rid in ("T01", "T04", "T05", "T06", "T10") else "no alert"
         assert line.endswith("CSM alert" if rid == "T02" else alert), line
     assert (
-        "11 requests: 4 to an AE; 1 to the CSM; 3 from small orgs, to no rep; 1 already with an AE; "
+        "11 requests: 5 to an AE; 1 to the CSM; 3 from small orgs, to no rep; "
         "1 to Support; 1 to RevOps. 6 of them made an alert: 5 to an AE, 1 to a CSM." in " ".join(part.split())
     )
 
 
 def test_the_requests_that_went_elsewhere_show_their_type_and_alert(default):
-    part = default[0].split("Already have an owner")[1].split("== 3.")[0]
-    assert part.startswith(" (no new assignment or opportunity; the owner gets an alert):\n")
-    assert part.count("Request type") == 3  # the owners', Support's and RevOps' tables
+    part = default[0].split("Sent to the CSM")[1].split("== 3.")[0]
+    assert part.startswith(" (a customer's request that isn't an expansion; the CSM gets an alert):\n")
+    assert part.count("Request type") == 3  # the CSM's, Support's and RevOps' tables
+    # T05 (an open opportunity) went to its AE, with an alert, so it isn't here (2027-01-01, the user's rule)
+    assert re.findall(r"^  (T\d\d) ", part, flags=re.M) == ["T02", "T07", "T08"]
+    assert "Kestrel" not in part and "AE-5" not in part
     for row in (
         r"T02 +Dunlin Holdings +Security feature request +CSM-1 \(CSM\) .* CSM alert",
-        r"T05 +Kestrel Health +Security feature request +AE-5 \(AE\) .* stated-need alert",
         r"T07 +Support +Tom Baker .*",
         r"T08 +Security feature request +abcde12345@gmail.com +personal_domain .*",
     ):
