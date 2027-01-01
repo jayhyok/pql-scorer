@@ -212,14 +212,19 @@ def test_the_demo_requests_end_as_planned(run):
         "D09": "AE-9",  # 2026-12-31: Maple, a Closed Won account: an expansion request alerts
         "D11": "AE-6",
         "D16": "AE-2",  # 2026-12-31: Enforced data policy from a new company, keyed by its domain
-    }  # no alert for D03 (Dunlin) or D06 (Kestrel) since their opportunities (2026-12-30)
+        "D03": "CSM-1",  # 2027-01-01: Dunlin, a Closed Won account: its CSM, not its AE
+        "D06": "AE-5",  # 2027-01-01: Kestrel, an open opportunity: the AE who has it
+    }
     d16 = next(a for a in _read(run["inbound"] / "alerts.csv") if a["request_ids"] == "D16")
     assert (d16["account_id"], d16["new_company_domain"], d16["segment"]) == ("", "unknownco.example", "SMB")
     messages = _read(run["inbound"] / "mock_messages.csv")
-    assert [m["request_id"] for m in messages] == sorted(routed)
+    assert [m["request_id"] for m in messages] == sorted([*routed, "D03", "D06"])
     assert {(m["channels"], m["sent"]) for m in messages} == {("email; Slack", "no")}
     labels = {m["request_id"]: m["label"] for m in messages if m["label"]}
-    assert labels == {"D09": "Expansion", "D16": "New company"}  # New company since 2026-12-31
+    assert labels == {"D09": "Expansion", "D16": "New company"} | {  # New company since 2026-12-31
+        "D03": "Customer request",
+        "D06": "Existing conversation",
+    }
     signals = [(a["account_id"], a["alert"]) for a in _read(run["evaluate"] / "alerts.csv")]
     # Juniper (A-2001) isn't here: D10, its own request, came after the admin's clicks.
     alerted = ("A-0001", "A-2003", "A-2005", "A-2006", "A-2007", "A-2043", "A-2070", "A-2078")  # the last 3: new
@@ -473,9 +478,80 @@ BREAKS = {
         ),
         {10: ["D01", "Plans on this domain:"]},
     ),
-    "open_opportunity_alerted": (  # Kestrel has an open opportunity
-        lambda p: _edit(p["inbound"] / "alerts.csv", lambda rows: rows + [{**rows[0], "account_id": "A-2002"}]),
-        {16: ["A-2002", "an open opportunity"]},
+    "open_opportunity_alert_for_another_request": (  # Kestrel's own alert is for D06 only
+        lambda p: _change(p["inbound"] / "alerts.csv", "A-2002", request_ids="D06;D01"),
+        {4: ["D01", "A-2002"], 16: ["A-2002", "D01", "isn't on file there"]},
+    ),
+    "open_opportunity_routed": (
+        lambda p: _edit(
+            p["inbound"] / "routed.csv",
+            lambda rows: rows + [{**rows[0], "request_id": "D06", "account_id": "A-2002", "owner_id": "AE-5"}],
+        ),
+        {3: ["D06"], 16: ["D06", "has an open opportunity"]},
+    ),
+    # 2027-01-01: whoever already has the account gets an alert and a message (D06 Kestrel's AE-5, D03 Dunlin's CSM-1)
+    "open_opportunity_alert_missing": (
+        lambda p: _without(p["inbound"] / "alerts.csv", "account_id", "A-2002"),
+        {9: ["D06", "no alert to its AE, AE-5"]},
+    ),
+    "open_opportunity_alert_to_another_ae": (
+        lambda p: _change(p["inbound"] / "alerts.csv", "A-2002", owner_id="AE-6"),
+        {1: ["A-2002", "AE-6", "its current Sales owner is AE-5"]},
+    ),
+    "open_opportunity_message_missing": (
+        lambda p: _without(p["inbound"] / "mock_messages.csv", "request_id", "D06"),
+        {10: ["D06", "no mock message"]},
+    ),
+    "open_opportunity_message_to_another_ae": (
+        lambda p: _change(p["inbound"] / "mock_messages.csv", "D06", key="request_id", owner_id="AE-6"),
+        {10: ["D06", "message for AE-6", "not AE-5"]},
+    ),
+    "open_opportunity_message_reads_as_an_assignment": (
+        lambda p: _change(
+            p["inbound"] / "mock_messages.csv",
+            "D06",
+            key="request_id",
+            message=lambda m: m.replace("you have the open opportunity", "picked by round robin for the opportunity"),
+        ),
+        {16: ["D06", "doesn't say 'you have the open opportunity'"]},
+    ),
+    "open_opportunity_alert_without_the_close_date": (
+        lambda p: _swap(p["inbound"] / "alerts.csv", "A-2002", "expected close 2027-01-29", "expected close soon"),
+        {16: ["A-2002", "expected close 2027-01-29"]},
+    ),
+    "customer_alert_missing": (
+        lambda p: _without(p["inbound"] / "alerts.csv", "account_id", "A-0003"),
+        {9: ["D03", "no alert to its CSM, CSM-1"]},
+    ),
+    "customer_alert_to_the_ae": (
+        lambda p: _change(p["inbound"] / "alerts.csv", "A-0003", owner_id="AE-5"),
+        {1: ["A-0003", "AE-5", "its current CSM is CSM-1"]},
+    ),
+    "customer_message_missing": (
+        lambda p: _without(p["inbound"] / "mock_messages.csv", "request_id", "D03"),
+        {10: ["D03", "no mock message"]},
+    ),
+    "customer_message_to_the_ae": (
+        lambda p: _change(p["inbound"] / "mock_messages.csv", "D03", key="request_id", owner_id="AE-5"),
+        {10: ["D03", "message for AE-5", "not CSM-1"]},
+    ),
+    "customer_alert_without_the_words": (
+        lambda p: _swap(p["inbound"] / "alerts.csv", "A-0003", "Enforced data policy", "a need"),
+        {16: ["A-0003", "D03", "Enforced data policy"]},
+    ),
+    "customer_alert_on_an_account_with_no_deal": (
+        lambda p: _change(p["inbound"] / "alerts.csv", "A-0004", alert_type="customer_request"),
+        {1: ["A-0004", "0 current CSMs"], 9: ["D01"], 16: ["A-0004", "not an Enterprise customer"]},
+    ),
+    "owner_missing_row_with_an_owner": (
+        lambda p: _edit(
+            p["inbound"] / "inbound_review.csv",
+            lambda rows: [
+                *rows,
+                {**rows[0], "request_id": "D06", "reason_code": "alert_owner_missing", "candidate_accounts": "A-2002"},
+            ],
+        ),
+        {9: ["D06", "AE-5 is its one current AE"]},
     ),
     "enterprise_customer_routed_without_expansion": (  # D03 (Dunlin) moved from the CSM to an AE
         lambda p: (
@@ -520,7 +596,7 @@ BREAKS = {
         lambda p: _change(p["inbound"] / "alerts.csv", "A-2004", reason=lambda r: r.replace("300 more seats", "more")),
         {16: ["A-2004", "D09", "300 more seats"]},
     ),
-    "customer_request_alerted": (  # Dunlin's D03 is for the CSM
+    "customer_request_alerted_as_a_stated_need": (  # Dunlin's D03 is for the CSM
         lambda p: _edit(
             p["inbound"] / "alerts.csv",
             lambda rows: (
@@ -817,6 +893,29 @@ def test_each_check_fails_on_a_broken_copy(broken, capsys, name):
     _assert_fails(broken, capsys, expected)
 
 
+@pytest.mark.parametrize("role", ["sales", "cs"])
+def test_no_single_owner_to_alert_passes_only_with_a_revops_row(tmp_path, demo_data, capsys, role):
+    """Kestrel with two current AEs, or Dunlin with no current CSM: nobody is alerted, and RevOps has a row."""
+    data = Path(shutil.copytree(demo_data, tmp_path / "data"))
+    aid, rid = ("A-2002", "D06") if role == "sales" else ("A-0003", "D03")
+    _edit(
+        data / "owner_assignments.csv",
+        lambda old: (
+            [*old, {**_first(old, account_id=aid, role="sales"), "owner_id": "AE-6"}]
+            if role == "sales"
+            else [r for r in old if (r["account_id"], r["role"]) != (aid, "cs")]
+        ),
+    )
+    paths = _run_all(tmp_path, data, DEMO_REQUESTS, config=SMALL_ORGS_OFF, enrichment=DEMO_ENRICHMENT)
+    review = {r["request_id"]: r["reason_code"] for r in _read(paths["inbound"] / "inbound_review.csv")}
+    assert review[rid] == "alert_owner_missing"
+    assert aid not in {a["account_id"] for a in _read(paths["inbound"] / "alerts.csv")}
+    code, out = _check(paths, capsys)
+    assert code == 0, out
+    _edit(paths["inbound"] / "inbound_review.csv", lambda old: [r for r in old if r["request_id"] != rid])
+    _assert_fails(paths, capsys, {9: [rid, aid, "no alert_owner_missing row"]})
+
+
 def test_a_pause_window_without_approval_must_be_in_review(tmp_path, run, capsys):
     """The approval is taken away after the run: no review row, and nothing in the data holds Bayberry's alert."""
     paths = dict(run, data=Path(shutil.copytree(run["data"], tmp_path / "data")))  # the other tests share the data
@@ -1062,7 +1161,10 @@ def test_the_short_demo_fits_120_columns_and_pauses_ten_times(tmp_path):
     assert "    Last closed lost  2026-08-14, Budget" in out
     assert re.search(r"500-2499 \(differs: .*\n +400 employees in", out)  # D02 Acme: the form's size and our 400
     assert "linkedin.example" not in out.split("Mock messages")[0]  # links only in the messages and the CSV
-    assert "The full message for every routed request, with the form answers, is in mock_messages.csv." in out
+    assert (
+        "The full message for every request sent to an AE or a CSM, with the form answers, is in mock_messages.csv."
+        in out
+    )
     assert "Signed up today, but no alert:" in out
     for word in ("warm outbound", "batch list", "growth list", "left off"):
         assert word not in out.casefold(), word  # gone since the high-fit alerts (2026-12-31)

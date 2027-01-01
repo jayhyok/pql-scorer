@@ -159,18 +159,20 @@ else
   done
 fi
 echo
-say "  The full message for every routed request, with the form answers, is in mock_messages.csv."
+say "  The full message for every request sent to an AE or a CSM, with the form answers, is in mock_messages.csv."
 pause "requests that went elsewhere"
-say "  Already have an owner (no AE routing, round robin, alert or mock message):"
+say "  Already have an owner (no new assignment or opportunity; the owner gets an alert):"
 show owned --inbound "$RUN/inbound"
 say "  The messages and saved files call any account with a Closed Won deal an \"Enterprise customer\", whatever its segment."
 echo
 say "  Sent to Support (not Sales):"
-show table "$RUN/inbound/support.csv" --cols request_id,requester_name,email,other_text \
-  --labels Request,Requester,Email,"Other (text)"
+show table "$RUN/inbound/support.csv" --request-types "$RUN/inbound" \
+  --cols request_id,request_type,requester_name,email,other_text \
+  --labels Request,"Request type",Requester,Email,"Other (text)"
 echo
 say_in "$MAGENTA" "  Sent to RevOps for review:"
-show table "$RUN/inbound/inbound_review.csv" --cols request_id,email,reason_code,detail --labels Request,From,Why,Detail \
+show table "$RUN/inbound/inbound_review.csv" --request-types "$RUN/inbound" \
+  --cols request_id,request_type,email,reason_code,detail --labels Request,"Request type",From,Why,Detail \
   --color Why=revops
 
 step "3. High-intent signals: existing workspaces and users (placeholders)"

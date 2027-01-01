@@ -1,24 +1,26 @@
 """Form, lookup, plans and opportunities on inbound requests (2026-12-30, later).
 
 The mock opportunities change routing: an Open one is an existing sales conversation, a Closed Won (with no
-Open one) an Enterprise customer, who reaches an AE only with an expansion request. Plans, the lookup and the
+Open one) an Enterprise customer, who reaches an AE only with an expansion request. Either way whoever already has
+the account gets an alert and a mock message (2027-01-01). Plans, the lookup and the
 other form fields are display only. Synthetic data only."""
 
 from __future__ import annotations
 
 import csv
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 from adoption_on import ADOPTION_CONFIG
-from test_v2_inbound import AS_OF, REPO_CONFIG, Data, _day, _read
+from test_v2_inbound import AS_OF, REPO_CONFIG, Data, _config_file, _day, _read
 
 from pql_scorer.cli import main
 from pql_scorer.v2 import context as ctx
 from pql_scorer.v2 import evaluate as ev
 from pql_scorer.v2 import generate as gen
-from pql_scorer.v2 import inbound
+from pql_scorer.v2 import inbound, show
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_REQUESTS = ROOT / "demo" / "v2_requests" / "requests.csv"
@@ -73,8 +75,8 @@ def _where(out: Path) -> dict[str, str]:
         "inbound_review.csv",
     ):
         for r in _read(out, name):
-            if r.get("reason_code") == "owner_segment_mismatch":
-                continue
+            if r.get("reason_code") in ("owner_segment_mismatch", "alert_owner_missing"):
+                continue  # rows about an account, beside each request's own outcome
             assert r["request_id"] not in got, r["request_id"]
             got[r["request_id"]] = name.removesuffix(".csv")
     return got
@@ -103,7 +105,17 @@ def test_an_open_opportunity_with_a_future_close_is_an_existing_conversation(tmp
         "2027-01-29",
     )
     assert "expected close 2027-01-29" in row["detail"]
-    assert _read(out, "alerts.csv") == [] and _read(out, "mock_messages.csv") == []
+    assert row["detail"].endswith("; no new assignment or opportunity; AE-1 gets an alert")
+    (alert,) = _read(out, "alerts.csv")  # 2027-01-01: whoever already has the account hears about it
+    assert (alert["alert_type"], alert["account_id"], alert["owner_id"]) == ("stated_need", "A-0001", "AE-1")
+    assert alert["reason"] == (
+        "request on A-0001 (SMB), open opportunity, expected close 2027-01-29: SCIM (2026-12-14; R1)"
+    )
+    (message,) = _read(out, "mock_messages.csv")
+    assert (message["owner_id"], message["alert"], message["sent"]) == ("AE-1", "yes", "no")
+    assert "\nWhy you: you have the open opportunity on A-0001 (expected close 2027-01-29)\n" in message["message"]
+    assert "\nNeed: SCIM (stated-need alert)\n" in message["message"]
+    assert _read(out, "routed.csv") == [] and _read(out, "inbound_review.csv") == []
 
 
 def test_an_overdue_open_opportunity_is_still_an_existing_conversation(tmp_path):
@@ -111,6 +123,7 @@ def test_an_overdue_open_opportunity_is_still_an_existing_conversation(tmp_path)
     out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
     assert _where(out) == {"R1": "existing_conversations"}
     assert "overdue close 2026-10-01" in _read(out, "existing_conversations.csv")[0]["detail"]
+    assert "open opportunity, overdue close 2026-10-01: SCIM" in _read(out, "alerts.csv")[0]["reason"]
 
 
 def test_an_open_opportunity_comes_before_an_older_closed_won(tmp_path):
@@ -132,7 +145,16 @@ def test_won_plus_lost_is_an_enterprise_customer_and_shows_the_loss(tmp_path):
         "SCIM",
     )
     assert _context(out)["R1"]["last_closed_lost"] == "2024-03-01, Timing"
-    assert _read(out, "alerts.csv") == [] and _read(out, "mock_messages.csv") == []
+    assert row["detail"].endswith("; no new assignment or opportunity; CSM-1 gets an alert")
+    (alert,) = _read(out, "alerts.csv")  # 2027-01-01: the CSM, not the AE
+    assert (alert["alert_type"], alert["account_id"], alert["owner_id"]) == ("customer_request", "A-0001", "CSM-1")
+    assert alert["reason"] == (
+        "request on A-0001 (SMB), Closed Won 2025-05-01, not an expansion request: SCIM (2026-12-14; R1)"
+    )
+    (message,) = _read(out, "mock_messages.csv")
+    assert message["owner_id"] == "CSM-1" and "to CSM-1]" in message["message"]
+    assert "\nWhy you: you are A-0001's CSM (Closed Won 2025-05-01, " in message["message"]
+    assert "\nNeed: SCIM (CSM alert)\n" in message["message"]
 
 
 def test_lost_only_still_routes_and_shows_the_latest_loss(tmp_path):
@@ -255,22 +277,29 @@ def test_the_expansion_alert_gives_the_requests_own_words(tmp_path):
     assert text in alert["stated_needs"]
 
 
-def test_two_expansion_requests_make_one_alert_naming_both(tmp_path):
+def test_expansion_requests_and_another_one_make_one_alert_each_to_the_ae_and_the_csm(tmp_path):
     rows = [
         _live("R1", "alice@a-0001.example", need="Other", other="We want to add seats for finance"),
         _live("R2", "alice@a-0001.example", need="Other", other="Another team wants it too"),
-        _live("R3", "alice@a-0001.example", need="SCIM"),  # not an expansion: the CSM, and not in the alert
+        _live("R3", "alice@a-0001.example", need="SCIM"),  # not an expansion: the CSM's
     ]
     out = _customer(tmp_path, rows)
     assert _where(out) == {"R1": "routed", "R2": "routed", "R3": "customer_requests"}
-    (alert,) = _read(out, "alerts.csv")
-    assert alert["request_ids"] == "R1;R2" and "SCIM" not in alert["reason"]
-    assert "add seats for finance" in alert["reason"] and "Another team wants it too" in alert["reason"]
+    csm, ae = _read(out, "alerts.csv")
+    assert (ae["alert_type"], ae["owner_id"], ae["request_ids"]) == ("stated_need", "AE-1", "R1;R2")
+    assert "add seats for finance" in ae["reason"] and "Another team wants it too" in ae["reason"]
+    assert "SCIM" not in ae["reason"]
+    assert (csm["alert_type"], csm["owner_id"], csm["request_ids"]) == ("customer_request", "CSM-1", "R3")
+    assert "SCIM" in csm["reason"] and "finance" not in csm["reason"]
+    sent_to = {m["request_id"]: m["owner_id"] for m in _read(out, "mock_messages.csv")}
+    assert sent_to == {"R1": "AE-1", "R2": "AE-1", "R3": "CSM-1"}
 
 
-def test_a_non_expansion_request_from_an_enterprise_customer_goes_to_customer_engagement(tmp_path):
+def test_a_non_expansion_request_from_an_enterprise_customer_goes_to_its_csm(tmp_path):
     out = _customer(tmp_path, [_live("R1", "alice@a-0001.example", anything="Please expedite")])
-    assert _where(out) == {"R1": "customer_requests"} and _read(out, "alerts.csv") == []
+    assert _where(out) == {"R1": "customer_requests"}
+    (alert,) = _read(out, "alerts.csv")
+    assert alert["owner_id"] == "CSM-1" and "SCIM; Please expedite (2026-12-14; R1)" in alert["reason"]
 
 
 def test_expansion_plus_another_need_is_expansion(tmp_path):
@@ -327,16 +356,103 @@ def test_a_support_request_goes_to_support_whatever_the_status(tmp_path, opps):
     assert _where(out) == {"R1": "support"}
 
 
-def test_an_existing_conversation_with_no_ae_has_a_blank_owner(tmp_path):
+def _owner_missing(out: Path, *ids: str) -> str:
+    """Nobody was alerted or messaged, and RevOps has one row naming every request; returns its detail."""
+    assert _read(out, "alerts.csv") == [] and _read(out, "mock_messages.csv") == [] and _read(out, "routed.csv") == []
+    (row,) = _read(out, "inbound_review.csv")
+    assert (row["request_id"], row["reason_code"]) == (";".join(ids), "alert_owner_missing")
+    assert row["candidate_accounts"] == "A-0001"
+    return row["detail"]
+
+
+def test_an_existing_conversation_with_no_ae_goes_to_revops_too(tmp_path):
     data = Data().account("A-0001", owner="").contact("C-1", "A-0001", "alice@a-0001.example")
     out = _route(
         tmp_path,
         _data(tmp_path, data, opps=[["A-0001", "Open", "2027-01-29", ""]]),
-        [_live("R1", "alice@a-0001.example")],
+        [_live("R1", "alice@a-0001.example"), _live("R2", "alice@a-0001.example", need="MDM")],
     )
+    assert _where(out) == {"R1": "existing_conversations", "R2": "existing_conversations"}
+    row = _read(out, "existing_conversations.csv")[0]
+    assert row["owner_id"] == "" and row["detail"].endswith("RevOps review (alert_owner_missing)")
+    assert "no Sales assignment" in _owner_missing(out, "R1", "R2")  # one row; no round robin
+
+
+def test_an_existing_conversation_with_two_aes_picks_neither(tmp_path):
+    data = _base().assign("A-0001", "AE-2", 50)
+    folder = _data(tmp_path, data, opps=[["A-0001", "Open", "2027-01-29", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
     assert _where(out) == {"R1": "existing_conversations"}
-    assert _read(out, "existing_conversations.csv")[0]["owner_id"] == ""
-    assert _read(out, "routed.csv") == []  # no round robin
+    assert "2 Sales owners on 2026-12-15 (AE-1, AE-2)" in _owner_missing(out, "R1")
+
+
+def test_a_customer_request_with_two_csms_picks_neither(tmp_path):
+    data = _base().assign("A-0001", "CSM-1", 200, role="cs").assign("A-0001", "CSM-2", 20, role="cs")
+    data.rows["owners.csv"].append(["CSM-2", "cs", ""])
+    folder = _data(tmp_path, data, opps=[["A-0001", "Closed Won", "2025-05-01", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
+    assert _where(out) == {"R1": "customer_requests"}
+    assert "2 current CSMs on 2026-12-15 (CSM-1, CSM-2)" in _owner_missing(out, "R1")
+
+
+def test_a_customer_request_with_no_csm_goes_to_revops_not_the_ae(tmp_path):
+    folder = _data(tmp_path, _base(), opps=[["A-0001", "Closed Won", "2025-05-01", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example")])
+    row = _read(out, "customer_requests.csv")[0]
+    assert (row["cs_owner_id"], row["owner_id"]) == ("", "AE-1")
+    assert "no current CSM on 2026-12-15" in _owner_missing(out, "R1")
+
+
+def test_an_open_opportunity_alerts_on_an_unlisted_other_in_its_own_words(tmp_path):
+    """Needs that would go to RevOps, or make no alert, on any other account: an unclear Other, an unlisted need."""
+    rows = [
+        _live("R1", "alice@a-0001.example", need="Other", other="Can someone walk me through our account?"),
+        _live("R2", "alice@a-0001.example", need="Dark mode"),
+    ]
+    out = _route(tmp_path, _data(tmp_path, _base(), opps=[["A-0001", "Open", "2027-01-29", ""]]), rows)
+    assert _where(out) == {"R1": "existing_conversations", "R2": "existing_conversations"}
+    (alert,) = _read(out, "alerts.csv")  # two requests on one opportunity: one alert naming both
+    assert (alert["owner_id"], alert["request_ids"]) == ("AE-1", "R1;R2")
+    assert alert["reason"] == (
+        "requests on A-0001 (SMB), open opportunity, expected close 2027-01-29: Can someone walk me through our "
+        "account? (2026-12-14; R1); Dark mode (2026-12-14; R2)"
+    )
+    assert "Other" not in alert["reason"] + alert["stated_needs"]
+    assert [(m["request_id"], m["owner_id"]) for m in _read(out, "mock_messages.csv")] == [
+        ("R1", "AE-1"),
+        ("R2", "AE-1"),
+    ]
+
+
+def test_an_open_opportunity_alerts_on_a_need_its_segment_does_not(tmp_path):
+    def no_needs(v2):
+        for g in v2["segments"]:
+            g["stated_need_alerts"] = ["MDM"]
+
+    config = _config_file(tmp_path / "cfg", no_needs)
+    folder = _data(tmp_path, _base(), opps=[["A-0001", "Open", "2027-01-29", ""]])
+    out = _route(tmp_path, folder, [_live("R1", "alice@a-0001.example", need="SCIM")], config=config)
+    assert [a["request_ids"] for a in _read(out, "alerts.csv")] == ["R1"]
+
+
+@pytest.mark.parametrize(("picked", "shown"), [("", "not given"), ("Demo request", "Demo request")])
+def test_a_blank_request_type_is_shown_as_not_given(tmp_path, capsys, picked, shown):
+    """No need and no details either: the alert gives what was picked on the form, or says no need was given."""
+    row = ["R1", _day(1), "alice@a-0001.example", picked, "", "", "", "", ""]
+    folder = _data(tmp_path, _base(), opps=[["A-0001", "Open", "2027-01-29", ""]])
+    out = _route(tmp_path, folder, [row], header=inbound.MULTI_PAGE_COLUMNS)
+    (alert,) = _read(out, "alerts.csv")
+    assert alert["stated_needs"] == f"{picked or 'no need given'} (2026-12-14)"
+    assert "\nNeed: not given (stated-need alert)\n" in _read(out, "mock_messages.csv")[0]["message"]
+    capsys.readouterr()
+    assert show.main(["owned", "--inbound", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert re.search(rf"^  R1 +Account A-0001 +{shown} +AE-1 \(AE\) .* stated-need alert$", printed, flags=re.M), (
+        printed
+    )
+    args = ["table", str(out / "existing_conversations.csv"), "--request-types", str(out)]
+    assert show.main([*args, "--cols", "request_id,request_type"]) == 0
+    assert re.search(rf"^  R1 +{shown}$", capsys.readouterr().out, flags=re.M)
 
 
 def test_a_customer_request_with_no_owners_has_blank_owners(tmp_path):
@@ -348,7 +464,7 @@ def test_a_customer_request_with_no_owners_has_blank_owners(tmp_path):
     )
     row = _read(out, "customer_requests.csv")[0]
     assert (row["cs_owner_id"], row["owner_id"]) == ("", "")
-    assert _read(out, "routed.csv") == []
+    _owner_missing(out, "R1")
 
 
 # --- display only: the form, the lookup, the plans ---------------------------------------------------------------

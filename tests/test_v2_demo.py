@@ -249,8 +249,21 @@ def test_the_eleven_requests_end_as_planned(default):
     assert [r["request_id"] for r in _read(inbound / "support.csv")] == ["T07"]
     review = {r["request_id"]: r["reason_code"] for r in _read(inbound / "inbound_review.csv")}
     assert review == {"T08": "personal_domain"}
-    alerts = {a["account_id"] or a["new_company_domain"]: a["owner_id"] for a in _read(inbound / "alerts.csv")}
-    assert alerts == {"A-0004": "AE-8", "A-0007": "AE-6", "A-2004": "AE-9", "harborline.example": "AE-5"}
+    alerts = {
+        a["account_id"] or a["new_company_domain"]: (a["alert_type"], a["owner_id"])
+        for a in _read(inbound / "alerts.csv")
+    }
+    assert alerts == {
+        "A-0004": ("stated_need", "AE-8"),
+        "A-0007": ("stated_need", "AE-6"),
+        "A-2004": ("stated_need", "AE-9"),
+        "harborline.example": ("stated_need", "AE-5"),
+        "A-2002": ("stated_need", "AE-5"),  # 2027-01-01: Kestrel's AE, who has the open opportunity
+        "A-0003": ("customer_request", "CSM-1"),  # 2027-01-01: Dunlin's CSM
+    }
+    sent_to = {m["request_id"]: m["owner_id"] for m in _read(inbound / "mock_messages.csv")}
+    assert sent_to == routed | {"T05": "AE-5", "T02": "CSM-1"}
+    assert "5 alert(s) to an AE, 1 to a CSM, 6 mock message(s)" in (run / "commands.log").read_text()
     (maple,) = [a for a in _read(inbound / "alerts.csv") if a["account_id"] == "A-2004"]  # a Closed Won account
     assert maple["reason"] == (
         "expansion request from a Closed Won account, A-2004 (Enterprise): Pricing for 300 more seats on an annual "
@@ -372,7 +385,7 @@ def test_the_demo_runs_on_its_own_date(default):
 def test_no_date_on_screen_is_after_today_but_kestrels_close(default):
     dates = set(re.findall(r"\b20\d\d-\d\d-\d\d\b", default[0]))
     assert {d for d in dates if d > TODAY} == {"2027-01-29"} and TODAY in dates
-    assert "expected close 2027-01-29" in default[0]
+    assert re.search(r"expected close +stated-need alert\n +2027-01-29$", default[0], flags=re.M)
 
 
 def test_other_is_shown_with_its_text_in_both_tables(default):
@@ -447,6 +460,7 @@ def test_short_mode_with_color_is_the_plain_text_plus_codes(tmp_path):
         _on("1", "Asked about"),
         _on(CYAN, "Why you"),
         _on(GREEN, "stated-need alert"),
+        _on(GREEN, "CSM alert"),
         _on(AMBER, "no alert"),
         _on(GREEN, "Alerts for AEs (mock: written to a local file, not sent):"),
         _on(AMBER, "open opportunity"),
@@ -470,7 +484,7 @@ def test_short_mode_shows_two_messages_as_label_and_value_lists(tmp_path):
         assert {len(line) - len(line[22:].lstrip()) for line in block.splitlines()[1:]} == {22}
     assert "Form answers" not in part
     messages = {m["request_id"]: m["message"] for m in _read(run / "inbound" / "mock_messages.csv")}
-    assert len(messages) == 4 and all("\nForm answers: " in m for m in messages.values())  # the full text is saved
+    assert len(messages) == 6 and all("\nForm answers: " in m for m in messages.values())  # the full text is saved
 
 
 def _in_a_terminal(env: dict[str, str]) -> str:
@@ -651,11 +665,25 @@ def test_every_request_has_one_line_in_the_outcome_summary(default):
     for rid, where in goes_to.items():
         (line,) = re.findall(rf"^  {rid} .*$", part, flags=re.M)
         assert f"  {where}  " in line, line
-        assert line.endswith("stated-need alert" if rid in ("T01", "T04", "T06", "T10") else "no alert"), line
+        alert = "stated-need alert" if rid in ("T01", "T04", "T05", "T06", "T10") else "no alert"
+        assert line.endswith("CSM alert" if rid == "T02" else alert), line
     assert (
         "11 requests: 4 to an AE; 1 to the CSM; 3 from small orgs, to no rep; 1 already with an AE; "
-        "1 to Support; 1 to RevOps. 4 of them made a stated-need alert." in " ".join(part.split())
+        "1 to Support; 1 to RevOps. 6 of them made an alert: 5 to an AE, 1 to a CSM." in " ".join(part.split())
     )
+
+
+def test_the_requests_that_went_elsewhere_show_their_type_and_alert(default):
+    part = default[0].split("Already have an owner")[1].split("== 3.")[0]
+    assert part.startswith(" (no new assignment or opportunity; the owner gets an alert):\n")
+    assert part.count("Request type") == 3  # the owners', Support's and RevOps' tables
+    for row in (
+        r"T02 +Dunlin Holdings +Security feature request +CSM-1 \(CSM\) .* CSM alert",
+        r"T05 +Kestrel Health +Security feature request +AE-5 \(AE\) .* stated-need alert",
+        r"T07 +Support +Tom Baker .*",
+        r"T08 +Security feature request +abcde12345@gmail.com +personal_domain .*",
+    ):
+        assert re.search(rf"^  {row}$", part, flags=re.M), (row, part)
 
 
 def test_the_worked_messages_show_every_line_of_the_saved_ones(default):
@@ -678,7 +706,7 @@ def test_a_closed_won_hold_does_not_read_as_a_segment(default):
     held = out.split("Held, not sent")[1].split("== 4.")[0]
     assert re.search(r"^  Enterprise  Maple Finance +AE-9 +workspaces +Closed Won deal$", held, flags=re.M)
     assert "any account with one in its history, in any segment. A paid self-serve plan alone doesn't hold" in flat
-    assert "account with a Closed Won deal (2025-06-19); not an" in flat
+    assert re.search(r"CSM-1 \(CSM\) +account with a Closed Won deal +CSM alert\n +\(2025-06-19\); not an", out)
     # left: only the line that explains the saved files' label
     assert flat.count("Enterprise customer") == 1
     assert 'any account with a Closed Won deal an "Enterprise customer", whatever its segment' in flat

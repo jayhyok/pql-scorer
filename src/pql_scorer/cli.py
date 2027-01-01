@@ -283,13 +283,15 @@ def main(argv: list[str] | None = None) -> int:
         ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        csm_alerts = sum(1 for a in result.alerts if a["alert_type"] == v2_inbound.CUSTOMER_REQUEST_ALERT)
         print(
             f"Inbound as of {args.as_of}: {len(result.routed)} routed to an AE "
             f"({sum(1 for r in result.routed if not r['account_id'])} of them new companies), "
             f"{len(result.self_serve)} small org(s) to self-serve or the sales agent, "
             f"{len(result.support)} to Support, "
             f"{len(result.existing)} existing conversation(s), {len(result.customer)} for the CSM, "
-            f"{len(result.review)} for RevOps review, {len(result.alerts)} stated-need alert(s), "
+            f"{len(result.review)} for RevOps review, {len(result.alerts) - csm_alerts} alert(s) to an AE, "
+            f"{csm_alerts} to a CSM, "
             f"{len(result.messages)} mock message(s) (never sent). Synthetic mock routing only."
         )
         print(f"Wrote {path}/")

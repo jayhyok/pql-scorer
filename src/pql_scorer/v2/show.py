@@ -79,6 +79,23 @@ def _wrap(value: object, width: int) -> list[str]:
     return [line for part in str(value).split("\n") for line in (textwrap.wrap(part, width) or [""])]
 
 
+ALERT_NAMES = {"stated_need": "stated-need alert", "customer_request": "CSM alert"}  # alerts.csv's alert_type
+NOT_GIVEN = "not given"
+
+
+def _request_alerts(folder: Path) -> dict[str, str]:
+    """request_id -> its alert's name on screen, from a route-inbound-v2 folder's alerts.csv."""
+    return {
+        rid: ALERT_NAMES[a["alert_type"]] for a in _rows(folder / "alerts.csv") for rid in a["request_ids"].split(";")
+    }
+
+
+def _request_types(folder: Path) -> dict[str, str]:
+    """request_id -> the request type picked on the form, from request_context.csv ("not given" when blank)."""
+    types = {r["request_id"]: r["request_type"].strip() or NOT_GIVEN for r in _rows(folder / "request_context.csv")}
+    return {**types, "": "unknown: no request ID"}  # rows without an ID can't be joined
+
+
 def _paint_alert(text: str) -> str:
     return paint(text, "held" if text.strip() == "no alert" else "alert")
 
@@ -125,6 +142,10 @@ def print_table(
 
 def table(args: argparse.Namespace) -> int:
     rows = _rows(args.file)
+    if args.request_types:  # a request_type column, joined by request_id; an account's row can name several requests
+        types = _request_types(args.request_types)
+        for r in rows:
+            r["request_type"] = "; ".join(dict.fromkeys(types[rid] for rid in r["request_id"].split(";")))
     for cond in args.where:
         col, _, value = cond.partition("=")
         rows = [r for r in rows if r.get(col) == value]
@@ -202,12 +223,12 @@ def requests(args: argparse.Namespace) -> int:
 
 
 def inbound(args: argparse.Namespace) -> int:
-    """One table for every routed request: the AE, the account, the need, whether it alerted, and (unless
-    ``--no-message``) the mock message."""
-    alerts = {rid: a for a in _rows(args.inbound / "alerts.csv") for rid in a["request_ids"].split(";")}
+    """One table for every request with a mock message (routed, or alerted to the account's owner): who it is for, the
+    account, the need, whether it alerted, and (unless ``--no-message``) the message."""
+    alerts = _request_alerts(args.inbound)
     rows = []
     for m in _rows(args.inbound / "mock_messages.csv"):
-        alert = "stated-need alert" if m["request_id"] in alerts else "no alert"
+        alert = alerts.get(m["request_id"], "no alert")
         rows.append(
             [
                 m["request_id"],
@@ -218,7 +239,7 @@ def inbound(args: argparse.Namespace) -> int:
                 m["message"],
             ]
         )
-    header = ["Request", "AE", "Account", "Stated need", "Alert", "Mock message (email + Slack, not sent)"]
+    header = ["Request", "To", "Account", "Stated need", "Alert", "Mock message (email + Slack, not sent)"]
     if args.no_message:
         header, rows = header[:-1], [row[:-1] for row in rows]
     print_table(header, rows, width=46, styles={header[-1]: _paint_label, "Alert": _paint_alert})
@@ -237,7 +258,7 @@ def _routed_why(r: dict, message: dict) -> str:
 def outcomes(args: argparse.Namespace) -> int:
     """Every request on one line, in order: who asked for what, where it went and why, and whether it alerted."""
     folder = args.inbound
-    alerted = {rid for a in _rows(folder / "alerts.csv") for rid in a["request_ids"].split(";")}
+    alerts = _request_alerts(folder)
     message = {m["request_id"]: m for m in _rows(folder / "mock_messages.csv")}
     went: dict[str, tuple[str, str, str]] = {}  # request -> (kind, goes to, why)
     company_of: dict[str, str] = {}  # small orgs: a new company has no account name
@@ -246,7 +267,7 @@ def outcomes(args: argparse.Namespace) -> int:
     for r in _rows(folder / "existing_conversations.csv"):
         went[r["request_id"]] = (
             "already with an AE",
-            f"{r['owner_id'] or 'no current AE'} (has it)",
+            f"{r['owner_id']} (has it)" if r["owner_id"] else "No single current AE",
             "open opportunity",
         )
     for r in _rows(folder / "customer_requests.csv"):
@@ -266,7 +287,7 @@ def outcomes(args: argparse.Namespace) -> int:
         kind, to, why = went[rid]
         kinds[kind] += 1
         company = c["account_name"] or (message[rid]["account_name"] if rid in message else company_of.get(rid, ""))
-        alert = "stated-need alert" if rid in alerted else "no alert"
+        alert = alerts.get(rid, "no alert")
         rows.append(
             [rid, c["requester_name"], company or c["email"].rpartition("@")[2], c["stated_need"], to, why, alert]
         )
@@ -274,9 +295,11 @@ def outcomes(args: argparse.Namespace) -> int:
     print_table(
         ["Req", "Requester", "Company", "Asked about", "Goes to", "Why", "Alert"], rows, width=30, styles=styles
     )
-    with_alert = sum(1 for row in rows if row[-1] == "stated-need alert")
+    to_ae, to_csm = (sum(1 for row in rows if row[-1] == name) for name in ALERT_NAMES.values())
     counts = "; ".join(f"{n} {kind}" for kind, n in kinds.items())
-    text = f"{len(rows)} requests: {counts}. {with_alert} of them made a stated-need alert."
+    text = (
+        f"{len(rows)} requests: {counts}. {to_ae + to_csm} of them made an alert: {to_ae} to an AE, {to_csm} to a CSM."
+    )
     print()
     for line in textwrap.wrap(text, (MAX_WIDTH or 120) - 2):
         print(f"  {line}")
@@ -284,7 +307,7 @@ def outcomes(args: argparse.Namespace) -> int:
 
 
 def messages(args: argparse.Namespace) -> int:
-    """Example mock messages (never sent: a local file only), one for each named account: its first routed request,
+    """Example mock messages (never sent: a local file only), one for each named account: its first message,
     as an aligned label and value list. Without ``--full`` the form answers and plans are left out; mock_messages.csv
     has it all."""
     labels = FULL_LABELS if args.full else EXAMPLE_LABELS
@@ -298,7 +321,7 @@ def messages(args: argparse.Namespace) -> int:
             print()
         m = found.get(name)
         if m is None:
-            print(f"  {name}: no mock message (no routed request)")
+            print(f"  {name}: no mock message (no request routed or alerted)")
             continue
         title, *lines = m["message"].split("\n")
         values = {label: value for label, _, value in (line.partition(": ") for line in lines)}
@@ -310,7 +333,8 @@ def messages(args: argparse.Namespace) -> int:
                 continue  # only a paused account's message has it
             for k, piece in enumerate(textwrap.wrap(values.get(label, ""), width) or [""]):
                 if label == "Need":
-                    piece = piece.replace("(stated-need alert)", paint("(stated-need alert)", "alert"))
+                    for alert in ALERT_NAMES.values():
+                        piece = piece.replace(f"({alert})", paint(f"({alert})", "alert"))
                 print(f"    {paint(label.ljust(pad), 'label') if k == 0 else ' ' * pad}{piece}".rstrip())
     return 0
 
@@ -366,16 +390,23 @@ def context(args: argparse.Namespace) -> int:
 
 def owned(args: argparse.Namespace) -> int:
     """Requests from accounts that already have an owner for them: an open opportunity's AE, or an Enterprise
-    customer's CSM. None of them is routed, alerted or messaged."""
+    customer's CSM. Each alerts that owner; none of them is routed. No single owner: no alert, and a RevOps row."""
+    alerts, types = _request_alerts(args.inbound), _request_types(args.inbound)
     rows = []
+
+    def add(r: dict, who: str, why: str) -> None:
+        rid = r["request_id"]
+        rows.append([rid, r["account_name"], types[rid], who, why, alerts.get(rid, "no alert")])
+
     for r in _rows(args.inbound / "existing_conversations.csv"):
         why = f"open opportunity, expected close {r['expected_close_date']}"
-        rows.append([r["request_id"], r["account_name"], f"{r['owner_id'] or 'no current AE'} (AE)", why])
+        add(r, f"{r['owner_id']} (AE)" if r["owner_id"] else "no single current AE", why)
     for r in _rows(args.inbound / "customer_requests.csv"):
         csm = r["cs_owner_id"] or "no one assigned"
         why = f"account with a Closed Won deal ({r['won_date']}); not an expansion request"
-        rows.append([r["request_id"], r["account_name"], f"{csm} (CSM)", why])
-    print_table(["Request", "Account", "Who has it", "Why"], sorted(rows))
+        add(r, f"{csm} (CSM)", why)
+    header = ["Request", "Account", "Request type", "Who has it", "Why", "Alert"]
+    print_table(header, sorted(rows), styles={"Alert": _paint_alert})
     return 0
 
 
@@ -644,6 +675,9 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("file", type=Path)
     t.add_argument("--cols")
     t.add_argument("--labels")
+    t.add_argument(
+        "--request-types", type=Path, help="a route-inbound-v2 folder: adds a request_type column, by request_id"
+    )
     t.add_argument("--where", action="append", default=[])
     t.add_argument("--color", action="append", default=[], help=f"LABEL=STYLE; styles: {', '.join(CODES)}")
     o = sub.add_parser("overview")

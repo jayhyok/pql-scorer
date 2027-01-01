@@ -82,9 +82,10 @@ class InboundAlertsError(ValueError):
 def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
     """Account IDs with a stated_need alert in a route-inbound-v2 output folder's ``alerts.csv``. Strict: the
     file must exist with exactly the matcher's columns (or the header from before ``new_company_domain``,
-    2026-12-31), every row must have them all, be a stated_need alert and name an account in the data; otherwise
-    stop (fail closed) rather than guess. A new company's alert (no account_id, a ``new_company_domain``) has no
-    account to compare, so it is skipped."""
+    2026-12-31), every row must have them all, be one of its two alert types and name an account in the data; otherwise
+    stop (fail closed) rather than guess. A customer_request alert (2027-01-01, to a CSM) is accepted and checked too,
+    but it isn't a stated-need alert, so its account isn't returned. A new company's alert (no account_id, a
+    ``new_company_domain``) has no account to compare, so it is skipped."""
     path = Path(folder) / "alerts.csv"
     if not path.is_file():
         raise InboundAlertsError(f"{path}: missing; nothing written.")
@@ -103,10 +104,10 @@ def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
                         f"{path}:{line}: expected {len(header)} fields, got {len(row)}; nothing written."
                     )
                 r = dict(zip(header, row, strict=True))
-                if r["alert_type"] != inb.STATED_NEED_ALERT:
+                if r["alert_type"] not in (inb.STATED_NEED_ALERT, inb.CUSTOMER_REQUEST_ALERT):
                     raise InboundAlertsError(
-                        f"{path}:{line}: alert_type {r['alert_type']!r} is not {inb.STATED_NEED_ALERT}; "
-                        "nothing written."
+                        f"{path}:{line}: alert_type {r['alert_type']!r} is not {inb.STATED_NEED_ALERT} or "
+                        f"{inb.CUSTOMER_REQUEST_ALERT}; nothing written."
                     )
                 aid = r["account_id"].strip()
                 if not aid and r.get("new_company_domain", "").strip():
@@ -117,7 +118,8 @@ def load_stated_need_alerts(folder: Path | str, data: ev.V2Data) -> set[str]:
                     raise InboundAlertsError(
                         f"{path}:{line}: account_id {aid} is not in accounts.csv; nothing written."
                     )
-                accounts.add(aid)
+                if r["alert_type"] == inb.STATED_NEED_ALERT:
+                    accounts.add(aid)
     except UnicodeDecodeError as exc:
         raise InboundAlertsError(f"{path}: not UTF-8 text ({exc}); nothing written.") from exc
     return accounts

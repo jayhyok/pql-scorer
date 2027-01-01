@@ -63,8 +63,8 @@ owner who covers another segment (``owners.csv``), one ``owner_segment_mismatch`
 ``inbound_review.csv`` for RevOps, naming those requests. The requests still route to that owner; nothing is
 reassigned automatically. So besides one outcome per request, the review file can hold these account rows.
 
-**Stated-need alerts (``alerts.csv``).** At most one ``stated_need`` alert per account per run, to the
-Sales owner the requests routed to, with the account's segment in its own column and in the reason. It
+**Stated-need alerts (``alerts.csv``; see also "Owner alerts" below).** At most one ``stated_need`` alert per account
+per run, to the Sales owner the requests routed to, with the account's segment in its own column and in the reason. It
 lists every need the segment alerts on from every routed request on the account,
 each once, in config order, with its latest received date and the requests that stated it on that date;
 ``received_date`` is the latest of those dates and ``request_ids`` names every contributing request. The
@@ -90,7 +90,8 @@ separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchan
   gap), the request goes to an AE who covers the account's segment, in ``owners.csv`` order, one turn per
   routed request in request-id order. A mock assignment for a person to confirm; nothing is written to the
   owner data. Two current owners, or an invalid count (no segment), still go to review.
-* *Mock messages* (``mock_messages.csv``). One per routed request, for email and Slack, **never sent**: why
+* *Mock messages* (``mock_messages.csv``). One per routed request, and since 2027-01-01 one per request
+  behind an owner alert, for email and Slack, **never sent**: why
   this AE, the stated need (Other with its text), the requester's name, title, department and email, and the
   account's employees, users signed up and users active in the window.
 
@@ -109,8 +110,16 @@ separate from the Day 4 adoption (hot) alert in ``evaluate.py``, which is unchan
   listed need still makes a stated-need alert; its message adds a "Closed lost recently" line with the date and
   reason. The pause itself (no high-intent or high-fit alert) is not lifted.
 * *Expansion alerts.* Every expansion request from a Closed Won account that routes makes a stated-need alert to its AE,
-  labeled "Expansion", with the request's own words as the reason (one alert per account per run). The account's other
-  requests still go to the CSM with no alert, and its high-intent and high-fit alerts stay held.
+  labeled "Expansion", with the request's own words as the reason (one alert per account per run). Its high-intent and
+  high-fit alerts stay held.
+* *Owner alerts* (2027-01-01). A Talk to Sales request always alerts whoever already has the account, whatever it asks
+  for (Other and unlisted needs too). An open opportunity: a ``stated_need`` alert to the account's one current AE. A
+  Closed Won that isn't asking to expand: a ``customer_request`` alert to its one current CSM. One alert per account and
+  type per run, in the requests' own words, and one mock message per request. The assignment doesn't change: no routing,
+  round robin or new opportunity, and the request stays in ``existing_conversations.csv`` or ``customer_requests.csv``.
+  With no single current AE or CSM nobody is guessed: one ``alert_owner_missing`` row per account goes to
+  ``inbound_review.csv`` for RevOps, beside (not instead of) each request's own outcome. Support requests, small orgs
+  and RevOps reviews make no alert.
 * *Small orgs* (``v2.small_orgs``). A request from an org under 100 employees in SMB goes to ``self_serve.csv``: the
   automated sales agent (proposed, not built) when it names a listed or sales-facing need, else self-serve. No rep, no
   round-robin turn, no alert, no message, whoever owns the account. The size is the account's count, or for a new
@@ -220,8 +229,8 @@ MESSAGE_COLUMNS = [
     "sent",
     "message",
 ]
-# 2026-12-30: requests from accounts that already have an owner for this conversation. No AE routing, round robin,
-# stated-need alert or mock message: the open opportunity's AE, or the CSM, has them.
+# 2026-12-30: requests from accounts that already have an owner for this conversation: the open opportunity's AE, or the
+# CSM. No new assignment or opportunity; since 2027-01-01 that owner gets an alert and a mock message.
 EXISTING_COLUMNS = [
     "request_id",
     "lines",
@@ -278,8 +287,14 @@ OUTPUT_FILES = {
 }
 EXPANSION = "Expansion"  # the mock message label for an Enterprise customer's expansion request
 NEW_COMPANY = "New company"  # 2026-12-31: the label for a request from a domain no account claims
+EXISTING_CONVERSATION = "Existing conversation"  # 2027-01-01: the labels of an owner alert's message
+CUSTOMER_REQUEST = "Customer request"
 CHANNELS = "email; Slack"  # mock only: nothing is ever sent
-STATED_NEED_ALERT = "stated_need"
+STATED_NEED_ALERT = "stated_need"  # to an AE
+CUSTOMER_REQUEST_ALERT = "customer_request"  # 2027-01-01: to the CSM of a Closed Won account
+OWNER_MISSING = "alert_owner_missing"  # a review row for RevOps: no single current AE or CSM to alert
+NOBODY_ALERTED = f"no single owner to alert: RevOps review ({OWNER_MISSING})"
+ALERT_NAMES = {STATED_NEED_ALERT: "stated-need alert", CUSTOMER_REQUEST_ALERT: "CSM alert"}  # on screen, in messages
 
 
 class RequestDataError(ValueError):
@@ -485,6 +500,7 @@ def route_requests(
     self_serve: list[dict] = []
     needs_by_account: dict[str, dict] = {}
     routed_by_account: dict[str, dict] = {}  # for the owner_segment_mismatch rows, one per account
+    owned_by_account: dict[str, list[tuple[Request, dict]]] = {}  # requests whose account already has an owner
     metrics = {m["account_id"]: m for m in ev.evaluate_v2(data, s).metrics}  # account context for messages
     turns: dict[str, int] = {}  # round robin: routed turns taken so far in each segment, this run
     # New companies (2026-12-31): the earliest routable request from each new domain sets the segment and AE.
@@ -520,6 +536,10 @@ def route_requests(
                 "stated_need": need_display(req, s),
             }
             target.append({k: values[k] for k in columns})
+            owned_by_account.setdefault(outcome["account_id"], []).append((req, outcome))
+            if outcome["alert_to"]:
+                to = {**outcome, "owner_id": outcome["alert_to"]}  # the CSM's row also names the AE, who isn't told
+                messages.append(_message(req, to, data, metrics, s, row))
             continue
         if outcome["kind"] == "self_serve":
             aid = outcome["account_id"]
@@ -603,9 +623,15 @@ def route_requests(
             if outcome["reason_code"] != "need_unclear" and _need_parts(req.stated_need):
                 outcome["detail"] += f"; stated need: {need_display(req, s)}"
             review.append({**base, **{k: outcome[k] for k in ("email", "reason_code", "detail", "candidate_accounts")}})
-    alerts = [
-        _need_alert(aid, acc, s) for aid, acc in sorted(needs_by_account.items()) if acc["needs"] or acc["expansion"]
+    keyed = [
+        (key, _need_alert(key, acc, s)) for key, acc in needs_by_account.items() if acc["needs"] or acc["expansion"]
     ]
+    for aid, asked in sorted(owned_by_account.items()):
+        if asked[0][1]["alert_to"]:  # the same for every request here: it comes from the account
+            keyed.append((aid, _owner_alert(aid, asked, s)))
+        else:
+            review.append(_owner_missing(aid, asked))
+    alerts = [a for _, a in sorted(keyed, key=lambda k: (k[0], k[1]["alert_type"]))]
     for aid, seen_on in sorted(routed_by_account.items()):
         if seen_on["mismatch"]:  # for RevOps; the requests above still routed to the current owner
             reqs = sorted(seen_on["requests"], key=lambda r: r.request_id)
@@ -667,7 +693,7 @@ def _outcome_text(outcome: dict) -> str:
     if kind == "self_serve":
         return f"small org: {outcome['handled_by']}, no rep"
     if kind == "existing_conversation":
-        return f"existing conversation: {outcome['owner_id'] or 'no current AE'}"
+        return f"existing conversation: {outcome['owner_id'] or 'no single current AE'}"
     if kind == "customer_request":
         return f"CSM: {outcome['cs_owner_id'] or 'none assigned'}"
     return f"RevOps review: {outcome['reason_code']}"
@@ -704,14 +730,16 @@ def is_expansion(req: Request, s: V2Settings) -> str:
     return ""
 
 
-def expansion_text(req: Request, s: V2Settings) -> str:
-    """An expansion request in its own words, for its alert (2026-12-31): the stated needs, with Other's text in place
-    of "Other", the anything-else answer, and the help topic when that is what makes it an expansion."""
+def request_text(req: Request, s: V2Settings) -> str:
+    """A request in its own words, for its alert (2026-12-31): the stated needs, with Other's text in place of "Other",
+    the anything-else answer, and the help topic when it is an expansion one. With none of those, what was picked on the
+    form: the request type or the help topic."""
     parts = [p for p in _need_parts(req.stated_need) if p.casefold() != s.stated_need_other.casefold()]
     parts += [req.other_text, req.anything_else]
     parts += [req.help_topic] if req.help_topic.strip() in s.expansion_help_topics else []
     parts = [" ".join(p.split()) for p in parts]
-    return "; ".join(dict.fromkeys(p for p in parts if p))
+    text = "; ".join(dict.fromkeys(p for p in parts if p))
+    return text or req.request_type.strip() or req.help_topic.strip() or "no need given"
 
 
 def cs_owner_on(assignments: list[dict], account_id: str, as_of: date) -> str:
@@ -762,7 +790,8 @@ def _thousands(value: str) -> str:
 def _message(
     req: Request, outcome: dict, data: ev.V2Data, metrics: dict[str, dict], s: V2Settings, context: dict
 ) -> dict:
-    """One mock message (email and Slack) for a routed request, as labeled lines. Never sent: a local file only."""
+    """One mock message (email and Slack) for a routed request, or for one whose account already has an owner, as
+    labeled lines. Never sent: a local file only."""
     aid, owner = outcome["account_id"], outcome["owner_id"]
     new = outcome.get("new_company", "")  # 2026-12-31: no CRM account; nothing below is from account data
     company_name = req.company_name.strip() or new
@@ -776,8 +805,11 @@ def _message(
     employees = account["employee_count"].strip()
     size = f"{int(employees):,} employees" if employees.isdigit() else "employee count unknown"
     who = "known contact" if outcome["contact_id"] else "not a known contact: no Wispr Flow sign-up in the data"
-    alert = "yes" if outcome["listed"] or outcome.get("expansion") else "no"
-    need = need_display(req, s)
+    alert_type = outcome.get("alert_type", "")  # an owner alert (2027-01-01)
+    if not alert_type and (outcome["listed"] or outcome.get("expansion")):
+        alert_type = STATED_NEED_ALERT
+    alert = "yes" if alert_type else "no"
+    need = need_display(req, s) or ("not given" if "alert_type" in outcome else "")
     active = _thousands(m.get("active_contacts_window", "?"))
     lookup = context["lookup"]
 
@@ -821,7 +853,7 @@ def _message(
         f"[Mock, not sent: {CHANNELS} to {owner}] {label}Talk to Sales request {req.request_id} from "
         f"{account['account_name']} ({aid or 'no CRM account'}, {_segment_name(outcome['segment'])})",
         f"Why you: {outcome['why']}",
-        f"Need: {need}{' (stated-need alert)' if alert == 'yes' else ''}",
+        f"Need: {need}{f' ({ALERT_NAMES[alert_type]})' if alert_type else ''}",
         f"Requester: {name}, {title if found else 'title ' + lookup}, {dept}, {outcome['email']} ({who}){linkedin}",
         f"Form answers: {form}",
         f"Company: {company}",
@@ -942,6 +974,48 @@ def _expansion_alert(account_id: str, acc: dict) -> dict:
         "request_ids": ";".join(rid for _, _, rid in asked),
         "reason": reason,
         "new_company_domain": "",
+    }
+
+
+def _owner_alert(account_id: str, asked: list[tuple[Request, dict]], s: V2Settings) -> dict:
+    """The one alert (2027-01-01) to whoever already has the account, for every request on it in this run, each in its
+    own words: the AE of an open opportunity (stated_need), or the CSM of a Closed Won account (customer_request)."""
+    asked = sorted(asked, key=lambda a: a[0].request_id)
+    first = asked[0][1]
+    said = [(request_text(req, s), o["received"].isoformat(), req.request_id) for req, o in asked]
+    word = "request" if len(said) == 1 else "requests"
+    reason = f"{word} on {account_id} ({_segment_name(first['segment'])}), {first['status_text']}: "
+    reason += "; ".join(f"{text} ({day}; {rid})" for text, day, rid in said)
+    if domain_ids := [req.request_id for req, o in asked if not o["contact_id"]]:
+        reason += f"; domain match, not a known contact: {', '.join(domain_ids)}"
+    return {
+        "alert_type": first["alert_type"],
+        "account_id": account_id,
+        "owner_id": first["alert_to"],
+        "segment": first["segment"],
+        "stated_needs": "; ".join(f"{text} ({day})" for text, day, _ in said),
+        "received_date": max(day for _, day, _ in said),
+        "request_ids": ";".join(rid for _, _, rid in said),
+        "reason": reason,
+        "new_company_domain": "",
+    }
+
+
+def _owner_missing(account_id: str, asked: list[tuple[Request, dict]]) -> dict:
+    """RevOps' row (2027-01-01) when nobody can be alerted: no current AE or CSM, or more than one. One per account;
+    each request keeps its own outcome, so this is not a second one."""
+    reqs = sorted((req for req, _ in asked), key=lambda q: q.request_id)
+    first = asked[0][1]
+    ids = [q.request_id for q in reqs]
+    return {
+        "request_id": ";".join(ids),
+        "lines": ";".join(str(n) for n in sorted(n for q in reqs for n in q.lines)),
+        "duplicate_count": "",
+        "email": "",
+        "reason_code": OWNER_MISSING,
+        "detail": f"{account_id}, {first['status_text']}: {first['nobody']}, so nobody was alerted about "
+        f"{', '.join(ids)}; never guessed: RevOps decides who gets it",
+        "candidate_accounts": account_id,
     }
 
 
@@ -1250,7 +1324,7 @@ def _route_to(
 ) -> dict:
     """A request matched to one account (a known contact, or a domain match). First the account's status from
     the mock opportunities (2026-12-30): an Open opportunity is an existing conversation, and an Enterprise
-    customer's request is for its CSM unless it is an expansion request. Otherwise
+    customer's request is for its CSM unless it is an expansion request; either way that owner is alerted. Otherwise
     route to the account's Sales owner, or a round-robin AE when it has none; review when the owner or the
     need is unclear."""
     result = _route_or_review(req, received, email, cid, aid, match, data, s, listed, unclear, other_kind, turns)
@@ -1263,18 +1337,28 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
     owner, status, detail = sales_owner_on(data.assignments, aid, s.as_of)
     account_status, opportunity = ev.account_status(data, aid)
     current_ae = owner if status == "ok" else ""
+    segment = segment_for(data.accounts[aid]["employee_count"], s)[0].band or ""
     if account_status == ev.OPEN_OPPORTUNITY:
         close = opportunity["close"]
         when = "overdue" if close < s.as_of else "expected"
+        status_text = f"open opportunity, {when} close {close}"
         return {
             "kind": "existing_conversation",
+            "received": received,
+            "segment": segment,
+            "alert_type": STATED_NEED_ALERT,
+            "alert_to": current_ae,
+            "nobody": detail,
+            "status_text": status_text,
+            "why": f"you have the open opportunity on {aid} ({when} close {close})",
+            "label": EXISTING_CONVERSATION,
             "email": email,
             "contact_id": cid,
             "account_id": aid,
             "owner_id": current_ae,
             "expected_close_date": close.isoformat(),
-            "detail": f"{match}; open opportunity, {when} close {close}: an existing sales conversation; {detail}; "
-            "no AE routing, round robin, stated-need alert or message",
+            "detail": f"{match}; {status_text}: an existing sales conversation; {detail}; no new assignment or "
+            f"opportunity; {f'{current_ae} gets an alert' if current_ae else NOBODY_ALERTED}",
         }
     expansion = ""
     if account_status == ev.ENTERPRISE_CUSTOMER:
@@ -1282,8 +1366,20 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
         won = opportunity["close"].isoformat()
         if not expansion:
             cs = cs_owner_on(data.assignments, aid, s.as_of)
+            csm = "" if ";" in cs else cs  # two current CSMs: nobody is picked
+            status_text = f"Closed Won {won}, not an expansion request"
             return {
                 "kind": "customer_request",
+                "received": received,
+                "segment": segment,
+                "alert_type": CUSTOMER_REQUEST_ALERT,
+                "alert_to": csm,
+                "nobody": f"{len(cs.split(';'))} current CSMs on {s.as_of} ({cs.replace(';', ', ')})"
+                if cs
+                else f"no current CSM on {s.as_of}",
+                "status_text": status_text,
+                "why": f"you are {aid}'s CSM ({status_text})",
+                "label": CUSTOMER_REQUEST,
                 "email": email,
                 "contact_id": cid,
                 "account_id": aid,
@@ -1291,8 +1387,8 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
                 "owner_id": current_ae,
                 "won_date": won,
                 "detail": f"{match}; Enterprise customer (Closed Won {won}), not an expansion request: for its "
-                f"CSM ({cs or 'none assigned'}); {detail}; no AE routing, round robin, "
-                "stated-need alert or message",
+                f"CSM ({cs or 'none assigned'}); {detail}; no new assignment or opportunity; "
+                f"{f'{csm} gets an alert' if csm else NOBODY_ALERTED}",
             }
     employees = data.accounts[aid]["employee_count"]
     if not expansion and is_small(employees, s):  # 2026-12-31: whoever owns the account
@@ -1365,7 +1461,7 @@ def _route_or_review(req, received, email, cid, aid, match, data, s, listed, unc
         "reason": reason,
         "why": why,
         "label": EXPANSION if expansion else "",
-        "expansion": expansion_text(req, s) if expansion else "",
+        "expansion": request_text(req, s) if expansion else "",
         "round_robin": status != "ok",
         "pause": pause,
     }

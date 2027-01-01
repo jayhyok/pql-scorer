@@ -493,6 +493,19 @@ def test_a_stated_need_alert_comes_first_and_a_request_without_one_changes_nothi
     assert left == [("A-0101", "stated_need_alert_sent")]
 
 
+def test_a_customer_request_alert_is_accepted_and_changes_nothing(tmp_path):
+    """A CSM's alert (2027-01-01) isn't a stated-need one: the same outputs as with no --inbound."""
+    data = Builder().account("A-0101").signup("A-0101").write(tmp_path / "in")
+    (tmp_path / "inb").mkdir()
+    row = "customer_request,A-0101,CSM-1,SMB,SCIM (2026-12-14),2026-12-14,R1,why"
+    (tmp_path / "inb" / "alerts.csv").write_text(f"{ALERT_HEADER}\n{row}\n")
+    _, without = _cli(tmp_path, data, None, "without")
+    code, out = _cli(tmp_path, data, tmp_path / "inb")
+    assert code == 0 and len(_read(out, "high_fit_alerts.csv")) == 1
+    for name in ("high_fit_alerts.csv", "not_alerted.csv"):
+        assert (without / name).read_bytes() == (out / name).read_bytes(), name
+
+
 def test_without_inbound_or_with_no_alerts_the_output_is_unchanged(tmp_path):
     data = Builder().account("A-0101").signup("A-0101").write(tmp_path / "in")
     (tmp_path / "empty").mkdir()

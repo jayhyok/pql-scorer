@@ -159,13 +159,15 @@ v2:
   plan_names: [Enterprise, Growth Full, Growth Limited, Pro, Free]
   # Mock Salesforce opportunities (2026-12-30, --demo data only). An Open opportunity means an existing sales
   # conversation; otherwise a Closed Won means an Enterprise customer (assumption: there is no churn data).
+  # Since 2027-01-01 a request there always alerts whoever has the account, whatever it asks for (stated_need_alerts below
+  # doesn't matter): the open opportunity's AE, or the Enterprise customer's CSM. No new assignment or opportunity.
   # Loss reasons are assumptions, not Wispr's Salesforce picklist.
   loss_reasons: [Budget, Timing, Chose a competitor, No decision, Missing feature]
   # Expansion (2026-12-30, placeholders): a request from an Enterprise customer is an expansion request, routed
   # to its AE with a stated-need alert labeled as expansion (since 2026-12-31), if its help topic is one of these, or
   # its stated need, Other text or "anything else" has one of these words or phrases (whole words, ignoring case).
   # Anything else from an
-  # Enterprise customer goes to customer_requests.csv for the CSM.
+  # Enterprise customer goes to customer_requests.csv, with a customer_request alert to the CSM.
   expansion_help_topics: [Inquire about enterprise pricing]
   expansion_keywords: [more seats, additional seats, add seats, more users, more licenses, another team, expand]
   # A stated need of "Other" routes by its free text: a sales-facing word (and no support word) routes to the
@@ -183,6 +185,7 @@ v2:
   #             250 to 5,000, 1,000 above that)
   #   growth: words up min_wow_growth week over week, from a nonzero baseline, is a signal (never an alert)
   #   stated_need_alerts: listed needs (from stated_need_list, never Other) that make a stated_need alert
+  #             on a routed request (an open opportunity's AE is alerted on any request)
   #   meaningful_signal (2026-12-31): the secondary alert, one per account naming every signal found:
   #     admin_clicks: a workspace admin clicked one of features (Enterprise features) in the last window_days days
   #                   (inclusive), and nobody from the account has sent a Talk to Sales request since
